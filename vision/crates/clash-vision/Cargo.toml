@@ -6,3 +6,5 @@ publish.workspace = true
 
 [dependencies]
 burn.workspace = true
+image.workspace = true
+serde_json.workspace = true

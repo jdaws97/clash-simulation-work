@@ -31,7 +31,10 @@ impl Net {
     }
 
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        sigmoid(self.head.forward(relu(self.b.forward(relu(self.a.forward(x))))))
+        sigmoid(
+            self.head
+                .forward(relu(self.b.forward(relu(self.a.forward(x))))),
+        )
     }
 }
 
@@ -87,7 +90,9 @@ fn train(device: Device) -> Result<(), String> {
     if last > 0.8 {
         Ok(())
     } else {
-        Err(format!("smoke training did not localise the square (IoU {last:.3})"))
+        Err(format!(
+            "smoke training did not localise the square (IoU {last:.3})"
+        ))
     }
 }
 

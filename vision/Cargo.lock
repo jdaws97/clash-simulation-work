@@ -1173,6 +1173,8 @@ name = "clash-vision"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "image",
+ "serde_json",
 ]
 
 [[package]]
