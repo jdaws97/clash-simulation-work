@@ -29,3 +29,6 @@ data/source/*-pre-*.json
 data/source/live/
 data/source/your-levels*.json
 /target-ws/
+
+# vision workspace build output (built under /tmp normally)
+/vision/target/

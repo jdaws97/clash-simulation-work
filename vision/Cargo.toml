@@ -1,0 +1,13 @@
+# Separate workspace: the trained video detector has external ML dependencies
+# (Burn), which the dependency-free simulator workspace must not take on.
+[workspace]
+resolver = "2"
+members = ["crates/clash-vision"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "cuda", "flex"] }
