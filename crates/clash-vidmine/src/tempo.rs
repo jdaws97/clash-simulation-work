@@ -91,7 +91,7 @@ fn army(attack: &Value) -> Value {
     Value::Array(cards.into_values().collect())
 }
 
-fn reduce(attack: &Value) -> Result<(Row, Value), String> {
+pub(crate) fn reduce(attack: &Value) -> Result<(Row, Value), String> {
     let video_id = attack.get("video_id").string().ok_or("missing video_id")?;
     let index = attack
         .get("attack")

@@ -1,5 +1,12 @@
 # Video attack tempo benchmark
 
+The later [VA1 action-timeline review](ACTION_TIMELINES.md) reprocesses the
+230 saved Patman attacks with source-specific portrait templates and additional
+count-stream screening. It reports partial troop/spell/siege actions and a
+held-out crop audit. Its lower-bound housing curves and unvalidated action
+identities must not be treated as complete deployment schedules. The benchmark
+measurements below retain their original input generation and ancestry.
+
 These commands reduce existing mined HUD observations and compare them with the
 unchanged v29 simulator. They do not acquire videos, rerun OCR, fit a calibration,
 or modify source records. Generated reports belong in ignored

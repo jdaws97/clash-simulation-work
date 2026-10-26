@@ -1,5 +1,55 @@
 # vidmine M4
 
+## VA1: saved-data action timelines
+
+This offline pass reads existing attack JSON and `readings.jsonl`. It neither
+decodes nor acquires source video. See [ACTION_TIMELINES.md](../../docs/ACTION_TIMELINES.md)
+for the Patman review, audit, coverage, behavioral measurements and limitations.
+The result is a partial count-event timeline, with explicit unknown identities
+and observation intervals. It is not a complete deployment or hero schedule.
+
+```sh
+. ~/.cargo/env
+export CARGO_TARGET_DIR=/tmp/clash-target-va
+cargo build -p clash-cli --bin clash --release --locked --offline
+"$CARGO_TARGET_DIR/release/clash" video timeline-icons update \
+  --in local/web-videos --ids local/evidence/web-videos/patman-th16.tsv \
+  --out local/evidence/web-videos/va1/review
+"$CARGO_TARGET_DIR/release/clash" video timelines \
+  --in local/web-videos --ids local/evidence/web-videos/patman-th16.tsv \
+  --out local/evidence/web-videos/patman-timelines.json
+"$CARGO_TARGET_DIR/release/clash" video timeline-summary \
+  local/evidence/web-videos/patman-timelines.json
+```
+
+`timeline-icons update` changes only the selected attacks' name fields and
+library metadata. It preserves the original naming totals in `va1_naming_before`.
+`timelines` is read-only and retains all selected attacks; timing-ineligible
+rows remain present and are excluded from timing aggregates. Raw legacy events
+are not replaced. Army entries without an attached initial count stay null.
+The date comes from the IDs TSV (the upload date, not a verified battle date).
+
+To reproduce template development, use a **fresh** review directory:
+
+```sh
+clash video timeline-icons cluster --in local/web-videos \
+  --ids local/evidence/web-videos/patman-th16.tsv --out REVIEW
+# View clusters-*.ppm (convert to PNG with installed ffmpeg if needed).
+# Fill reviewed-codebook.tsv and reviewed-codes.tsv with explicit reviewed labels.
+clash video timeline-icons label --out REVIEW
+clash video timeline-icons learn --out REVIEW
+# Freeze the library before viewing audit-*.ppm; fill audit-codes.tsv separately.
+clash video timeline-icons label-audit --out REVIEW
+clash video timeline-icons score --out REVIEW
+```
+
+Clustering refuses to overwrite an existing review. Learning excludes the audit
+features and exact duplicates, screens conflicting/isolated training labels,
+and writes separate 16×20 RGB libraries for slots and army crops. `score` never
+trains. The frozen VA1 audit is file-level within this corpus; nearby variants
+and other crops of the same attack can still be in training. It does not
+establish out-of-video generalization or event accuracy.
+
 The video implementation is now the `clash-vidmine` workspace library. Run its
 commands with `clash video ...` or the `vidmine` compatibility binary supplied by
 `clash-cli`. Templates remain crate-local. The examples below retain the original

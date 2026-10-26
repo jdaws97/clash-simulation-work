@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 const WIDTH: usize = 16;
 const HEIGHT: usize = 20;
 
-fn read(path: &Path) -> io::Result<Image> {
+pub(crate) fn read(path: &Path) -> io::Result<Image> {
     Image::read(&mut BufReader::new(fs::File::open(path)?))?
         .ok_or_else(|| io::Error::other("empty icon"))
 }
 
-fn feature(image: &Image) -> Vec<u8> {
+pub(crate) fn feature(image: &Image) -> Vec<u8> {
     // Ignore counts, card border, level badge and most selected-card highlights.
     let crop = image.crop(Rect::new(
         image.w / 10,
@@ -30,7 +30,7 @@ fn feature(image: &Image) -> Vec<u8> {
     result
 }
 
-fn distance(a: &[u8], b: &[u8]) -> f64 {
+pub(crate) fn distance(a: &[u8], b: &[u8]) -> f64 {
     a.iter()
         .zip(b)
         .map(|(a, b)| (*a as f64 - *b as f64).abs() / 255.0)
@@ -249,8 +249,11 @@ impl Library {
     }
 
     pub fn load(root: &Path) -> io::Result<Self> {
+        Self::load_dir(&root.join("icons"))
+    }
+
+    pub(crate) fn load_dir(dir: &Path) -> io::Result<Self> {
         let mut templates = Vec::new();
-        let dir = root.join("icons");
         if dir.exists() {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
@@ -274,6 +277,19 @@ impl Library {
         Ok(Self { templates })
     }
     pub fn identify(&self, image: &Image) -> (Option<String>, f64) {
+        let scores = self.rank(image);
+        let Some((name, score)) = scores.first() else {
+            return (None, 0.0);
+        };
+        let margin = scores.get(1).map(|s| s.1 - score).unwrap_or(1.0);
+        let accepted = *score <= 0.13 && margin >= 0.012;
+        (
+            accepted.then(|| name.to_string()),
+            (1.0 - score / 0.25).clamp(0.0, 1.0),
+        )
+    }
+
+    pub(crate) fn rank(&self, image: &Image) -> Vec<(String, f64)> {
         let f = feature(image);
         let mut scores = std::collections::BTreeMap::<&str, f64>::new();
         for (name, v) in &self.templates {
@@ -285,15 +301,10 @@ impl Library {
         }
         let mut scores: Vec<_> = scores.into_iter().collect();
         scores.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((name, score)) = scores.first() else {
-            return (None, 0.0);
-        };
-        let margin = scores.get(1).map(|s| s.1 - score).unwrap_or(1.0);
-        let accepted = *score <= 0.13 && margin >= 0.012;
-        (
-            accepted.then(|| name.to_string()),
-            (1.0 - score / 0.25).clamp(0.0, 1.0),
-        )
+        scores
+            .into_iter()
+            .map(|(name, score)| (name.to_owned(), score))
+            .collect()
     }
 }
 

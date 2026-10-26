@@ -1,5 +1,32 @@
 # M2 icon library
 
+## VA1 source-specific libraries
+
+`va1-slots/` and `va1-army/` contain additional `Name--va1-ID.txt` features in
+the same 960-byte, 16×20 RGB text format. They are loaded explicitly by
+`timeline-icons`; the original M2/M3 root library is preserved.
+`reviewed-va1-clusters.tsv` records the manually viewed representatives and
+their reviewed labels, including `Mixed shifted`, `Blank` and `Unknown`.
+Those three labels are rejection classes and never become card names.
+
+All 11,008 saved Patman crops were partitioned by source geometry and clustered
+at mean RGB distance 0.080. A deterministic random 200-file audit was selected
+first; its features and exact duplicates (219 files total) were excluded from
+training. Positive training labels require another same-source, same-name
+representative within 0.11, and no different label within 0.055. Rejection
+examples are retained. `local/evidence/web-videos/va1/review/training-screen.tsv`
+records every inclusion and rejection. No thresholds were selected using the
+held-out audit. Runtime matching retains distance ≤0.13 and inter-name margin
+≥0.012. Timeline identity anchors additionally require the existing tempo
+name-confidence threshold 0.8 (a similarity score, not a probability).
+
+Held-out raw classification: 96/103 named predictions correct (93.2%), with
+97/200 abstentions (48.5%). Army crops: 81/85 correct, 22/107 abstentions.
+Slot crops: 15/18 correct, 75/93 abstentions. These measurements expose a weak
+slot classifier; they do not certify timeline actions. See
+[ACTION_TIMELINES.md](../../../../docs/ACTION_TIMELINES.md) for denominators,
+the independent truth manifest, conservative timeline screening and gaps.
+
 Each `Name--variant.txt` contains 960 decimal RGB bytes: a 16×20 portrait
 feature, sampled from x=10–90%, y=20–80% of its saved card crop. Counts, level
 badges and most borders lie outside this region. Files are about 3–4 KiB each;
