@@ -43,9 +43,14 @@ fn instance(grid: &Grid, key: &str, x: f64, y: f64, size: f64) -> Value {
     })
 }
 
-pub fn record(source: &Source, rules: &Path) -> Result<Value, String> {
+/// `offset` (dx, dy) in tiles corrects a screenshot's grid: positive dy means
+/// its labels sat too high (see `sprites::calibrate`).
+pub fn record(source: &Source, rules: &Path, offset: (f64, f64)) -> Result<Value, String> {
     let layout = read_json(&source.layout)?;
-    let grid = Grid::from_json(&read_json(&source.grid)?)?;
+    let mut grid = Grid::from_json(&read_json(&source.grid)?)?;
+    let tile = (grid.a * grid.a + grid.b * grid.b).sqrt();
+    grid.cx -= offset.0 * tile;
+    grid.top += offset.1 * tile;
     let sizes = sizes(rules)?;
     let (width, height) = image::image_dimensions(&source.image)
         .map_err(|e| format!("{}: {e}", source.image.display()))?;

@@ -33,6 +33,8 @@ pub struct Image {
     pub tile_px: f64,
     /// Village bounding box in source pixels: x0, y0, x1, y1.
     pub village: [f64; 4],
+    /// Isometric grid of a labelled screenshot (None for unlabelled frames).
+    pub grid: Option<crate::geometry::Grid>,
     pub instances: Vec<Instance>,
 }
 
@@ -166,6 +168,7 @@ impl Dataset {
                 tile_px: number(record, "tile_px")?,
                 // The 44x44 village diamond's extreme points.
                 village: [cx - 44.0 * a, top, cx + 44.0 * a, top + 88.0 * b],
+                grid: Some(crate::geometry::Grid { cx, top, a, b }),
                 instances,
             });
         }
@@ -262,6 +265,7 @@ mod tests {
             pixels: (0..200 * 100 * 3).map(|i| (i % 251) as u8).collect(),
             tile_px: 20.0,
             village: [0.0, 0.0, 200.0, 100.0],
+            grid: None,
             instances: vec![Instance {
                 class: 3,
                 x: 120.0,

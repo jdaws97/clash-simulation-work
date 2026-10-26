@@ -94,6 +94,18 @@ impl Detector {
         }
     }
 
+    /// The 64-channel stride-4 feature map the heads read from.
+    pub fn features(&self, x: Tensor<4>) -> Tensor<4> {
+        let x = self.stem.forward(x);
+        let s4 = self.down4b.forward(self.down4a.forward(x));
+        let s8 = self.down8b.forward(self.down8a.forward(s4.clone()));
+        let s16 = self
+            .down16c
+            .forward(self.down16b.forward(self.down16a.forward(s8.clone())));
+        let x = self.up8.forward(s16, s8);
+        self.head.forward(self.up4.forward(x, s4))
+    }
+
     /// Returns (heatmap probabilities [N, C, H/4, W/4], offsets [N, 2, H/4, W/4]).
     pub fn forward(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
         let x = self.stem.forward(x);

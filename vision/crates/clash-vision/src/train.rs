@@ -91,6 +91,7 @@ fn samples_parallel(
     dataset: &Dataset,
     train: &[usize],
     config: &Config,
+    bank: Option<&crate::synth::Bank>,
     seeds: Vec<u64>,
 ) -> Vec<Sample> {
     std::thread::scope(|scope| {
@@ -99,7 +100,18 @@ fn samples_parallel(
             .map(|seed| {
                 scope.spawn(move || {
                     let mut rng = Rng::new(seed);
-                    random_sample(dataset, train, config.width, config.height, &mut rng)
+                    // Half the batch gets pasted sprites when a sprite bank is given.
+                    match bank {
+                        Some(bank) if rng.unit() < 0.5 => crate::synth::sample(
+                            dataset,
+                            train,
+                            bank,
+                            config.width,
+                            config.height,
+                            &mut rng,
+                        ),
+                        _ => random_sample(dataset, train, config.width, config.height, &mut rng),
+                    }
                 })
             })
             .collect();
@@ -114,6 +126,7 @@ pub fn train(
     dataset: &Dataset,
     holdout: &[String],
     config: &Config,
+    bank: Option<&crate::synth::Bank>,
     out: &Path,
 ) -> Result<Detector, String> {
     let train: Vec<usize> = (0..dataset.images.len())
@@ -131,7 +144,7 @@ pub fn train(
     let mut window = 0.0;
     for step in 0..config.steps {
         let seeds = (0..config.batch).map(|_| seed.next_u64()).collect();
-        let samples = samples_parallel(dataset, &train, config, seeds);
+        let samples = samples_parallel(dataset, &train, config, bank, seeds);
         let batch = batch_tensors(&samples, classes, config.width, config.height, &device);
         let loss = loss(&model, batch);
         window += loss.clone().into_scalar::<f32>() as f64;
@@ -244,21 +257,26 @@ fn group(key: &str) -> &'static str {
     }
 }
 
-/// Evaluate on whole held-out images with a tiled sweep at a fixed zoom.
-pub fn evaluate(
-    model: &Detector,
-    dataset: &Dataset,
-    names: &[String],
-    tile_px: f64,
-) -> serde_json::Value {
+/// One held-out crop's ground truth and peaks (decoded at a low threshold).
+struct Scored {
+    targets: Vec<(usize, f64, f64)>,
+    peaks: Vec<(usize, f64, f64, f32)>,
+    /// One tile edge in output cells.
+    cell: f64,
+}
+
+/// Tiled sweep over the held-out images at a fixed zoom; peaks kept above 0.2.
+fn sweep(model: &Detector, dataset: &Dataset, names: &[String], tile_px: f64) -> Vec<Scored> {
     let device = Device::cuda(0);
     let model = model.clone().to_device(&device);
     let (width, height) = (512usize, 288usize);
     let (ow, oh) = (width / STRIDE, height / STRIDE);
     let classes = dataset.classes.len();
-    // group -> [gt, matched@0.5, matched@1.0, predicted, correct@1.0]
-    let mut totals: std::collections::BTreeMap<&str, [usize; 5]> = Default::default();
-    let mut per_class: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+    let margin = tile_px / STRIDE as f64;
+    let inside = |x: f64, y: f64| {
+        x >= margin && y >= margin && x < ow as f64 - margin && y < oh as f64 - margin
+    };
+    let mut out = Vec::new();
     for image in dataset.images.iter().filter(|i| names.contains(&i.name)) {
         let scale = tile_px / image.tile_px;
         let [vx0, vy0, vx1, vy1] = image.village;
@@ -273,68 +291,133 @@ pub fn evaluate(
                 let (heat, off) = model.forward(x);
                 let heat: Vec<f32> = heat.into_data().try_to_vec::<f32>().unwrap_or_default();
                 let off: Vec<f32> = off.into_data().try_to_vec::<f32>().unwrap_or_default();
-                let peaks = decode(&heat, &off, classes, oh, ow, 0.3);
                 // Score only the interior: one tile from each crop edge.
-                let margin = tile_px / STRIDE as f64;
-                let inside = |x: f64, y: f64| {
-                    x >= margin && y >= margin && x < ow as f64 - margin && y < oh as f64 - margin
-                };
-                let cell = tile_px / STRIDE as f64; // one tile edge in output cells
-                let mut used = vec![false; peaks.len()];
-                for &(class, gx, gy, _) in sample.targets.iter().filter(|t| inside(t.1, t.2)) {
-                    let key = dataset.classes[class].as_str();
-                    let entry = totals.entry(group(key)).or_default();
-                    entry[0] += 1;
-                    let pc = per_class.entry(key.to_owned()).or_default();
-                    pc[0] += 1;
-                    let best = peaks
+                out.push(Scored {
+                    targets: sample
+                        .targets
                         .iter()
-                        .enumerate()
-                        .filter(|(i, p)| !used[*i] && p.0 == class)
-                        .map(|(i, p)| (i, ((p.1 - gx).powi(2) + (p.2 - gy).powi(2)).sqrt()))
-                        .min_by(|a, b| a.1.total_cmp(&b.1));
-                    if let Some((i, d)) = best {
-                        if d <= cell {
-                            used[i] = true;
-                            entry[2] += 1;
-                            pc[1] += 1;
-                            if d <= 0.5 * cell {
-                                entry[1] += 1;
-                            }
-                        }
-                    }
-                }
-                for (i, p) in peaks.iter().enumerate() {
-                    if inside(p.1, p.2) {
-                        let entry = totals.entry(group(&dataset.classes[p.0])).or_default();
-                        entry[3] += 1;
-                        if used[i] {
-                            entry[4] += 1;
-                        }
-                        per_class.entry(dataset.classes[p.0].clone()).or_default()[2] += 1;
-                    }
-                }
+                        .filter(|t| inside(t.1, t.2))
+                        .map(|t| (t.0, t.1, t.2))
+                        .collect(),
+                    peaks: decode(&heat, &off, classes, oh, ow, 0.2)
+                        .into_iter()
+                        .filter(|p| inside(p.1, p.2))
+                        .collect(),
+                    cell: tile_px / STRIDE as f64,
+                });
                 cx += cw * 0.75;
             }
             cy += ch * 0.75;
         }
     }
+    out
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
+/// Group recall/precision at `threshold`, plus class-agnostic recall and the
+/// most common class confusions (building GT matched only by another class).
+fn score(dataset: &Dataset, crops: &[Scored], threshold: f32) -> serde_json::Value {
+    // group -> [gt, matched@0.5, matched@1.0, predicted, correct@1.0, located@1.0]
+    let mut totals: std::collections::BTreeMap<&str, [usize; 6]> = Default::default();
+    let mut confusion: std::collections::BTreeMap<String, usize> = Default::default();
+    for crop in crops {
+        let peaks: Vec<_> = crop.peaks.iter().filter(|p| p.3 >= threshold).collect();
+        let mut used = vec![false; peaks.len()];
+        for &(class, gx, gy) in &crop.targets {
+            let key = dataset.classes[class].as_str();
+            let entry = totals.entry(group(key)).or_default();
+            entry[0] += 1;
+            let best = peaks
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| !used[*i] && p.0 == class)
+                .map(|(i, p)| (i, distance((p.1, p.2), (gx, gy))))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((i, d)) if d <= crop.cell => {
+                    used[i] = true;
+                    entry[2] += 1;
+                    entry[5] += 1;
+                    if d <= 0.5 * crop.cell {
+                        entry[1] += 1;
+                    }
+                }
+                _ => {
+                    // Located but misclassified: any other non-wall peak nearby.
+                    let other = peaks
+                        .iter()
+                        .filter(|p| dataset.classes[p.0] != "wall" && p.0 != class)
+                        .map(|p| (p.0, distance((p.1, p.2), (gx, gy))))
+                        .filter(|(_, d)| *d <= crop.cell)
+                        .min_by(|a, b| a.1.total_cmp(&b.1));
+                    if let Some((wrong, _)) = other {
+                        entry[5] += 1;
+                        *confusion
+                            .entry(format!("{}->{}", key, dataset.classes[wrong]))
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (i, p) in peaks.iter().enumerate() {
+            let entry = totals.entry(group(&dataset.classes[p.0])).or_default();
+            entry[3] += 1;
+            if used[i] {
+                entry[4] += 1;
+            }
+        }
+    }
+    let mut confusion: Vec<_> = confusion.into_iter().collect();
+    confusion.sort_by_key(|c| std::cmp::Reverse(c.1));
+    confusion.truncate(15);
     let groups: serde_json::Map<String, serde_json::Value> = totals
         .iter()
-        .map(|(name, [gt, m05, m10, pred, ok])| {
+        .map(|(name, [gt, m05, m10, pred, ok, located])| {
+            let ratio = |a: usize, b: usize| (a as f64 / b.max(1) as f64 * 1000.0).round() / 1000.0;
             (
                 name.to_string(),
-                json!({"gt": gt, "recall_0.5": *m05 as f64 / (*gt).max(1) as f64,
-                       "recall_1.0": *m10 as f64 / (*gt).max(1) as f64,
-                       "predicted": pred, "precision_1.0": *ok as f64 / (*pred).max(1) as f64}),
+                json!({"gt": gt, "recall_0.5": ratio(*m05, *gt), "recall_1.0": ratio(*m10, *gt),
+                       "located_any_class_1.0": ratio(*located, *gt),
+                       "predicted": pred, "precision_1.0": ratio(*ok, *pred)}),
             )
         })
         .collect();
-    let classes: serde_json::Map<String, serde_json::Value> = per_class
+    json!({"threshold": threshold, "groups": groups, "top_confusions": confusion})
+}
+
+/// Evaluate held-out images at a fixed zoom over a range of peak thresholds.
+pub fn evaluate(
+    model: &Detector,
+    dataset: &Dataset,
+    names: &[String],
+    tile_px: f64,
+) -> serde_json::Value {
+    let crops = sweep(model, dataset, names, tile_px);
+    let thresholds: Vec<_> = [0.3f32, 0.45, 0.6]
         .iter()
-        .map(|(name, [gt, hit, pred])| {
-            (name.clone(), json!({"gt": gt, "recall_1.0": *hit as f64 / (*gt).max(1) as f64, "predicted": pred}))
-        })
+        .map(|&t| score(dataset, &crops, t))
         .collect();
-    json!({"images": names, "tile_px": tile_px, "groups": groups, "classes": classes})
+    json!({"images": names, "tile_px": tile_px, "crops": crops.len(), "by_threshold": thresholds})
+}
+
+/// Load a trained detector and its class list (saved next to it as JSON).
+pub fn load(weights: &Path) -> Result<(Detector, Vec<String>), String> {
+    let meta = crate::overlay::read_json(&weights.with_extension("json"))?;
+    let classes: Vec<String> = meta
+        .get("classes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("model metadata has no classes")?
+        .iter()
+        .filter_map(|c| c.as_str().map(str::to_owned))
+        .collect();
+    let device = Device::cuda(0);
+    let mut model = Detector::new(classes.len(), &device);
+    let mut store = BurnpackStore::from_file(weights);
+    model
+        .load_from(&mut store)
+        .map_err(|e| format!("{}: {e}", weights.display()))?;
+    Ok((model, classes))
 }
