@@ -25,6 +25,34 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Learn only explicitly reviewed count words. Full-height numerals and a
+    /// separate short x prefix prevent borders or clipped digits becoming labels.
+    pub(crate) fn count_reference(&mut self, image: &Image, value: u32) -> usize {
+        let labels: Vec<_> = format!("x{value}").chars().collect();
+        let mut added = 0;
+        for y in 0..=image.h.saturating_sub(18) {
+            let window = image.crop(crate::image::Rect::new(0, y, image.w, 18));
+            for threshold in [175, 145, 115, 95] {
+                let mut glyphs = Mask::white(&window, threshold).glyphs();
+                glyphs.retain(|(rect, _)| !(rect.w <= 3 && rect.h == window.h));
+                if glyphs.len() != labels.len()
+                    || !(6..=16).contains(&glyphs[0].0.h)
+                    || glyphs[1..]
+                        .iter()
+                        .any(|(r, _)| !(12..=17).contains(&r.h) || r.h <= glyphs[0].0.h)
+                {
+                    continue;
+                }
+                for ((_, glyph), label) in glyphs.into_iter().zip(&labels) {
+                    self.templates
+                        .push(("count".to_owned(), *label, glyph.normalized()));
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
     pub fn count_prefix(&self, glyph: &Mask) -> bool {
         let normalized = glyph.normalized();
         self.templates
@@ -214,6 +242,31 @@ impl Reader {
     }
 
     fn count_at(&self, image: &Image, threshold: u8) -> Reading {
+        self.count_at_height(image, threshold, 9)
+    }
+
+    /// Native 1280x576 phone counts have 13-pixel numerals. The legacy
+    /// 12-pixel search window clips them and can turn a printed 3 into 1.
+    /// Keep this separate so saved VA1 extraction is not silently changed.
+    pub(crate) fn dense_count(&self, image: &Image) -> Reading {
+        let mut best = Reading::missing();
+        let height = 18;
+        if image.h < height {
+            return best;
+        }
+        for y in 0..=image.h - height {
+            let window = image.crop(crate::image::Rect::new(0, y, image.w, height));
+            for threshold in [175, 145, 115, 95, 75] {
+                let reading = self.count_at_height(&window, threshold, 12);
+                if reading.value.is_some() && reading.confidence > best.confidence {
+                    best = reading;
+                }
+            }
+        }
+        best
+    }
+
+    fn count_at_height(&self, image: &Image, threshold: u8, minimum_height: usize) -> Reading {
         let mask = Mask::white(image, threshold);
         let mut glyphs = mask.glyphs();
         // A selected card has a thin white border next to the printed count.
@@ -227,7 +280,7 @@ impl Reader {
         }
         if glyphs[1..]
             .iter()
-            .any(|(r, _)| r.h < 9 || r.h >= image.h || r.w < 2)
+            .any(|(r, _)| r.h < minimum_height || r.h >= image.h || r.w < 2)
         {
             return Reading::missing();
         }

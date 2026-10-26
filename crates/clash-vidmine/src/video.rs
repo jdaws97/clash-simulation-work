@@ -109,9 +109,27 @@ pub struct Stream {
 
 impl Stream {
     pub fn new(video: &Path, filter: &str) -> io::Result<Self> {
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-threads", "2", "-i"])
-            .arg(video)
+        Self::open(video, filter, None)
+    }
+
+    pub fn range(video: &Path, filter: &str, start: f64, end: f64) -> io::Result<Self> {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+            return Err(io::Error::other("invalid video range"));
+        }
+        Self::open(video, filter, Some((start, end)))
+    }
+
+    fn open(video: &Path, filter: &str, range: Option<(f64, f64)>) -> io::Result<Self> {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-v", "error", "-threads", "2"]);
+        if let Some((start, _)) = range {
+            command.args(["-ss", &format!("{start:.6}")]);
+        }
+        command.arg("-i").arg(video);
+        if let Some((start, end)) = range {
+            command.args(["-t", &format!("{:.6}", end - start)]);
+        }
+        let mut child = command
             .args([
                 "-filter_complex_threads",
                 "1",

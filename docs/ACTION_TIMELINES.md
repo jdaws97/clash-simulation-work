@@ -7,6 +7,13 @@ validated against video. This report distinguishes reproducible artifact
 measurements (**CONFIRMED**) from interpretations of player behavior
 (**SUSPECTED**).
 
+The later [VA2 source-video pilot](ACTION_RECORDS.md) found material naming
+corrections in `WRFPgMQfRmI` and re-extracted dense observations for its 18
+attacks. It still misses the full-action target and has no successful Patman
+simulator comparison. VA1 artifacts and the measurements below were not
+rewritten; their crop-label agreement is not a semantic validation of complete
+human action records.
+
 ## Scope and reproduction
 
 The selection is the 12 IDs in

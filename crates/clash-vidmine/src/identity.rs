@@ -804,7 +804,7 @@ pub fn update(root: &Path, templates: &Path) -> io::Result<()> {
     fs::write(root.join("levels.tsv"), table)
 }
 
-fn frame_cards(image: &Image, levels: &Levels) -> Vec<(Rect, Value)> {
+pub(crate) fn frame_cards(image: &Image, levels: &Levels) -> Vec<(Rect, Value)> {
     let top = image.h * 65 / 100;
     let area = Rect::new(0, top, image.w, image.h - top);
     let mask = Mask::white(&image.crop(area), 150);

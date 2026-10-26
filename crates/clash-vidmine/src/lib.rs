@@ -1,5 +1,10 @@
 mod action_counts;
 mod action_icons;
+mod actions;
+mod actions_cards;
+mod actions_curves;
+mod actions_positions;
+mod actions_review;
 mod appearance;
 mod audit;
 mod camera;
@@ -100,6 +105,10 @@ pub fn run(mut args: Vec<String>) -> io::Result<()> {
     args.insert(0, "vidmine".to_owned());
     let input = || argument(&args, 2, "video or directory").map(Path::new);
     match args.get(1).map(String::as_str) {
+        Some("actions") => actions::command(&args[2..], Path::new(TEMPLATE_DIR)),
+        Some("actions-positions") => actions_positions::command(&args[2..]),
+        Some("actions-curves") => actions_curves::command(&args[2..]),
+        Some("actions-score") => actions_review::command(&args[2..]),
         Some("tempo") => tempo::command(&args[2..]),
         Some("timelines") => timelines::command(&args[2..]),
         Some("timeline-summary") => timelines::summarize(input()?),
@@ -495,6 +504,10 @@ pub fn run(mut args: Vec<String>) -> io::Result<()> {
             ));
             println!("vidmine probe VIDEO [--out DIR]\nvidmine extract VIDEO --out DIR\nvidmine positions VIDEO --out DIR\nvidmine resegment DIR\nvidmine icons DIR\nvidmine timing DIR\nvidmine verify DIR\nvidmine summary DIR\nvidmine audit VIDEO --out DIR\nvidmine score DIR\nvidmine icon-cluster DIR\nvidmine icon-learn DIR\nvidmine icon-audit DIR\nvidmine label-hud|label-icons|label-positions DIR\nvidmine score-positions DIR\nvidmine cleanup\nvidmine bootstrap VIDEO clock|damage|count|counts TIME...\nvidmine bootstrap-box VIDEO KIND X Y W H TIME...\nvidmine label-crop VIDEO NAME TIME X Y W H\nvidmine sample VIDEO TIME /tmp/vidmine-work/frame.ppm");
             println!(concat!(
+                "vidmine actions VIDEO --out DIR [--in MINED_DIR] [--profile JSON] [--attack N]\n",
+                "vidmine actions-score ACTIONS --truth JSON --out JSON\n",
+                "vidmine actions-curves --in DIR --out JSON [--truth HUD_JSON]\n",
+                "vidmine actions-positions VIDEO --in ACTIONS --out JSON [--attack N] [--truth JSON]\n",
                 "vidmine tempo --in DIR --out FILE\n",
                 "vidmine timelines --in DIR --ids TSV --out JSON\n",
                 "vidmine timeline-summary JSON\n",

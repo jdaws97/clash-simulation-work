@@ -1,5 +1,36 @@
 # vidmine M4
 
+## VA2: dense source-video pilot
+
+`clash video actions VIDEO --out DIR [--in MINED_DIR] [--profile JSON] [--attack N]`
+re-decodes a 1280x576 phone recording at 10 fps and refines short count changes
+at 60 fps. It follows card identity across bar motion, retains raw observations
+and interval-censored decreases, and records unverified hero transitions.
+`--in` supplies existing attack intervals; by default it reads
+`local/web-videos/VIDEO_STEM`. Output must be separate from those saved inputs.
+The runtime uses installed ffmpeg/ffprobe and std-only Rust, with no acquisition.
+
+An optional source-specific profile supplies `width`, `height`, and `references`
+entries `{card, kind, video_t, rect}`. Kinds are `troop`, `spell`, `siege`, `hero`;
+rectangles are native `[x,y,width,height]`. `count_references` entries use
+`{video_t, rect, value}` for explicitly reviewed complete count words. Reference
+times belong to that exact video. Profile names form a closed identity set;
+the original/VA1 libraries remain the default when no profile is supplied.
+
+`actions-score ACTIONS_JSON --truth JSON --out JSON` compares partial interval
+labels with one-to-one, count-weighted matching. Wide matches cannot certify
+point-time accuracy. `actions-curves --in DIR --out JSON [--truth HUD_JSON]`
+keeps missing countdown bins null and records early triples separately from
+their timer resets. `actions-positions VIDEO --in ACTIONS_JSON --out JSON
+[--attack N] [--truth JSON]` produces unaccepted screen appearance proposals.
+It does not certify absolute tiles or create an executable replay.
+
+The Patman pilot misses the full-action recall target and has no successful
+Patman simulator comparison. See [ACTION_RECORDS.md](../../docs/ACTION_RECORDS.md)
+for measured denominators, the partial truth set, failed base/replay drafts,
+source-specific naming corrections and remaining work. Hero and siege actions,
+complete inventories and absolute deployment tiles remain unfinished.
+
 ## VA1: saved-data action timelines
 
 This offline pass reads existing attack JSON and `readings.jsonl`. It neither
