@@ -1,9 +1,12 @@
 //! clash-vision: trained detectors for attack-video frames (see docs/VISION_PLAN.md).
 
+mod dataset;
 mod geometry;
 mod labels;
+mod model;
 mod overlay;
 mod smoke;
+mod train;
 
 use std::path::{Path, PathBuf};
 
@@ -75,6 +78,93 @@ fn run(args: &[String]) -> Result<(), String> {
                 &flag(args, "--out")?,
             )?;
             println!("overlay: {buildings} buildings, {walls} walls, unknown keys {unknown:?}");
+            Ok(())
+        }
+        Some("train") => {
+            let value = |name: &str, default: &str| -> String {
+                args.iter()
+                    .position(|arg| arg == name)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+                    .unwrap_or_else(|| default.to_owned())
+            };
+            let number = |name: &str, default: &str| -> Result<usize, String> {
+                value(name, default)
+                    .parse()
+                    .map_err(|_| format!("{name} must be an integer"))
+            };
+            let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
+            let holdout: Vec<String> = value("--holdout", "rb10,t18d")
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+            let config = train::Config {
+                steps: number("--steps", "6000")?,
+                batch: number("--batch", "16")?,
+                width: number("--width", "384")?,
+                height: number("--height", "256")?,
+                lr: value("--lr", "0.001")
+                    .parse()
+                    .map_err(|_| "--lr must be a number")?,
+                seed: number("--seed", "1")? as u64,
+            };
+            let out = flag(args, "--out")?;
+            println!(
+                "classes {} ({}), train images {}, holdout {:?}",
+                dataset.classes.len(),
+                dataset.classes.join(","),
+                dataset.images.len() - holdout.len(),
+                holdout
+            );
+            let model = train::train(&dataset, &holdout, &config, &out)?;
+            let mut report = serde_json::Map::new();
+            for tile_px in [28.0, 36.0, 44.0] {
+                let result = train::evaluate(&model, &dataset, &holdout, tile_px);
+                println!("eval at {tile_px} px/tile: {}", result["groups"]);
+                report.insert(format!("tile_px_{tile_px}"), result);
+            }
+            std::fs::write(
+                out.with_extension("eval.json"),
+                serde_json::Value::Object(report).to_string(),
+            )
+            .map_err(|e| e.to_string())
+        }
+        Some("samples") => {
+            // Render random training crops with their target centres, for review.
+            let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
+            let out = flag(args, "--out")?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let train: Vec<usize> = (0..dataset.images.len()).collect();
+            let mut rng = dataset::Rng::new(7);
+            let (w, h) = (384usize, 256usize);
+            for n in 0..8 {
+                let sample = dataset::random_sample(&dataset, &train, w, h, &mut rng);
+                let mut canvas = image::RgbImage::new(w as u32, h as u32);
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = |c: usize| (sample.image[(c * h + y) * w + x] * 255.0) as u8;
+                        canvas.put_pixel(x as u32, y as u32, image::Rgb([px(0), px(1), px(2)]));
+                    }
+                }
+                for &(class, ox, oy, _) in &sample.targets {
+                    let color = if dataset.classes[class] == "wall" {
+                        image::Rgb([255, 255, 0])
+                    } else {
+                        image::Rgb([255, 0, 255])
+                    };
+                    let (cx, cy) = ((ox * 4.0) as i64, (oy * 4.0) as i64);
+                    for d in -3i64..=3 {
+                        for (x, y) in [(cx + d, cy), (cx, cy + d)] {
+                            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                                canvas.put_pixel(x as u32, y as u32, color);
+                            }
+                        }
+                    }
+                }
+                canvas
+                    .save(out.join(format!("sample-{n}.png")))
+                    .map_err(|e| e.to_string())?;
+            }
             Ok(())
         }
         Some("labels") => {

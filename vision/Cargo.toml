@@ -10,6 +10,6 @@ edition = "2021"
 publish = false
 
 [workspace.dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "cuda", "flex"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "store", "cuda", "flex"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 serde_json = "=1.0.154"
