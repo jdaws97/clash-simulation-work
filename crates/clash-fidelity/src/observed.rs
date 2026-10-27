@@ -82,6 +82,55 @@ fn event_actions(replay: &Json, key: &str, jitter: f64, rng: &mut PyRandom) -> V
     actions
 }
 
+/// The attacker's army: from the share code, or from an explicit inventory
+/// when there is none.
+fn replay_build(args: &Arguments, battle: &Json) -> Result<Json, String> {
+    let town_hall = number(battle, "attacker_th", 16.0) as i64;
+    match text(battle, "armyShareCode", "") {
+        "" if battle.get("inventory").is_some() => {
+            Ok(inventory_build(battle.at("inventory"), town_hall))
+        }
+        code => Decoder::load(&args.root)?.build(code, town_hall, 0),
+    }
+}
+
+/// An army build from an explicit inventory (counts read off a video's army
+/// pane) instead of a share code. Siege machines count as troops, clan castle
+/// spells and troops as cc; hero equipment is unknown, so heroes take the
+/// compiler's fallback loadout.
+fn inventory_build(inventory: &Json, town_hall: i64) -> Json {
+    let counts = |key: &str| {
+        let mut out = obj([] as [(&str, Json); 0]);
+        if let Some(map) = inventory.get(key).filter(|v| !v.is_null()) {
+            for (name, count) in map.obj() {
+                let previous = number(&out, name, 0.0);
+                put(&mut out, name, num(previous + count.f64()));
+            }
+        }
+        out
+    };
+    let mut troops = counts("troops");
+    for (name, count) in counts("siege").obj() {
+        put(&mut troops, name, count.clone());
+    }
+    let mut cc = counts("cc_spells");
+    for (name, count) in counts("cc_troops").obj() {
+        put(&mut cc, name, count.clone());
+    }
+    obj([
+        ("archetype", string("log-video")),
+        ("build", num(1.0)),
+        ("th", num(town_hall as f64)),
+        ("share", num(1.0)),
+        ("three_star", num(0.0)),
+        ("troops", troops),
+        ("spells", counts("spells")),
+        ("cc", cc),
+        ("heroes", arr(list(inventory, "heroes").iter().cloned())),
+        ("loadouts", obj([] as [(&str, Json); 0])),
+    ])
+}
+
 fn one(
     args: &Arguments,
     compiler: &Compiler<'_>,
@@ -92,17 +141,17 @@ fn one(
     level_mode: &str,
     jitter: f64,
 ) -> Result<Json, String> {
-    let b = replay.at("battle");
-    let decoder = Decoder::load(&args.root)?;
-    let build = decoder.build(
-        text(b, "armyShareCode", ""),
-        number(b, "attacker_th", 16.0) as i64,
-        0,
-    )?;
+    let build = replay_build(args, replay.at("battle"))?;
     let mut base = replay::plan(compiler, &build, 0.0, seed, 1.0, "generic")?;
     put(&mut base, "strength", num(strength));
     let source = text(replay.at("source"), "layout", "");
-    let layout = layout(args, &resolve(&args.root, source))?;
+    // A video replay's layout carries the defender's own levels; the user's
+    // recorded attacks take them from the private account.
+    let layout = if text(replay.at("source"), "levels", "") == "layout" {
+        read(&resolve(&args.root, source))?
+    } else {
+        layout(args, &resolve(&args.root, source))?
+    };
     let mut rng = PyRandom::new(seed);
     let drops = event_actions(replay, "deployments", jitter, &mut rng);
     let casts = event_actions(replay, "spells", jitter, &mut rng);
@@ -415,11 +464,7 @@ pub fn run_file(
     path: &Path,
 ) -> Result<Json, String> {
     let replay = read(path)?;
-    let build = Decoder::load(&args.root)?.build(
-        text(replay.at("battle"), "armyShareCode", ""),
-        number(replay.at("battle"), "attacker_th", 16.0) as i64,
-        0,
-    )?;
+    let build = replay_build(args, replay.at("battle"))?;
     let family = clash_plans::armies::family_of(&build).unwrap_or("unclassified");
     let cal = replay::current_strength(
         compiler,

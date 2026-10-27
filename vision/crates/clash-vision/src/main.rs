@@ -5,6 +5,7 @@ mod candidates;
 mod dataset;
 mod deploy;
 mod detect;
+mod export;
 mod gallery;
 mod geometry;
 mod goldeval;
@@ -1137,6 +1138,99 @@ fn run(args: &[String]) -> Result<(), String> {
                         ),
                     });
                 }
+                // Heroes: the card reader saw each hero card's state over time.
+                // A deployed hero cannot be recalled, so its deploy is the last
+                // change into a deployed state (health strip or grey) after which
+                // the card never shows "not deployed" again; its first grey state
+                // after that is the ability (or death: the card cannot tell).
+                let mut by_hero: std::collections::BTreeMap<String, Vec<(f64, String)>> =
+                    Default::default();
+                for tr in attack["hero_transitions"].as_array().into_iter().flatten() {
+                    if let (Some(card), Some(t), Some(state)) = (
+                        tr["card"].as_str(),
+                        tr["video_t"].as_f64(),
+                        tr["state"].as_str(),
+                    ) {
+                        by_hero
+                            .entry(card.to_owned())
+                            .or_default()
+                            .push((t, state.to_owned()));
+                    }
+                }
+                let mut abilities: Vec<(String, f64)> = Vec::new();
+                for (hero, mut states) in by_hero {
+                    states.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let last_undeployed = states
+                        .iter()
+                        .rposition(|s| s.1 == "coloured_no_health_strip");
+                    let Some(deploy) = states.get(last_undeployed.map_or(0, |i| i + 1)) else {
+                        continue;
+                    };
+                    let deploy_t = deploy.0;
+                    if let Some(grey) = states
+                        .iter()
+                        .find(|s| s.0 > deploy_t && s.1 == "grey_ability_or_death")
+                    {
+                        abilities.push((hero.clone(), grey.0));
+                    }
+                    // The card changes after the tap: search the 1.4 s before.
+                    let before = video::frame_at(&video, deploy_t - 1.6, w, h)?;
+                    let after = (0..8)
+                        .map(|k| video::frame_at(&video, deploy_t - 1.4 + 0.2 * k as f64, w, h))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let gone = video::frame_at(&video, deploy_t + 0.8, w, h)?;
+                    let frame_layout =
+                        matched_layout(format!("{n}@{deploy_t}"), &after[7], &stitched);
+                    let frame_tile = frame_layout
+                        .as_ref()
+                        .and_then(|l| l["tile_px"].as_f64())
+                        .unwrap_or(tile_px);
+                    let radii: Vec<f64> = [0.45, 0.55, 0.65, 0.75]
+                        .iter()
+                        .map(|f| f * frame_tile)
+                        .collect();
+                    let Some((x, y, r, score)) =
+                        deploy::locate(&before, &after, &radii, Some(&mask), &[], Some(&gone))
+                            .filter(|d| d.3 >= 40.0)
+                    else {
+                        println!("  {deploy_t:7.2} {hero}: hero deployed, no disc");
+                        continue;
+                    };
+                    let aligned = frame_layout.as_ref().and_then(|fl| {
+                        let grid = geometry::Grid::from_json(&fl["grid"]).ok()?;
+                        let (dx, dy, hits, second) =
+                            deploy::align(&deploy::layout_tiles(fl), &stitched);
+                        let hits = if hits >= second + 3 { hits } else { 0 };
+                        let (ox, oy) = grid.project(-dx as f64, -dy as f64);
+                        Some((
+                            geometry::Grid {
+                                cx: ox,
+                                top: oy,
+                                ..grid
+                            },
+                            hits,
+                        ))
+                    });
+                    taps.push(Tap {
+                        card: hero,
+                        start: deploy_t,
+                        count: serde_json::json!(1),
+                        point: (x, y),
+                        radius: r,
+                        score,
+                        repeat: false,
+                        aligned,
+                        frame: after[7].clone(),
+                        frame_scale: (
+                            frame_tile,
+                            frame_layout
+                                .as_ref()
+                                .and_then(|l| l["coherence"].as_f64())
+                                .unwrap_or(0.0),
+                        ),
+                    });
+                }
+                taps.sort_by(|a, b| a.start.total_cmp(&b.start));
                 // Pass 2: a frame aligned on at least 8 shared buildings gives its
                 // grid directly (checked by eye against camera tracking, which
                 // drifts over a whole attack). Other frames take the nearest such
@@ -1276,11 +1370,36 @@ fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                 }
                 report.push(serde_json::json!({"attack": n, "tile_px": tile_px,
-                    "base": stitched_json, "keyframe_layout": base, "actions": out_actions}));
+                    "base": stitched_json, "keyframe_layout": base, "actions": out_actions,
+                    "hero_abilities": abilities.iter().map(|(hero, t)| serde_json::json!({"hero": hero, "video_t": t})).collect::<Vec<_>>()}));
             }
             let out = flag(args, "--out")?;
             std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
                 .map_err(|e| format!("{}: {e}", out.display()))
+        }
+        Some("export-replay") => {
+            // Observed replays from deploys: --deploys D --actions A --drafts DIR
+            // --cards DIR --caps DIR --rules R --th N --out DIR --out-rel PATH
+            // (the out dir relative to the repo, as the replay references it).
+            let th: u32 = optional(args, "--th")
+                .unwrap_or("18")
+                .parse()
+                .map_err(|e| format!("--th: {e}"))?;
+            let written = export::run(
+                &flag(args, "--deploys")?,
+                &flag(args, "--actions")?,
+                &flag(args, "--drafts")?,
+                &flag(args, "--cards")?,
+                &flag(args, "--caps")?,
+                &flag(args, "--rules")?,
+                th,
+                &flag(args, "--out")?,
+                optional(args, "--out-rel").ok_or("missing --out-rel")?,
+            )?;
+            for path in written {
+                println!("{path}");
+            }
+            Ok(())
         }
         Some("deploy-check") => {
             // Tap-disc locator against hand-placed deploy points:
