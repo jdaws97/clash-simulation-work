@@ -306,7 +306,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         // `generate_style` keeps one style; Design ignores the zone.
         let seeds = integer(&config, "generate_seeds", 5)?;
         let only = config.get("generate_style").and_then(Json::opt_str);
-        // Optional Design choices: {"anchors":[min,max],"inside_scale":x,"th_offset":r}.
+        // Optional Design choices: {"anchors":[min,max],"inside_scale":x,"th_offset":r,"gap":g,"pad":p}.
         if let Some(design) = config.get("design") {
             let mut params = crate::design::DesignParams::default();
             if let Some(anchors) = design.get("anchors") {
@@ -319,6 +319,8 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 params.inside_scale = scale.f64();
             }
             params.th_offset = design.get("th_offset").map(Json::f64);
+            params.gap = design.get("gap").map_or(0, |v| v.f64() as i32);
+            params.pad = design.get("pad").map_or(0, |v| v.f64() as i32);
             let template = crate::generate::template(&context, th).map_err(|e| format!("{e:?}"))?;
             let first = integer(&config, "generate_first_seed", 0)?;
             for seed in first..first + seeds {
@@ -416,9 +418,17 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 .take(integer(&config, "population_size", 2)?)
                 .collect()
         };
+        // `family_weights` ({family: weight}) matches the attacks a base really
+        // faces; families it leaves out are dropped.
+        let weights = config.get("family_weights");
         selected
             .into_iter()
-            .map(|genome| (genome.clone(), 1.0))
+            .map(|genome| {
+                let weight =
+                    weights.map_or(1.0, |w| w.get(&genome.plan.family).map_or(0.0, Json::f64));
+                (genome.clone(), weight)
+            })
+            .filter(|(_, weight)| *weight > 0.0)
             .collect()
     };
     let mut corpus = Vec::new();
@@ -998,11 +1008,28 @@ fn score(
                 .zip(reference)
                 .map(|(a, b)| a - b)
                 .collect();
+            // Rows weigh as the summary does: population weight shared within
+            // the army's stratum (equal weights reduce to the plain mean).
+            let mut counts = BTreeMap::<&str, f64>::new();
+            for row in &rows {
+                *counts.entry(&row.stratum).or_default() += 1.0;
+            }
+            let w: Vec<f64> = rows
+                .iter()
+                .map(|row| row.population_weight / counts[row.stratum.as_str()])
+                .collect();
+            let total: f64 = w.iter().sum();
             let n = d.len() as f64;
-            let mean = d.iter().sum::<f64>() / n;
-            let sd =
-                (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
-            (mean, 1.96 * sd / n.sqrt())
+            let mean = d.iter().zip(&w).map(|(x, w)| x * w).sum::<f64>() / total;
+            let variance = d
+                .iter()
+                .zip(&w)
+                .map(|(x, w)| (w * (x - mean)).powi(2))
+                .sum::<f64>()
+                / (total * total)
+                * n
+                / (n - 1.0).max(1.0);
+            (mean, 1.96 * variance.sqrt())
         });
         if first.is_none() {
             first = Some(utilities.clone());

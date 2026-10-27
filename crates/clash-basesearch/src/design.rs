@@ -194,6 +194,9 @@ pub struct DesignParams {
     pub inside_scale: f64,
     /// TH centre this many tiles from the map centre, in a random direction.
     pub th_offset: Option<f64>,
+    /// Free tiles between buildings in a room, and between them and its walls.
+    pub gap: i32,
+    pub pad: i32,
 }
 
 impl Default for DesignParams {
@@ -202,6 +205,8 @@ impl Default for DesignParams {
             anchors: (1, 2),
             inside_scale: 1.0,
             th_offset: None,
+            gap: 0,
+            pad: 0,
         }
     }
 }
@@ -301,7 +306,21 @@ pub fn design_with(
     let mut queue: std::collections::VecDeque<Vec<usize>> = rooms.into();
     while let Some(mut members) = queue.pop_front() {
         members.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
-        let (offsets, w, h) = pack(&members.iter().map(|&i| sizes[i]).collect::<Vec<_>>());
+        // Spacing: footprints packed `gap` apart, then `pad` free tiles to the walls.
+        let (offsets, w, h) = pack(
+            &members
+                .iter()
+                .map(|&i| sizes[i] + params.gap)
+                .collect::<Vec<_>>(),
+        );
+        let (w, h) = (
+            w - params.gap + 2 * params.pad,
+            h - params.gap + 2 * params.pad,
+        );
+        let offsets: Vec<(i32, i32)> = offsets
+            .into_iter()
+            .map(|(dx, dy)| (dx + params.pad, dy + params.pad))
+            .collect();
         let mut best: Option<((i64, i64, i32, i32), (i32, i32))> = None;
         for y in 2..=42 - h {
             for x in 2..=42 - w {
