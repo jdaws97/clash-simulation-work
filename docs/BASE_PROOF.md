@@ -68,3 +68,15 @@ bottleneck.** Next: (a) a short search seeded with public human bases, to test
 whether search improves a good base at all; (b) a generator that builds
 human-like structure (full-map use, compartment rings, spread and
 non-collinear Air Defenses).
+
+### Structure: human bases vs generated (`local/scratch-vs/vstructure.ps1`)
+
+| | Enclosed compartments | Outer radius | Buildings outside walls | Min AD spacing |
+|---|---|---|---|---|
+| user base + 10 public TH16 + 4 TH18 human bases | 8-17 (one TH18: 0) | 25.5-29 | 24-94 (typically 50-75) | 6-25 (typically 11-19) |
+| generated search candidates (cells 1-5) | 0-2 | 20.8-27 | 60-95 | 3-12 |
+
+Compartments are 4-connected non-wall regions (buildings count as non-wall)
+not reachable from the border, area at least 4. No base of either kind has
+three Air Defenses on one line. A `Compartment` generator style with these
+targets is being built on branch `gen-compartment` (Codex, to be reviewed).
