@@ -56,7 +56,7 @@ fn embed(model: &Detector, image: &Image, x: f64, y: f64) -> Vec<f32> {
 
 /// Frame regions covered by Patman's HUD (1280x720 frames): army bar, loot and
 /// player panels, damage counter. Candidates there are UI, not buildings.
-fn in_hud(x: f64, y: f64, width: usize, height: usize) -> bool {
+pub fn in_hud(x: f64, y: f64, width: usize, height: usize) -> bool {
     let (fx, fy) = (x / width as f64, y / height as f64);
     fy > 0.74
         || fy < 0.10

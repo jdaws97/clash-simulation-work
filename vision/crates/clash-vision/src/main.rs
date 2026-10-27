@@ -6,6 +6,7 @@ mod dataset;
 mod detect;
 mod gallery;
 mod geometry;
+mod goldeval;
 mod labels;
 mod model;
 mod overlay;
@@ -70,6 +71,14 @@ fn flag(args: &[String], name: &str) -> Result<PathBuf, String> {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
         .ok_or_else(|| format!("missing {name} PATH"))
+}
+
+/// The value after an optional flag.
+fn optional<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
 }
 
 /// Evaluate the held-out images at three zoom levels; print a summary and save JSON.
@@ -316,51 +325,121 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             // Detector candidates at a mid-range zoom; positions are only seeds for
             // the sprite search, which also estimates the true frame scale.
-            let candidates = candidates::points(&model, &classes, &image, 22.0, 0.2);
-            // Frame scale: the tile size whose sprite matches score best on the
-            // strongest candidates.
-            let probe: Vec<_> = candidates.iter().take(6).collect();
-            let mut scale_scores = Vec::new();
-            let mut tile_px = 16.0;
-            while tile_px <= 48.0 {
-                let mean = probe
-                    .iter()
-                    .filter_map(|p| assist::best_match(&image, &bank, p.0, p.1, tile_px, 2, 0.3))
-                    .map(|m| m.score)
-                    .sum::<f64>()
-                    / probe.len().max(1) as f64;
-                scale_scores.push((tile_px, mean));
-                tile_px += 2.0;
+            let mut candidates = candidates::points(&model, &classes, &image, 22.0, 0.2);
+            // Manual seeds for buildings the detector missed: "x,y x,y ...".
+            if let Some(points) = optional(args, "--points") {
+                for pair in points.split_whitespace() {
+                    let (x, y) = pair
+                        .split_once(',')
+                        .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
+                        .ok_or_else(|| format!("bad point {pair}"))?;
+                    candidates.push((x, y, 0.0));
+                }
             }
-            let tile_px = scale_scores
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|s| s.0)
-                .unwrap_or(37.0);
-            println!("frame scale {tile_px} px per tile (probe scores {scale_scores:?})");
-            let matches: Vec<assist::Match> = std::thread::scope(|scope| {
-                let handles: Vec<_> = candidates
-                    .iter()
-                    .map(|p| {
-                        let (image, bank) = (&image, &bank);
-                        scope.spawn(move || {
-                            assist::best_match(image, bank, p.0, p.1, tile_px, 3, 0.4)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok().flatten())
-                    .collect()
+            // Frame scale: given, or the tile size whose sprite matches score
+            // best on the strongest candidates.
+            let tile_px = match optional(args, "--tile-px") {
+                Some(t) => t.parse::<f64>().map_err(|e| format!("--tile-px: {e}"))?,
+                None => {
+                    let probe: Vec<_> = candidates.iter().take(6).collect();
+                    let mut scale_scores = Vec::new();
+                    let mut tile_px = 12.0;
+                    while tile_px <= 48.0 {
+                        let mean = probe
+                            .iter()
+                            .filter_map(|p| {
+                                assist::best_match(&image, &bank, p.0, p.1, tile_px, 2, 0.3)
+                            })
+                            .map(|m| m.score)
+                            .sum::<f64>()
+                            / probe.len().max(1) as f64;
+                        scale_scores.push((tile_px, mean));
+                        tile_px += 2.0;
+                    }
+                    let best = scale_scores
+                        .iter()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|s| s.0)
+                        .unwrap_or(37.0);
+                    println!("probe scores {scale_scores:?}");
+                    best
+                }
+            };
+            println!(
+                "frame scale {tile_px} px per tile, {} seeds",
+                candidates.len()
+            );
+            let mut seeds: Vec<(f64, f64)> = candidates.iter().map(|c| (c.0, c.1)).collect();
+            // Dense mode: a coarse top-level sprite scan over the whole frame
+            // finds buildings the detector missed; its peaks become extra seeds.
+            if let Some(spacing) = optional(args, "--dense") {
+                let spacing: f64 = spacing.parse().map_err(|e| format!("--dense: {e}"))?;
+                let grid = assist::grid_seeds(image.width, image.height, tile_px, spacing);
+                let coarse = assist::match_all(&image, &bank, &grid, tile_px, 1, spacing / 2.0);
+                let peaks = assist::suppress(coarse, 0.4, tile_px * 1.2);
+                println!(
+                    "dense scan: {} grid seeds, {} peaks",
+                    grid.len(),
+                    peaks.len()
+                );
+                seeds.extend(peaks.iter().map(|m| (m.x, m.y)));
+            }
+            let matches = assist::match_all(&image, &bank, &seeds, tile_px, 3, 0.4);
+            let min_score: f64 = optional(args, "--min-score")
+                .unwrap_or("-1")
+                .parse()
+                .map_err(|e| format!("--min-score: {e}"))?;
+            let mut matches = assist::suppress(matches, min_score, tile_px * 1.0);
+            // Drop matches with no village grass around them (scenery).
+            let min_grass: f64 = optional(args, "--grass")
+                .unwrap_or("0.15")
+                .parse()
+                .map_err(|e| format!("--grass: {e}"))?;
+            let before = matches.len();
+            matches.retain(|m| {
+                let size = bank.entries[m.entry].size;
+                let (grass, sand) = assist::grass_around(&image, m.x, m.y, size, tile_px);
+                grass >= min_grass && sand <= 0.05
             });
+            println!("grass filter kept {}/{before}", matches.len());
             let out = flag(args, "--out")?;
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            assist::sheet(&image, &bank, &matches, tile_px, &out.join("review.png"))?;
-            let list = assist::to_json(&bank, &classes, &matches);
+            let lattice = assist::fit_lattice(&bank, &matches, tile_px);
+            let on_grid: Vec<bool> = matches
+                .iter()
+                .map(|m| {
+                    lattice
+                        .as_ref()
+                        .is_some_and(|l| assist::on_lattice(&bank, l, m).1 <= 0.3)
+                })
+                .collect();
+            if let Some(l) = &lattice {
+                println!(
+                    "lattice: {:.2} px per tile, coherence {:.3}, {}/{} on grid",
+                    l.tile_px,
+                    l.coherence,
+                    on_grid.iter().filter(|&&g| g).count(),
+                    matches.len()
+                );
+            }
+            assist::sheet(
+                &image,
+                &bank,
+                &matches,
+                &on_grid,
+                tile_px,
+                &out.join("review.png"),
+            )?;
+            let list = assist::to_json(&bank, &classes, &matches, lattice.as_ref());
+            let grid = lattice.as_ref().map(|l| {
+                serde_json::json!({"cx": l.grid.cx, "top": l.grid.top, "a": l.grid.a, "b": l.grid.b,
+                                   "tile_px": l.tile_px, "coherence": l.coherence})
+            });
             std::fs::write(
                 out.join("matches.json"),
-                serde_json::json!({"image": image.name, "tile_px": tile_px, "matches": list})
-                    .to_string(),
+                serde_json::json!({"image": image.name, "tile_px": tile_px, "grid": grid,
+                                   "matches": list})
+                .to_string(),
             )
             .map_err(|e| e.to_string())?;
             println!("{} candidates matched", matches.len());
@@ -370,6 +449,23 @@ fn run(args: &[String]) -> Result<(), String> {
             let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
             let written = gallery::sheets(&dataset, &flag(args, "--out")?)?;
             println!("{written} class sheets");
+            Ok(())
+        }
+        Some("gold-eval") => {
+            // Detector recall and class accuracy on reviewed real frames:
+            // --weights W --gold a/gold.json,b/gold.json [--threshold T]
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let list = optional(args, "--gold").ok_or("missing --gold LIST")?;
+            let golds: Vec<&std::path::Path> = list.split(',').map(std::path::Path::new).collect();
+            let threshold: f32 = optional(args, "--threshold")
+                .unwrap_or("0.3")
+                .parse()
+                .map_err(|e| format!("--threshold: {e}"))?;
+            let report = goldeval::evaluate(&model, &classes, &golds, threshold)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
             Ok(())
         }
         Some("render-labels") => {

@@ -32,7 +32,10 @@ fn score_at(image: &Image, bank: &Bank, entry: usize, scale: f64, cx: f64, cy: f
     let left = cx - (sw / 2.0 + e.anchor_x * ppt) * scale;
     let top = cy - (sh - e.anchor_bottom * ppt) * scale;
     let (w, h) = ((sw * scale) as i64, (sh * scale) as i64);
-    let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0f64);
+    // Per-channel sums: each channel is centred on its own mean, so a patch
+    // that merely shares the sprite's colour cast does not correlate.
+    let (mut sa, mut sb, mut saa, mut sbb, mut sab) = ([0.0f64; 3], [0.0f64; 3], 0.0, 0.0, 0.0);
+    let mut n = 0.0f64;
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(2) {
             let sx = ((x as f64 + 0.5) / scale) as u32;
@@ -52,21 +55,26 @@ fn score_at(image: &Image, bank: &Bank, entry: usize, scale: f64, cx: f64, cy: f
             for (c, &value) in p.iter().take(3).enumerate() {
                 let a = value as f64;
                 let b = image.pixels[at + c] as f64;
-                sa += a;
-                sb += b;
+                sa[c] += a;
+                sb[c] += b;
                 saa += a * a;
                 sbb += b * b;
                 sab += a * b;
-                n += 1.0;
             }
+            n += 1.0;
         }
     }
-    if n < 300.0 {
+    if n < 100.0 {
         return -1.0;
     }
-    let cov = sab / n - (sa / n) * (sb / n);
-    let va = saa / n - (sa / n).powi(2);
-    let vb = sbb / n - (sb / n).powi(2);
+    let mean_product = |x: &[f64; 3], y: &[f64; 3]| (0..3).map(|c| x[c] * y[c]).sum::<f64>() / n;
+    let cov = sab - mean_product(&sa, &sb);
+    let va = saa - mean_product(&sa, &sa);
+    let vb = sbb - mean_product(&sb, &sb);
+    // Flat ground and UI panels (pixel std under 12) correlate with anything.
+    if vb < 144.0 * 3.0 * n {
+        return -1.0;
+    }
     cov / (va * vb).sqrt().max(1e-9)
 }
 
@@ -129,12 +137,186 @@ pub fn best_match(
     Some(best)
 }
 
+/// `best_match` for every seed, spread over all cores.
+pub fn match_all(
+    image: &Image,
+    bank: &Bank,
+    seeds: &[(f64, f64)],
+    tile_px: f64,
+    levels: usize,
+    radius: f64,
+) -> Vec<Match> {
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let chunk = seeds.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = seeds
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|p| best_match(image, bank, p.0, p.1, tile_px, levels, radius))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// Seeds on a square grid every `spacing` tiles, outside the HUD.
+pub fn grid_seeds(width: usize, height: usize, tile_px: f64, spacing: f64) -> Vec<(f64, f64)> {
+    let step = spacing * tile_px;
+    let mut seeds = Vec::new();
+    let mut y = step / 2.0;
+    while y < height as f64 {
+        let mut x = step / 2.0;
+        while x < width as f64 {
+            if !crate::candidates::in_hud(x, y, width, height) {
+                seeds.push((x, y));
+            }
+            x += step;
+        }
+        y += step;
+    }
+    seeds
+}
+
+/// Fraction of grass-green pixels on a ring half a tile outside a footprint
+/// centred at (x, y). Buildings stand inside the grass village; sand, rocks and
+/// scenery outside it are not green. Also returns the fraction of pale sand, which
+/// only lies outside the village.
+pub fn grass_around(image: &Image, x: f64, y: f64, size: f64, tile_px: f64) -> (f64, f64) {
+    let (a, b) = (0.8 * tile_px, 0.6 * tile_px);
+    let h = size / 2.0 + 0.5;
+    let (mut green, mut sand, mut total) = (0usize, 0usize, 0usize);
+    for k in 0..48 {
+        // Walk the square ring [-h, h]^2 in tile space.
+        let t = k as f64 / 12.0; // 0..4 sides
+        let s = -h + 2.0 * h * t.fract();
+        let (dx, dy) = match t as usize {
+            0 => (s, -h),
+            1 => (h, s),
+            2 => (-s, h),
+            _ => (-h, -s),
+        };
+        let (px, py) = (x + (dx - dy) * a, y + (dx + dy) * b);
+        if px < 0.0 || py < 0.0 || px >= image.width as f64 || py >= image.height as f64 {
+            continue;
+        }
+        let at = (py as usize * image.width + px as usize) * 3;
+        let (r, g, bl) = (
+            image.pixels[at] as i32,
+            image.pixels[at + 1] as i32,
+            image.pixels[at + 2] as i32,
+        );
+        total += 1;
+        if g > r + 12 && g > bl + 12 {
+            green += 1;
+        }
+        let pale_sand = r > 190 && g > 160 && bl > 100 && r > g && g > bl + 20;
+        if pale_sand {
+            sand += 1;
+        }
+    }
+    let n = total.max(1) as f64;
+    (green as f64 / n, sand as f64 / n)
+}
+
+/// Strongest matches first, dropping any within `distance` px of a stronger one.
+pub fn suppress(mut matches: Vec<Match>, min_score: f64, distance: f64) -> Vec<Match> {
+    matches.retain(|m| m.score >= min_score);
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Match> = Vec::new();
+    for m in matches {
+        if kept
+            .iter()
+            .all(|k| ((k.x - m.x).powi(2) + (k.y - m.y).powi(2)).sqrt() > distance)
+        {
+            kept.push(m);
+        }
+    }
+    kept
+}
+
+/// The village grid behind a set of matches: buildings sit on whole tiles, so
+/// every footprint corner unprojects to integer tile coordinates. Searches the
+/// scale near `tile_px` and the sub-tile offset for the most coherent fit,
+/// weighting matches by score. Village tiles project with a 4:3 a:b ratio
+/// (a = 0.8, b = 0.6 tile edge).
+pub struct Lattice {
+    pub grid: crate::geometry::Grid,
+    pub tile_px: f64,
+    /// Mean resultant length of the corner phases (1 = perfect).
+    pub coherence: f64,
+}
+
+fn corner(grid: &crate::geometry::Grid, m: &Match, size: f64) -> (f64, f64) {
+    let (x, y) = grid.unproject(m.x, m.y);
+    (x - size / 2.0, y - size / 2.0)
+}
+
+pub fn fit_lattice(bank: &Bank, matches: &[Match], tile_px: f64) -> Option<Lattice> {
+    use std::f64::consts::TAU;
+    let anchors: Vec<&Match> = matches.iter().filter(|m| m.score >= 0.6).collect();
+    if anchors.len() < 4 {
+        return None;
+    }
+    let mut best: Option<Lattice> = None;
+    let mut t = tile_px * 0.9;
+    while t <= tile_px * 1.1 {
+        let origin = crate::geometry::Grid {
+            cx: 0.0,
+            top: 0.0,
+            a: 0.8 * t,
+            b: 0.6 * t,
+        };
+        let (mut sx, mut cx, mut sy, mut cy, mut w) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for m in &anchors {
+            let (x, y) = corner(&origin, m, bank.entries[m.entry].size);
+            sx += m.score * (TAU * x).sin();
+            cx += m.score * (TAU * x).cos();
+            sy += m.score * (TAU * y).sin();
+            cy += m.score * (TAU * y).cos();
+            w += m.score;
+        }
+        let coherence = ((sx * sx + cx * cx).sqrt() / w) * ((sy * sy + cy * cy).sqrt() / w);
+        if best.as_ref().is_none_or(|b| coherence > b.coherence) {
+            // Shift the origin so corners land on integers: the mean phase
+            // (fx, fy) in tiles moves to 0.
+            let (fx, fy) = (sx.atan2(cx) / TAU, sy.atan2(cy) / TAU);
+            let (ox, oy) = origin.project(fx, fy);
+            best = Some(Lattice {
+                grid: crate::geometry::Grid {
+                    cx: ox,
+                    top: oy,
+                    ..origin
+                },
+                tile_px: t,
+                coherence,
+            });
+        }
+        t += tile_px * 0.005;
+    }
+    best
+}
+
+/// A match's footprint corner on the lattice: (rounded tile, off-grid error in tiles).
+pub fn on_lattice(bank: &Bank, lattice: &Lattice, m: &Match) -> ((i64, i64), f64) {
+    let (x, y) = corner(&lattice.grid, m, bank.entries[m.entry].size);
+    let (rx, ry) = (x.round(), y.round());
+    ((rx as i64, ry as i64), (x - rx).abs().max((y - ry).abs()))
+}
+
 /// Review sheet: each row shows the real crop and the matched sprite rendered
-/// at the frame's scale, with a green (confident) or red (ambiguous) bar.
+/// at the frame's scale, with a green (on the grid) or red (off it) bar.
 pub fn sheet(
     image: &Image,
     bank: &Bank,
     matches: &[Match],
+    on_grid: &[bool],
     tile_px: f64,
     out: &Path,
 ) -> Result<(), String> {
@@ -188,8 +370,7 @@ pub fn sheet(
         let (cx, cy) = ((i as u32 % cols) * cell * 2, (i as u32 / cols) * cell);
         imageops::replace(&mut canvas, &real, cx as i64, cy as i64);
         imageops::replace(&mut canvas, &sprite, (cx + cell) as i64, cy as i64);
-        let confident = m.score > 0.6 && m.score - m.runner_up.1 > 0.05;
-        let bar = if confident {
+        let bar = if on_grid[i] {
             Rgb([40, 220, 60])
         } else {
             Rgb([230, 40, 40])
@@ -205,14 +386,25 @@ pub fn sheet(
         .map_err(|e| format!("{}: {e}", out.display()))
 }
 
-pub fn to_json(bank: &Bank, classes: &[String], matches: &[Match]) -> Value {
+pub fn to_json(
+    bank: &Bank,
+    classes: &[String],
+    matches: &[Match],
+    lattice: Option<&Lattice>,
+) -> Value {
     json!(matches
         .iter()
         .enumerate()
         .map(|(i, m)| {
             let e = &bank.entries[m.entry];
-            json!({"index": i, "key": classes[e.class], "level": e.level, "score": m.score,
-                   "x": m.x, "y": m.y, "runner_up": classes[m.runner_up.0], "runner_up_score": m.runner_up.1})
+            let mut v = json!({"index": i, "key": classes[e.class], "level": e.level, "score": m.score,
+                   "x": m.x, "y": m.y, "runner_up": classes[m.runner_up.0], "runner_up_score": m.runner_up.1});
+            if let Some(lattice) = lattice {
+                let (tile, error) = on_lattice(bank, lattice, m);
+                v["tile"] = json!([tile.0, tile.1]);
+                v["off_grid"] = json!(error);
+            }
+            v
         })
         .collect::<Vec<_>>())
 }
