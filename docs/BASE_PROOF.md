@@ -130,3 +130,32 @@ this evidence (prove-before-search rule).
 user's base (3★ 23% vs 35%, borderline). If the user tried rb02 in ranked for
 a stretch, the real three-star rate against it versus the user's base (68%
 over 22 defenses) would test the scorer's cross-base ranking directly.
+
+## 2026-10-27 — is rb02 a local optimum for the search's moves? Yes
+
+`basesearch mutate` (new) wrote three single-operator mutations of rb02 for
+each of the 12 operators; all 36 were scored against rb02 on the fresh
+manifest (150 paired groups, per-family population).
+
+| Operator | Objective change vs rb02 |
+|---|---|
+| StrongestInward (3 identical) | −3.77 [−5.52, −2.03] |
+| AirDefenseSpread (3 identical) | −3.06 [−4.61, −1.51] |
+| CoreRotation | −2.76, −2.76, −1.48 |
+| CcPackage | −1.80, −2.88, −1.80 |
+| OuterScreen (3 identical) | −2.39 |
+| Nudge | −1.08, −1.20, −2.00 |
+| HeroPermutation | −0.69, −1.45, −0.88 |
+| Swap | −0.59, −0.93, −0.99 |
+| WallRunShift | −0.68, −0.27, −0.55 |
+| SkeletonMode | −0.55, −0.53, −0.55 |
+| TrapRelocate | −0.27, +0.12, −0.54 |
+| BuildingMode | +0.05, −0.55, 0.00 |
+
+No mutation improves rb02 (best +0.12, not significant); the design-knowledge
+operators (StrongestInward, AirDefenseSpread, CoreRotation, OuterScreen) make
+it clearly worse, and four operators are deterministic (same mutation every
+seed). A good human base is a local optimum for every single move the search
+has, which explains why the seeded search returned rb02 unchanged. Improving
+on human bases needs multi-move or structural proposals and more battles per
+comparison, not longer runs of the current loop.
