@@ -1,4 +1,5 @@
 //! Explicit, independently seedable operator families.
+pub mod declump;
 pub mod guided;
 pub mod macro_ops;
 pub mod setup;
@@ -44,10 +45,11 @@ pub enum Operator {
     BusyDefenses,
     EarlyLostDeeper,
     BreachReinforcement,
+    Declump,
 }
 
 impl Operator {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Nudge,
         Self::Swap,
         Self::Relocate,
@@ -79,6 +81,7 @@ impl Operator {
         Self::BusyDefenses,
         Self::EarlyLostDeeper,
         Self::BreachReinforcement,
+        Self::Declump,
     ];
 
     pub fn name(self) -> String {
@@ -153,6 +156,7 @@ pub fn propose(
             guide.validate(parent)?;
             guided::edit(context, &mut draft, operator, &mut rng, guide.diagnostics)?;
         }
+        Declump => declump::edit(context, &mut draft, &mut rng)?,
         _ => macro_ops::edit(context, &mut draft, operator, &mut rng)?,
     }
     finish(context, parent, draft, &operator.name(), seed, limits)

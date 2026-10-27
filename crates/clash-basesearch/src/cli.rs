@@ -43,6 +43,7 @@ pub(crate) fn default_operators() -> Vec<(crate::operators::Operator, usize)> {
         Operator::CcPackage,
         Operator::SkeletonMode,
         Operator::OuterScreen,
+        Operator::Declump,
     ]
     .into_iter()
     .map(|operator| (operator, 1))
@@ -547,12 +548,13 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             write(&out.join(format!("seed-{k}.json")), &parent.engine_json())?;
             for (operator, _) in &settings.operator_weights {
                 let mut made = 0;
+                let mut last = String::new();
                 for attempt in 0..per * 8 {
                     if made == per {
                         break;
                     }
                     let seed = (k * 1_000_003 + attempt * 7919 + operator.name().len()) as u64;
-                    if let Ok(proposal) = crate::operators::propose(
+                    match crate::operators::propose(
                         &context,
                         parent,
                         *operator,
@@ -560,14 +562,17 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                         None,
                         crate::repair::RepairLimits::default(),
                     ) {
-                        write(
-                            &out.join(format!("{k}-{}-{made}.json", operator.name())),
-                            &proposal.candidate.engine_json(),
-                        )?;
-                        made += 1;
+                        Ok(proposal) => {
+                            write(
+                                &out.join(format!("{k}-{}-{made}.json", operator.name())),
+                                &proposal.candidate.engine_json(),
+                            )?;
+                            made += 1;
+                        }
+                        Err(error) => last = format!("{error:?}"),
                     }
                 }
-                println!("seed {k} {}: {made} mutations", operator.name());
+                println!("seed {k} {}: {made} mutations {last}", operator.name());
             }
         }
         // Spatial crossovers of every ordered seed pair: x-A-B-I.json.

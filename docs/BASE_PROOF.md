@@ -296,3 +296,29 @@ significant; several +0.3 to +0.8 (rb02's best was +0.12). The two best
 (+0.77, +0.72) re-scored on fresh seed 4242 with 220 groups: −0.17 and −0.13.
 Selection noise; the current operators cannot improve these bases by steps the
 scorer can detect at this sample size.
+
+## 2026-10-27 — Design-2 traps, real-army E-Drag check, corrected short search
+
+**Design-2 with planned traps** (traffic from seed 9001, scored on seed 4242,
+220 groups, user's mix): −0.08 [−1.22, +1.06] vs the user's base (65% vs 72%
+3★); with the generator's traps −0.92. Planned traps ≈ +0.8. Design-1:
+−0.99 → −0.29. User's base with planned traps +0.30 (n.s. on this manifest).
+
+**E-Drag is not an engine problem.** `clash fidelity check-a --attacker
+playbook --scout-policy visible` replays the 22 real defenses with the real
+armies at their levels: E-Drag sim 66% vs real 4/7, Thrower 65% vs 3/4, Root
+Rider 70% vs 3/4, Dragon **32% vs 4/5** (underrated), overall 53% vs 68%. The
+90% E-Drag rate in base scoring comes from the population's max TH18 E-Drag
+army, not the engine.
+
+**Short search with the corrected setup** (`local/proof/search3.json`:
+template_layout = user's base so immigrants carry heroes/CC/levels,
+immigrant_styles Design, TH18 attackers, user's mix; 4 waves, 34k battles):
+winner new (15.2 tiles from the nearest known base) but −1.77 [−3.01, −0.52]
+vs the user's base on seed 4242/220 (80% 3★), worse than Design-2. 50-group
+screens select noise; no long run on this evidence.
+
+**Declump operator** (`operators/declump.rs`, crowded defense to a less
+crowded free spot): inapplicable on Design bases — the room lattice leaves no
+free less-crowded footprint inside the walls. Spacing is being tested at the
+generator level instead (pad/gap with the user's inventory).
