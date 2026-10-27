@@ -1229,6 +1229,9 @@ fn seed_layouts(
             }
         }
         if let Json::Obj(fields) = &mut value {
+            // Explicit IDs no longer match once walls are added or pieces
+            // re-sorted; positional defaults are regenerated on load.
+            fields.retain(|(key, _)| key != "instance_ids");
             for (key, field) in fields.iter_mut() {
                 if key == "walls" {
                     *field = Json::Arr(walls.clone());
