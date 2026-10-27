@@ -48,10 +48,7 @@ pub fn evaluate(
         let detections: Vec<detect::Detection> =
             detect::run(model, &image, classes.len(), 36.0 / tile_px, threshold)
                 .into_iter()
-                .filter(|d| {
-                    Some(d.class) != wall
-                        && !crate::hud::excluded(mask.as_ref(), d.x, d.y, image.width, image.height)
-                })
+                .filter(|d| Some(d.class) != wall && !crate::hud::excluded(mask.as_ref(), d.x, d.y))
                 .collect();
         let buildings = gold["buildings"]
             .as_array()

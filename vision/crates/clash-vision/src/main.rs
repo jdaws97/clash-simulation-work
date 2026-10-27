@@ -642,6 +642,7 @@ fn run(args: &[String]) -> Result<(), String> {
             // --weights W --labels L --rules R [--threshold T].
             let (model, classes) = train::load(&flag(args, "--weights")?)?;
             let dataset = dataset::Dataset::load(&flag(args, "--labels")?, Some(classes.clone()))?;
+            let bank = sprite_bank(args, &dataset)?;
             let sizes = overlay::sizes(&flag(args, "--rules")?)?;
             let options = layout::Options {
                 threshold: optional(args, "--threshold")
@@ -649,8 +650,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("--threshold: {e}"))?,
                 mask: None,
-                bank: None,
-                caps_dir: None,
+                bank: bank.as_ref(),
+                caps_dir: optional(args, "--caps").map(Path::new),
             };
             let mut totals = [0usize; 6];
             for image in &dataset.images {
@@ -733,7 +734,46 @@ fn run(args: &[String]) -> Result<(), String> {
                         off_by_one += 1;
                     } else {
                         none += 1;
-                        missing.push(k.clone());
+                        // With sprites: is the spot free in the found layout,
+                        // and how well does the true type's sprite score there?
+                        let mut note = k.clone();
+                        if let (Some(bank), Ok(grid)) =
+                            (bank.as_ref(), geometry::Grid::from_json(&result["grid"]))
+                        {
+                            let size = sizes.iter().find(|(n, _)| n == k).map_or(1.0, |s| s.1);
+                            let (fx, fy) = (x - dx, y - dy);
+                            let s = size as i64;
+                            let taken = found.iter().any(|f| {
+                                let fs = if f.0 == "wall" {
+                                    1
+                                } else {
+                                    sizes.iter().find(|(n, _)| *n == f.0).map_or(1.0, |s| s.1)
+                                        as i64
+                                };
+                                f.1 < fx + s && fx < f.1 + fs && f.2 < fy + s && fy < f.2 + fs
+                            });
+                            let (cx, cy) =
+                                grid.project(fx as f64 + size / 2.0, fy as f64 + size / 2.0);
+                            let tile = result["tile_px"].as_f64().unwrap_or(image.tile_px);
+                            let best = bank
+                                .entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| classes[e.class] == *k)
+                                .map(|(i, _)| {
+                                    assist::score_at(
+                                        image,
+                                        bank,
+                                        i,
+                                        tile / bank.px_per_tile,
+                                        cx,
+                                        cy,
+                                    )
+                                })
+                                .fold(-1.0f64, f64::max);
+                            note = format!("{k}({}{best:.2})", if taken { "taken " } else { "" });
+                        }
+                        missing.push(note);
                     }
                 }
                 missing.sort();

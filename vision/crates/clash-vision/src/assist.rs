@@ -26,7 +26,7 @@ pub struct Match {
 }
 
 /// NCC of a sprite rendered so its footprint centre sits at (cx, cy).
-fn score_at(image: &Image, bank: &Bank, entry: usize, scale: f64, cx: f64, cy: f64) -> f64 {
+pub fn score_at(image: &Image, bank: &Bank, entry: usize, scale: f64, cx: f64, cy: f64) -> f64 {
     let e = &bank.entries[entry];
     let ppt = bank.px_per_tile;
     let (sw, sh) = (e.image.width() as f64, e.image.height() as f64);
@@ -256,7 +256,7 @@ pub fn grid_seeds(
     while y < height as f64 {
         let mut x = step / 2.0;
         while x < width as f64 {
-            if !crate::hud::excluded(mask, x, y, width, height) {
+            if !crate::hud::excluded(mask, x, y) {
                 seeds.push((x, y));
             }
             x += step;

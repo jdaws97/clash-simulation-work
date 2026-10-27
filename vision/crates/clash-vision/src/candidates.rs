@@ -270,10 +270,7 @@ pub fn points(
     let found = detect::run(model, image, classes.len(), 36.0 / tile_px, threshold);
     let mut order: Vec<&detect::Detection> = found
         .iter()
-        .filter(|d| {
-            Some(d.class) != wall
-                && !crate::hud::excluded(mask, d.x, d.y, image.width, image.height)
-        })
+        .filter(|d| Some(d.class) != wall && !crate::hud::excluded(mask, d.x, d.y))
         .collect();
     order.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<(f64, f64, f32)> = Vec::new();

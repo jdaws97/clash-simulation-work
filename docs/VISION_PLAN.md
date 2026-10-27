@@ -78,10 +78,28 @@ det-v2, which favours det-v2.
 | det-v3 | 0.3 | 0.85 | 0.99 |
 | det-v3 | 0.2 | 0.91 | 0.98 |
 
+Layouts (`clash-vision layout-eval`, det-v3, threshold 0.3): the grid is fitted
+from the detections themselves (scale within 0.4%, sub-tile offset mostly
+under 0.05 tile), detections snap to tiles, and the result is compared with
+the true layout (type and exact tile, best whole-tile shift).
+
+| Screenshots | Buildings recall | Buildings precision | Walls recall | Walls precision |
+|---|---|---|---|---|
+| all 14 | 0.90 | 0.92 | 0.99 | 0.99 |
+| rb10 (held out) | 82/94 | 82/92 | 314/323 | 314/322 |
+| t18d (held out) | 60/93 | 60/82 | 265/300 | 265/277 |
+
+The remaining misses are buildings the detector never proposes: lowering the
+threshold to 0.15 does not recover them, colliding footprints are duplicate
+peaks, and sprite search at the empty grid spots scores the true type low
+(occlusion), so it adds nothing. The V2 gate (95% of defenses within 1 tile)
+is not met; detector recall is the limit, worst on t18d (zoomed in, TH18 art).
+
 Town Hall inference from building levels: 14/14 correct on the labelled
 screenshots (10 TH16, 4 TH18). Only TH16 and TH18 are tested so far, and the
 sprite anchors were calibrated on these screenshots.
 
-Known gaps: the HUD mask is fitted to Patman's layout (other channels' buttons
-and banners get matched); the isometric lattice check is too weak to reject
-false matches; frames zoomed out below ~12 px per tile are not handled.
+Known gaps: overlay masks come from pixels that stay static across a video's
+attacks, so panels whose contents change (another army in the bar) are only
+partly masked, and about 10 of 49 videos get almost no mask; frames zoomed out
+below ~12 px per tile are not handled.

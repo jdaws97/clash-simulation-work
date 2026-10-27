@@ -66,7 +66,7 @@ pub fn build(
         options.threshold,
     )
     .into_iter()
-    .filter(|d| !crate::hud::excluded(options.mask, d.x, d.y, image.width, image.height))
+    .filter(|d| !crate::hud::excluded(options.mask, d.x, d.y))
     .collect();
     let anchors: Vec<Anchor> = found
         .iter()

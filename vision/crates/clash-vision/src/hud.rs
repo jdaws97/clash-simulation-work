@@ -126,14 +126,11 @@ pub fn load_for(image: &Path) -> Option<GrayImage> {
     Some(image::open(path).ok()?.to_luma8())
 }
 
-/// Whether (x, y) is overlay: the video's mask when there is one, otherwise
-/// the fixed Patman-layout regions.
-pub fn excluded(mask: Option<&GrayImage>, x: f64, y: f64, width: usize, height: usize) -> bool {
-    match mask {
-        Some(m) => {
-            let (px, py) = (x.max(0.0) as u32, y.max(0.0) as u32);
-            px >= m.width() || py >= m.height() || m.get_pixel(px, py)[0] > 0
-        }
-        None => crate::candidates::in_hud(x, y, width, height),
-    }
+/// Whether (x, y) is overlay under the video's mask; nothing is without one
+/// (screenshots, or videos whose mask is not built yet).
+pub fn excluded(mask: Option<&GrayImage>, x: f64, y: f64) -> bool {
+    mask.is_some_and(|m| {
+        let (px, py) = (x.max(0.0) as u32, y.max(0.0) as u32);
+        px >= m.width() || py >= m.height() || m.get_pixel(px, py)[0] > 0
+    })
 }
