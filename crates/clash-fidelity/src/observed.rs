@@ -88,7 +88,7 @@ fn event_actions(replay: &Json, key: &str, jitter: f64, rng: &mut PyRandom) -> V
 
 /// The attacker's army: from the share code, or from an explicit inventory
 /// when there is none.
-fn replay_build(args: &Arguments, battle: &Json) -> Result<Json, String> {
+pub(crate) fn replay_build(args: &Arguments, battle: &Json) -> Result<Json, String> {
     let town_hall = number(battle, "attacker_th", 16.0) as i64;
     match text(battle, "armyShareCode", "") {
         "" if battle.get("inventory").is_some() => {

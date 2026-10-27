@@ -8,6 +8,7 @@ mod io;
 mod meta_fit;
 mod metrics;
 mod observed;
+mod planner;
 mod provenance;
 mod tempo;
 mod th18;
@@ -26,7 +27,7 @@ use io::*;
 
 const USAGE: &str = concat!(
     "fidelity decode CODE|LOG | replay [LOG] | check-a | board | calibrate | meta-fit | cv | ",
-    "observed REPLAY | tempo --video FILE --out FILE | th18 | proof | export-jobs | score-jobs PREPARED OUTCOMES ",
+    "observed REPLAY | planner REPLAY... | tempo --video FILE --out FILE | th18 | proof | export-jobs | score-jobs PREPARED OUTCOMES ",
     "[--root ROOT] [--out FILE] [--threads N] [--seeds N] [--angles N] ",
     "[--attacker generic|playbook] [--scout-policy visible|random|oracle] ",
     "[--legacy-oracle] [--calibration FILE] [--calibration-report FILE] [--prior FILE] ",
@@ -393,6 +394,7 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
         "meta-fit" => meta_fit::command(&args, &compiler, Arc::clone(&catalog), &catalog_path)?,
         "observed" => observed::command(&args, &compiler, Arc::clone(&catalog))?,
         "th18" => th18::command(&args, &compiler, Arc::clone(&catalog))?,
+        "planner" => planner::command(&args, &compiler, Arc::clone(&catalog))?,
         "tempo" => tempo::command(&args, &compiler, Arc::clone(&catalog))?,
         "proof" => board::proof(&args, &compiler, Arc::clone(&catalog))?,
         _ => return Err(USAGE.to_owned()),

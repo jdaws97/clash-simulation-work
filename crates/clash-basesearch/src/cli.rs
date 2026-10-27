@@ -220,7 +220,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         let flag = args[cursor].to_str().ok_or("non-UTF8 option")?;
         if !matches!(
             flag,
-            "--config" | "--out" | "--threads" | "--resume" | "--root"
+            "--config" | "--out" | "--threads" | "--resume" | "--root" | "--layouts"
         ) {
             return Err(format!("unknown basesearch option {flag}"));
         }
@@ -240,7 +240,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         println!("{}", crate::util::encode(&receipt));
         return Ok(());
     }
-    if !matches!(command, "run" | "smoke") {
+    if !matches!(command, "run" | "smoke" | "score") {
         return Err(USAGE.to_owned());
     }
     let config = if command == "smoke" {
@@ -340,8 +340,18 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             .collect();
         let selected: Vec<_> = if cited.is_empty() {
             seeds.iter().take(2).collect()
+        } else if config.get("population_per_family") == Some(&Json::Bool(true)) {
+            // One seed per cited family (the first by identity), equally weighted.
+            let mut families = std::collections::BTreeSet::new();
+            cited
+                .into_iter()
+                .filter(|genome| families.insert(genome.plan.family.clone()))
+                .collect()
         } else {
-            cited.into_iter().take(2).collect()
+            cited
+                .into_iter()
+                .take(integer(&config, "population_size", 2)?)
+                .collect()
         };
         selected
             .into_iter()
@@ -432,6 +442,23 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         catalog: &catalog,
     };
     let battle_seed = integer(&config, "battle_seed", 8191)? as i64;
+    if command == "score" {
+        let layouts = options
+            .get("--layouts")
+            .and_then(|value| value.to_str())
+            .ok_or("score requires --layouts A.json,B.json,...")?;
+        return score(
+            &context,
+            &settings,
+            &oracle_context,
+            &population,
+            layouts,
+            integer(&config, "score_groups", 100)?,
+            battle_seed,
+            &options,
+            out,
+        );
+    }
     let screen = manifests(
         &oracle_context,
         &population,
@@ -679,4 +706,129 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Score fixed layouts on one shared manifest (paired: every layout meets the
+/// same armies, sides, skills and scouting seeds) and compare each with the
+/// first by the per-group utility difference (mean and 95% normal interval).
+#[allow(clippy::too_many_arguments)]
+fn score(
+    context: &Context,
+    settings: &Settings,
+    oracle_context: &OracleContext<'_, '_>,
+    population: &[(ArmyGenome, f64)],
+    layouts: &str,
+    groups: usize,
+    battle_seed: i64,
+    options: &BTreeMap<&str, PathBuf>,
+    out: &Path,
+) -> Result<(), String> {
+    for (genome, weight) in population {
+        println!(
+            "attacker: {} family {} weight {weight}",
+            genome.identity(),
+            genome.plan.family
+        );
+    }
+    let manifest = manifests(
+        oracle_context,
+        population,
+        "score",
+        groups,
+        battle_seed,
+        settings.modifier.clone(),
+    )?;
+    let threads = options
+        .get("--threads")
+        .and_then(|value| value.to_str())
+        .map_or(Ok(4), |value| {
+            value.parse::<usize>().map_err(|_| "invalid workers")
+        })?;
+    let mut evaluator = Evaluator {
+        context,
+        identity: "score".to_owned(),
+        threads: threads.max(1),
+        budget: Budget {
+            limit: usize::MAX,
+            ..Budget::default()
+        },
+        cache: BTreeMap::new(),
+    };
+    let policy = AdmissionPolicy::default();
+    let mut first: Option<Vec<f64>> = None;
+    let mut table = Vec::new();
+    for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let layout = crate::layout::Layout::load(Path::new(path))
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+        let base = crate::layout::admit(layout, &context.rules, context.catalog.clone(), &policy)
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+        let rows = evaluator.assess(&base, &manifest, 0)?;
+        let summary = crate::eval::summarise(&rows)?;
+        let objective = clash_scoring::scoring::objective(
+            &summary,
+            &settings.mode,
+            base.hole_tiles(),
+            settings.hole_penalty,
+        );
+        let utilities: Vec<f64> = rows
+            .iter()
+            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .collect();
+        let paired = first.as_ref().map(|reference| {
+            let d: Vec<f64> = utilities
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| a - b)
+                .collect();
+            let n = d.len() as f64;
+            let mean = d.iter().sum::<f64>() / n;
+            let sd =
+                (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
+            (mean, 1.96 * sd / n.sqrt())
+        });
+        if first.is_none() {
+            first = Some(utilities.clone());
+        }
+        println!(
+            "{path}: objective {objective:.3}  three-star {:.3}  stars {:.2}  destruction {:.1}  holes {}{}",
+            summary.three_star_rate,
+            summary.avg_stars,
+            summary.avg_destruction,
+            base.hole_tiles(),
+            paired.map_or(String::new(), |(m, h)| format!(
+                "  vs first {m:+.3} [{:+.3}, {:+.3}]",
+                m - h,
+                m + h
+            ))
+        );
+        table.push(object([
+            ("layout", string(path)),
+            ("identity", string(base.physical_identity())),
+            ("objective", Json::Num(objective)),
+            ("three_star_rate", Json::Num(summary.three_star_rate)),
+            ("avg_stars", Json::Num(summary.avg_stars)),
+            ("avg_destruction", Json::Num(summary.avg_destruction)),
+            ("ranked_trophies", Json::Num(summary.ranked_trophies)),
+            ("holes", num(base.hole_tiles())),
+            (
+                "paired_vs_first",
+                paired.map_or(Json::Null, |(m, h)| {
+                    object([("mean", Json::Num(m)), ("half_width_95", Json::Num(h))])
+                }),
+            ),
+            (
+                "utilities",
+                Json::Arr(utilities.into_iter().map(Json::Num).collect()),
+            ),
+        ]));
+    }
+    write(
+        &out.join("score.json"),
+        &object([
+            ("mode", string(&settings.mode)),
+            ("groups", num(groups)),
+            ("budget", evaluator.budget.to_json()),
+            ("layouts", Json::Arr(table)),
+        ]),
+    )
 }
