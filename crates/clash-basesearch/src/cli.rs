@@ -431,6 +431,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         operator_weights,
         immigrant_every: integer(&config, "immigrant_every", 5)?,
         crossover_every: integer(&config, "crossover_every", 7)?,
+        seed_layouts: seed_layouts(&context, th, &config)?,
     };
     settings.validate()?;
     if settings.mode == "war" && account.town_hall != th {
@@ -831,4 +832,95 @@ fn score(
             ("layouts", Json::Arr(table)),
         ]),
     )
+}
+
+/// Human seed layouts (`seed_layouts`: paths). A transcription often misses a
+/// few walls; the missing ones go on free tiles of the map's border rows, where
+/// the generator also parks spare walls, so the seed admits under the search's
+/// all-walls policy without changing its structure.
+fn seed_layouts(
+    context: &Context,
+    th: i64,
+    config: &Json,
+) -> Result<Vec<crate::layout::AdmittedLayout>, String> {
+    let Some(paths) = config.get("seed_layouts") else {
+        return Ok(Vec::new());
+    };
+    let want = context
+        .rules
+        .town_halls
+        .get(&th)
+        .ok_or("seed layouts need a TH16-18 run")?
+        .walls;
+    let policy = AdmissionPolicy {
+        require_all_walls: true,
+        ..AdmissionPolicy::default()
+    };
+    let mut out = Vec::new();
+    for path in paths.arr() {
+        let path = path.str();
+        let mut value = read(Path::new(path))?;
+        let mut taken = std::collections::BTreeSet::new();
+        for b in value.at("buildings").arr() {
+            let key = b.at("key").str();
+            let size = context
+                .rules
+                .document
+                .at("buildings")
+                .get(key)
+                .map_or(1, |rule| rule.at("size").f64() as i64);
+            let (x, y) = (b.at("x").f64() as i64, b.at("y").f64() as i64);
+            for dx in 0..size {
+                for dy in 0..size {
+                    taken.insert((x + dx, y + dy));
+                }
+            }
+        }
+        for t in value.get("traps").map_or(&[][..], Json::arr) {
+            let size = context
+                .rules
+                .document
+                .get("traps")
+                .and_then(|traps| traps.get(t.at("key").str()))
+                .map_or(2, |rule| rule.at("size").f64() as i64);
+            let (x, y) = (t.at("x").f64() as i64, t.at("y").f64() as i64);
+            for dx in 0..size {
+                for dy in 0..size {
+                    taken.insert((x + dx, y + dy));
+                }
+            }
+        }
+        let mut walls: Vec<Json> = value.at("walls").arr().to_vec();
+        for w in &walls {
+            taken.insert((w.arr()[0].f64() as i64, w.arr()[1].f64() as i64));
+        }
+        let mut added = 0;
+        'fill: for row in [0, 43, 1, 42] {
+            for col in 0..44 {
+                for (x, y) in [(col, row), (row, col)] {
+                    if walls.len() >= want {
+                        break 'fill;
+                    }
+                    if taken.insert((x, y)) {
+                        walls.push(Json::Arr(vec![num(x as usize), num(y as usize)]));
+                        added += 1;
+                    }
+                }
+            }
+        }
+        if let Json::Obj(fields) = &mut value {
+            for (key, field) in fields.iter_mut() {
+                if key == "walls" {
+                    *field = Json::Arr(walls.clone());
+                }
+            }
+        }
+        let layout = crate::layout::Layout::from_json(&value)
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+        let base = crate::layout::admit(layout, &context.rules, context.catalog.clone(), &policy)
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+        println!("seed layout {path}: {added} border walls added");
+        out.push(base);
+    }
+    Ok(out)
 }

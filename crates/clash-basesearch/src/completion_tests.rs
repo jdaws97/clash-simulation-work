@@ -83,6 +83,7 @@ fn settings() -> Settings {
         operator_weights: crate::cli::default_operators(),
         immigrant_every: 5,
         crossover_every: 7,
+        seed_layouts: Vec::new(),
     }
 }
 

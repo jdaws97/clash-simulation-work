@@ -34,6 +34,8 @@ pub struct Settings {
     pub operator_weights: Vec<(Operator, usize)>,
     pub immigrant_every: usize,
     pub crossover_every: usize,
+    /// Human layouts that replace generated immigrants (empty: generator only).
+    pub seed_layouts: Vec<AdmittedLayout>,
 }
 
 impl Settings {
@@ -57,6 +59,15 @@ impl Settings {
             ("racing", Json::Bool(self.racing)),
             ("immigrant_every", num(self.immigrant_every)),
             ("crossover_every", num(self.crossover_every)),
+            (
+                "seed_layouts",
+                Json::Arr(
+                    self.seed_layouts
+                        .iter()
+                        .map(|base| string(base.physical_identity()))
+                        .collect(),
+                ),
+            ),
             (
                 "operator_weights",
                 Json::Arr(
@@ -193,7 +204,48 @@ fn proposals(
         state.candidate_cursor += 1;
         let fresh =
             state.archive.cells.is_empty() || cursor.is_multiple_of(settings.immigrant_every);
-        let (base, lineage) = if fresh {
+        let (base, lineage) = if fresh && !settings.seed_layouts.is_empty() {
+            // Human seed layouts replace generated immigrants: each enters once
+            // unchanged, later draws as a one-operator mutation of it.
+            let index = (cursor / settings.immigrant_every) % settings.seed_layouts.len();
+            let seed_base = &settings.seed_layouts[index];
+            if !state.seen.contains(seed_base.physical_identity()) {
+                (
+                    seed_base.clone(),
+                    object([
+                        ("emitter", string("seed-layout")),
+                        ("seed_index", num(index)),
+                    ]),
+                )
+            } else {
+                let operator =
+                    settings.operator_weights[state.rng.index(settings.operator_weights.len())].0;
+                match propose(
+                    context,
+                    seed_base,
+                    operator,
+                    seed,
+                    None,
+                    RepairLimits::default(),
+                ) {
+                    Ok(proposal) => (
+                        proposal.candidate,
+                        object([
+                            (
+                                "emitter",
+                                string(format!("seed-layout:{}", proposal.operator)),
+                            ),
+                            ("seed_index", num(index)),
+                            ("seed", string(seed.to_string())),
+                        ]),
+                    ),
+                    Err(error) => {
+                        *state.rejected.entry(format!("{error:?}")).or_default() += 1;
+                        continue;
+                    }
+                }
+            }
+        } else if fresh {
             let style = Style::ALL[state.rng.index(Style::ALL.len())];
             let zone = TownHallZone::ALL[state.rng.index(3)];
             match crate::generate::preset(context, settings.town_hall, style, zone, seed) {
