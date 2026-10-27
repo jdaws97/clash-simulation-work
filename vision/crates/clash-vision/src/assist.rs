@@ -12,6 +12,7 @@ use image::{imageops, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
 use crate::dataset::Image;
+use crate::gridfit::{Anchor, Lattice};
 use crate::synth::Bank;
 
 pub struct Match {
@@ -322,73 +323,24 @@ pub fn suppress(mut matches: Vec<Match>, min_score: f64, distance: f64) -> Vec<M
     kept
 }
 
-/// The village grid behind a set of matches: buildings sit on whole tiles, so
-/// every footprint corner unprojects to integer tile coordinates. Searches the
-/// scale near `tile_px` and the sub-tile offset for the most coherent fit,
-/// weighting matches by score. Village tiles project with a 4:3 a:b ratio
-/// (a = 0.8, b = 0.6 tile edge).
-pub struct Lattice {
-    pub grid: crate::geometry::Grid,
-    pub tile_px: f64,
-    /// Mean resultant length of the corner phases (1 = perfect).
-    pub coherence: f64,
-}
-
-fn corner(grid: &crate::geometry::Grid, m: &Match, size: f64) -> (f64, f64) {
-    let (x, y) = grid.unproject(m.x, m.y);
-    (x - size / 2.0, y - size / 2.0)
-}
-
+/// The village grid behind the confident matches (score >= 0.6).
 pub fn fit_lattice(bank: &Bank, matches: &[Match], tile_px: f64) -> Option<Lattice> {
-    use std::f64::consts::TAU;
-    let anchors: Vec<&Match> = matches.iter().filter(|m| m.score >= 0.6).collect();
-    if anchors.len() < 4 {
-        return None;
-    }
-    let mut best: Option<Lattice> = None;
-    let mut t = tile_px * 0.9;
-    while t <= tile_px * 1.1 {
-        let origin = crate::geometry::Grid {
-            cx: 0.0,
-            top: 0.0,
-            a: 0.8 * t,
-            b: 0.6 * t,
-        };
-        let (mut sx, mut cx, mut sy, mut cy, mut w) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for m in &anchors {
-            let (x, y) = corner(&origin, m, bank.entries[m.entry].size);
-            sx += m.score * (TAU * x).sin();
-            cx += m.score * (TAU * x).cos();
-            sy += m.score * (TAU * y).sin();
-            cy += m.score * (TAU * y).cos();
-            w += m.score;
-        }
-        let coherence = ((sx * sx + cx * cx).sqrt() / w) * ((sy * sy + cy * cy).sqrt() / w);
-        if best.as_ref().is_none_or(|b| coherence > b.coherence) {
-            // Shift the origin so corners land on integers: the mean phase
-            // (fx, fy) in tiles moves to 0.
-            let (fx, fy) = (sx.atan2(cx) / TAU, sy.atan2(cy) / TAU);
-            let (ox, oy) = origin.project(fx, fy);
-            best = Some(Lattice {
-                grid: crate::geometry::Grid {
-                    cx: ox,
-                    top: oy,
-                    ..origin
-                },
-                tile_px: t,
-                coherence,
-            });
-        }
-        t += tile_px * 0.005;
-    }
-    best
+    let anchors: Vec<Anchor> = matches
+        .iter()
+        .filter(|m| m.score >= 0.6)
+        .map(|m| Anchor {
+            x: m.x,
+            y: m.y,
+            size: bank.entries[m.entry].size,
+            weight: m.score,
+        })
+        .collect();
+    crate::gridfit::fit(&anchors, tile_px, 0.1)
 }
 
-/// A match's footprint corner on the lattice: (rounded tile, off-grid error in tiles).
+/// A match.s footprint corner on the lattice: (rounded tile, off-grid error in tiles).
 pub fn on_lattice(bank: &Bank, lattice: &Lattice, m: &Match) -> ((i64, i64), f64) {
-    let (x, y) = corner(&lattice.grid, m, bank.entries[m.entry].size);
-    let (rx, ry) = (x.round(), y.round());
-    ((rx as i64, ry as i64), (x - rx).abs().max((y - ry).abs()))
+    crate::gridfit::snap(lattice, m.x, m.y, bank.entries[m.entry].size)
 }
 
 /// Review sheet: each row shows the real crop and the matched sprite rendered

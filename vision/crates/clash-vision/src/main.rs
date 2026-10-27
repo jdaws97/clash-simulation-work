@@ -7,8 +7,10 @@ mod detect;
 mod gallery;
 mod geometry;
 mod goldeval;
+mod gridfit;
 mod hud;
 mod labels;
+mod layout;
 mod model;
 mod overlay;
 mod smoke;
@@ -493,6 +495,270 @@ fn run(args: &[String]) -> Result<(), String> {
             let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
             let written = gallery::sheets(&dataset, &flag(args, "--out")?)?;
             println!("{written} class sheets");
+            Ok(())
+        }
+        Some("grid-fit") => {
+            // Grid fit from detections on labelled screenshots, scored against
+            // their true grids: --weights W --labels L --rules R [--threshold T].
+            // The scale guess is the true scale rounded to an even pixel, as
+            // the frame-scale probe would give.
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let dataset = dataset::Dataset::load(&flag(args, "--labels")?, Some(classes.clone()))?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let threshold: f32 = optional(args, "--threshold")
+                .unwrap_or("0.3")
+                .parse()
+                .map_err(|e| format!("--threshold: {e}"))?;
+            let wall = classes.iter().position(|c| c == "wall");
+            for image in &dataset.images {
+                let truth = image.grid.ok_or("labelled image without grid")?;
+                let found = detect::run(
+                    &model,
+                    image,
+                    classes.len(),
+                    36.0 / image.tile_px,
+                    threshold,
+                );
+                let guess = (image.tile_px / 2.0).round() * 2.0;
+                let anchors = |walls: bool, buildings: bool| -> Vec<gridfit::Anchor> {
+                    found
+                        .iter()
+                        .filter_map(|d| {
+                            let is_wall = Some(d.class) == wall;
+                            let size = if is_wall {
+                                1.0
+                            } else {
+                                sizes.iter().find(|(k, _)| *k == classes[d.class])?.1
+                            };
+                            ((is_wall && walls) || (!is_wall && buildings)).then_some(
+                                gridfit::Anchor {
+                                    x: d.x,
+                                    y: d.y,
+                                    size,
+                                    weight: d.score as f64,
+                                },
+                            )
+                        })
+                        .collect()
+                };
+                let mut line = format!(
+                    "{:6} tile {:5.2} guess {guess:4.0}:",
+                    image.name, image.tile_px
+                );
+                for (label, walls, buildings) in [
+                    ("walls", true, false),
+                    ("buildings", false, true),
+                    ("both", true, true),
+                ] {
+                    let set = anchors(walls, buildings);
+                    match gridfit::fit(&set, guess, 0.1) {
+                        Some(l) => {
+                            let (offset, scale) = gridfit::compare(&l.grid, &truth);
+                            line += &format!(
+                                "  {label} n={} coh {:.2} off {offset:.2} scale {scale:.3}",
+                                set.len(),
+                                l.coherence
+                            );
+                        }
+                        None => line += &format!("  {label}: too few"),
+                    }
+                }
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Some("layout") => {
+            // One frame -> village layout: --weights W --image I --tile-px T
+            // --rules R --out DIR [--sprites S --calibration C --caps D]
+            // [--threshold T]. Writes layout.json, grid.json and overlay.png.
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let path = flag(args, "--image")?;
+            let rgb = image::open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .to_rgb8();
+            let tile_px: f64 = optional(args, "--tile-px")
+                .ok_or("missing --tile-px")?
+                .parse()
+                .map_err(|e| format!("--tile-px: {e}"))?;
+            let image = dataset::Image {
+                name: path.to_string_lossy().into_owned(),
+                width: rgb.width() as usize,
+                height: rgb.height() as usize,
+                tile_px,
+                village: [0.0, 0.0, rgb.width() as f64, rgb.height() as f64],
+                grid: None,
+                pixels: rgb.into_raw(),
+                instances: Vec::new(),
+            };
+            let rules = flag(args, "--rules")?;
+            let sizes = overlay::sizes(&rules)?;
+            let shell = dataset::Dataset {
+                classes: classes.clone(),
+                images: Vec::new(),
+            };
+            let bank = sprite_bank(args, &shell)?;
+            let mask = hud::load_for(&path);
+            let caps = optional(args, "--caps").map(Path::new);
+            let options = layout::Options {
+                threshold: optional(args, "--threshold")
+                    .unwrap_or("0.3")
+                    .parse()
+                    .map_err(|e| format!("--threshold: {e}"))?,
+                mask: mask.as_ref(),
+                bank: bank.as_ref(),
+                caps_dir: caps,
+            };
+            let result = layout::build(&model, &classes, &sizes, &image, &options)?;
+            let out = flag(args, "--out")?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let write = |name: &str, value: &serde_json::Value| {
+                std::fs::write(out.join(name), value.to_string()).map_err(|e| e.to_string())
+            };
+            write("layout.json", &result)?;
+            write("grid.json", &result["grid"])?;
+            let (buildings, walls, unknown) = overlay::draw(
+                &path,
+                &out.join("layout.json"),
+                &out.join("grid.json"),
+                &rules,
+                &out.join("overlay.png"),
+            )?;
+            println!(
+                "Town Hall {}, {buildings} buildings, {walls} walls, coherence {:.2}, dropped {}{}",
+                result["town_hall"],
+                result["coherence"].as_f64().unwrap_or(0.0),
+                result["dropped"],
+                if unknown.is_empty() {
+                    String::new()
+                } else {
+                    format!(", unknown {unknown:?}")
+                }
+            );
+            Ok(())
+        }
+        Some("layout-eval") => {
+            // Layouts from the labelled screenshots against their true layouts
+            // (type and exact tile, best whole-tile shift):
+            // --weights W --labels L --rules R [--threshold T].
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let dataset = dataset::Dataset::load(&flag(args, "--labels")?, Some(classes.clone()))?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let options = layout::Options {
+                threshold: optional(args, "--threshold")
+                    .unwrap_or("0.3")
+                    .parse()
+                    .map_err(|e| format!("--threshold: {e}"))?,
+                mask: None,
+                bank: None,
+                caps_dir: None,
+            };
+            let mut totals = [0usize; 6];
+            for image in &dataset.images {
+                let truth_grid = image.grid.ok_or("labelled image without grid")?;
+                let truth: Vec<(String, i64, i64)> = image
+                    .instances
+                    .iter()
+                    .map(|i| {
+                        let (u, v) = truth_grid.unproject(i.x, i.y);
+                        (
+                            classes[i.class].clone(),
+                            (u - i.size / 2.0).round() as i64,
+                            (v - i.size / 2.0).round() as i64,
+                        )
+                    })
+                    .collect();
+                let result = layout::build(&model, &classes, &sizes, image, &options)?;
+                let mut found: Vec<(String, i64, i64)> = Vec::new();
+                for b in result["buildings"].as_array().into_iter().flatten() {
+                    found.push((
+                        b["key"].as_str().unwrap_or("").to_owned(),
+                        b["x"].as_i64().unwrap_or(-99),
+                        b["y"].as_i64().unwrap_or(-99),
+                    ));
+                }
+                for w in result["walls"].as_array().into_iter().flatten() {
+                    found.push((
+                        "wall".to_owned(),
+                        w[0].as_i64().unwrap_or(-99),
+                        w[1].as_i64().unwrap_or(-99),
+                    ));
+                }
+                let truth_set: std::collections::HashSet<&(String, i64, i64)> =
+                    truth.iter().collect();
+                let mut best = (0usize, 0i64, 0i64);
+                for dx in -30..=30 {
+                    for dy in -30..=30 {
+                        let hits = found
+                            .iter()
+                            .filter(|(k, x, y)| truth_set.contains(&(k.clone(), x + dx, y + dy)))
+                            .count();
+                        if hits > best.0 {
+                            best = (hits, dx, dy);
+                        }
+                    }
+                }
+                let (_, dx, dy) = best;
+                let count = |walls: bool| {
+                    let is = |k: &str| (k == "wall") == walls;
+                    let n_truth = truth.iter().filter(|t| is(&t.0)).count();
+                    let n_found = found.iter().filter(|f| is(&f.0)).count();
+                    let hits = found
+                        .iter()
+                        .filter(|(k, x, y)| {
+                            is(k) && truth_set.contains(&(k.clone(), x + dx, y + dy))
+                        })
+                        .count();
+                    (hits, n_truth, n_found)
+                };
+                // Why buildings were missed: nothing there, the right type a
+                // tile off, or another type on the right tile.
+                let (mut none, mut off_by_one, mut wrong_type) = (0, 0, 0);
+                let mut confusions: Vec<String> = Vec::new();
+                let mut missing: Vec<String> = Vec::new();
+                for (k, x, y) in truth.iter().filter(|t| t.0 != "wall") {
+                    let at = |fx: i64, fy: i64| (fx + dx, fy + dy);
+                    if found.iter().any(|f| &f.0 == k && at(f.1, f.2) == (*x, *y)) {
+                        continue;
+                    }
+                    if let Some(f) = found
+                        .iter()
+                        .find(|f| f.0 != "wall" && at(f.1, f.2) == (*x, *y))
+                    {
+                        wrong_type += 1;
+                        confusions.push(format!("{k}->{}", f.0));
+                    } else if found.iter().any(|f| {
+                        let (fx, fy) = at(f.1, f.2);
+                        &f.0 == k && (fx - x).abs() <= 1 && (fy - y).abs() <= 1
+                    }) {
+                        off_by_one += 1;
+                    } else {
+                        none += 1;
+                        missing.push(k.clone());
+                    }
+                }
+                missing.sort();
+                println!(
+                    "       dropped {}; missed: {none} not found {missing:?}, {off_by_one} a tile off, {wrong_type} wrong type {confusions:?}",
+                    result["dropped"]
+                );
+                let (bh, bt, bf) = count(false);
+                let (wh, wt, wf) = count(true);
+                for (slot, v) in [bh, bt, bf, wh, wt, wf].into_iter().enumerate() {
+                    totals[slot] += v;
+                }
+                println!(
+                    "{:6} buildings {bh}/{bt} found, {bh}/{bf} right; walls {wh}/{wt} found, {wh}/{wf} right",
+                    image.name
+                );
+            }
+            let r = |a: usize, b: usize| a as f64 / b.max(1) as f64;
+            println!(
+                "total: buildings recall {:.3} precision {:.3}; walls recall {:.3} precision {:.3}",
+                r(totals[0], totals[1]),
+                r(totals[0], totals[2]),
+                r(totals[3], totals[4]),
+                r(totals[3], totals[5])
+            );
             Ok(())
         }
         Some("hud-mask") => {
