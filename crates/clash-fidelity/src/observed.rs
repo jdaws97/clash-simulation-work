@@ -461,6 +461,18 @@ fn one(
                 ("died", died.first().copied().map_or(Json::Null, num)),
                 ("deaths", arr(died.iter().copied().map(num))),
                 ("alive_at_end", Json::Bool(unit.alive)),
+                (
+                    "last_hit_by",
+                    match unit.extra.last_damage_source {
+                        Some(clash_engine::state::EntityRef::Building(id)) => {
+                            string(&battle.buildings[id.0].key)
+                        }
+                        Some(clash_engine::state::EntityRef::Unit(u)) => {
+                            string(&battle.unit(u).name)
+                        }
+                        _ => Json::Null,
+                    },
+                ),
                 ("damage", num(unit.damage_dealt.round())),
                 (
                     "end_x",

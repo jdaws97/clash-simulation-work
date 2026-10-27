@@ -521,3 +521,27 @@ Queen and pet lives changed.
   difficulty modifiers since April 2026 (Legend III/II/I: defenses and
   defending heroes +10/15/20%, attacking heroes -5/10/20%); the moving teal
   counter is probably October's event resource.
+
+### Input-detail checks that did not close the gap (2026-10-27)
+
+All on the bar replays with bar hero times and `--auto-abilities`, TH18 caps:
+- Hand-located hero and siege drops (`local/scratch-vs/vherofix.ps1`, 11 drops
+  in 9 attacks, found by level badge 1.5 s after the bar deploy time): the
+  fallback placements were often far off (attack 5's Duke on the opposite side
+  of the base; attacks 7 and 12's Queen in the opposite corner). Fixing them:
+  mean final 68.3 → 68.8, MAE 13.6 → 13.4.
+- `fidelity observed` units now name what last hit each attacker
+  (`last_hit_by`). In six attacks the simulated Healers died 2-20 s after
+  deploying, mostly to Air Defenses: their taps lie 7-15 tiles from the Warden,
+  inside the intact base (impossible drops), and attack 14's Warden tap is in
+  the middle of the base at 7 s. DIAGNOSTIC (`vhealsnap.ps1`): Healers dropped
+  within 10 s after the Warden and over 5 tiles away moved onto him (9
+  attacks): mean final 69.1, MAE 13.4, median Warden life 59 s (real 131 s).
+- So the remaining ~30 points are not mainly drop positions. Still unmeasured
+  or assumed: defending hero lineup and levels (attack 6 under-levelled,
+  attack 11 maxed with Minion Prince and Duke instead of Warden and Royal
+  Champion), defending Clan Castle (assumed empty), defense levels (TH15 caps
+  alone: 78.3), hero ability timing (KO rule only), spell positions (the
+  attack-6 hand ledger, with Ice Block and Rage on the Warden, reached 89).
+- Impossible drop positions (inside the red zone while the base is intact)
+  are a cheap, general check on tap localization worth adding to the exporter.
