@@ -95,6 +95,11 @@ peaks, and sprite search at the empty grid spots scores the true type low
 (occlusion), so it adds nothing. The V2 gate (95% of defenses within 1 tile)
 is not met; detector recall is the limit, worst on t18d (zoomed in, TH18 art).
 
+det-v4 (16k steps instead of 8k) overfits: layouts on the training screenshots
+improve (buildings 0.94 / 0.95) but held-out ones drop (t18d 55 vs 60
+buildings) and real-frame gold recall falls to 0.76 (det-v3: 0.83). det-v3
+stays the default.
+
 Town Hall inference from building levels: 14/14 correct on the labelled
 screenshots (10 TH16, 4 TH18). Only TH16 and TH18 are tested so far, and the
 sprite anchors were calibrated on these screenshots.

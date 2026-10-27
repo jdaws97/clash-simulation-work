@@ -3,6 +3,7 @@
 mod assist;
 mod candidates;
 mod dataset;
+mod deploy;
 mod detect;
 mod gallery;
 mod geometry;
@@ -16,7 +17,9 @@ mod overlay;
 mod smoke;
 mod sprites;
 mod synth;
+mod track;
 mod train;
+mod video;
 
 use std::path::{Path, PathBuf};
 
@@ -799,6 +802,562 @@ fn run(args: &[String]) -> Result<(), String> {
                 r(totals[3], totals[4]),
                 r(totals[3], totals[5])
             );
+            Ok(())
+        }
+        Some("deploys") => {
+            // Deploy tiles for timed actions: --video V --actions selected-actions.json
+            // --keyframes DIR --weights W --rules R --out FILE. Each attack's
+            // base layout comes from its keyframe; each action's frame gets
+            // its own grid, aligned to that layout by a whole-tile shift.
+            let video = flag(args, "--video")?;
+            let actions = overlay::read_json(&flag(args, "--actions")?)?;
+            let keyframes = flag(args, "--keyframes")?;
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let video_mask = hud::load_for(&keyframes.join("x"));
+            let (w, h) = (1280u32, 576u32);
+            // The battle HUD (resources, damage, hero cards) sits elsewhere than
+            // the scouting one: mask what stays static across the frames at
+            // every action time of the video.
+            let mut battle_frames = Vec::new();
+            for attack in actions["attacks"].as_array().into_iter().flatten() {
+                for action in attack["actions"].as_array().into_iter().flatten() {
+                    if let Some(t) = action["video_interval"][0].as_f64() {
+                        battle_frames.push(video::frame_at(&video, t, w, h)?);
+                    }
+                }
+            }
+            let battle_mask = hud::build_images(&battle_frames, 6.0, 4)?;
+            drop(battle_frames);
+            let covered = battle_mask.pixels().filter(|p| p[0] > 0).count() as f64 / (w * h) as f64;
+            println!("battle overlay covers {:.1}%", covered * 100.0);
+            let as_image = |name: String, rgb: image::RgbImage, tile_px: f64| dataset::Image {
+                name,
+                width: rgb.width() as usize,
+                height: rgb.height() as usize,
+                tile_px,
+                village: [0.0, 0.0, rgb.width() as f64, rgb.height() as f64],
+                grid: None,
+                pixels: rgb.into_raw(),
+                instances: Vec::new(),
+            };
+            let mut report = Vec::new();
+            for attack in actions["attacks"]
+                .as_array()
+                .ok_or("actions without attacks")?
+            {
+                let n = attack["attack"].as_i64().ok_or("attack without number")?;
+                if optional(args, "--attacks")
+                    .is_some_and(|list| !list.split(',').any(|a| a == n.to_string()))
+                {
+                    continue;
+                }
+                // The army bar: everything from the top of the attack's card
+                // boxes (read earlier by the card reader) down is overlay.
+                let cards = overlay::read_json(&keyframes.join(format!("attack-{n:02}.json")))?;
+                let bar_top = cards["army_cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["box"][1].as_u64())
+                    .min()
+                    .map_or(h, |y| (y as u32).saturating_sub(6));
+                let mut mask = battle_mask.clone();
+                if let Some(v) = &video_mask {
+                    for (m, p) in mask.pixels_mut().zip(v.pixels()) {
+                        m.0[0] = m.0[0].max(p.0[0]);
+                    }
+                }
+                for y in bar_top..h {
+                    for x in 0..w {
+                        mask.put_pixel(x, y, image::Luma([255]));
+                    }
+                }
+                let options = layout::Options {
+                    threshold: 0.3,
+                    mask: Some(&mask),
+                    bank: None,
+                    caps_dir: None,
+                };
+                // A frame's layout at the scale guess whose grid fit is most
+                // coherent (the camera zooms between scouting and battle).
+                let best_layout = |name: String, rgb: &image::RgbImage| {
+                    let mut best: Option<serde_json::Value> = None;
+                    for guess in (14..=34).step_by(3) {
+                        let image = as_image(name.clone(), rgb.clone(), guess as f64);
+                        if let Ok(l) = layout::build(&model, &classes, &sizes, &image, &options) {
+                            let c = l["coherence"].as_f64().unwrap_or(0.0);
+                            if best
+                                .as_ref()
+                                .is_none_or(|b| c > b["coherence"].as_f64().unwrap_or(0.0))
+                            {
+                                best = Some(l);
+                            }
+                        }
+                    }
+                    best
+                };
+                let key_path = keyframes.join(format!("attack-{n:02}-keyframe.jpg"));
+                let key_rgb = image::open(&key_path)
+                    .map_err(|e| format!("{}: {e}", key_path.display()))?
+                    .to_rgb8();
+                let base =
+                    best_layout(n.to_string(), &key_rgb).ok_or("no grid fit on the keyframe")?;
+                let tile_px = base["tile_px"].as_f64().unwrap_or(22.0);
+                let base_tiles = deploy::layout_tiles(&base);
+                // A battle frame's layout at the scale that matches the most base
+                // buildings: a grid a few percent off scale can still look
+                // coherent, but its buildings do not line up with the base.
+                let matched_layout =
+                    |name: String,
+                     rgb: &image::RgbImage,
+                     against: &std::collections::HashSet<(String, i64, i64)>| {
+                        let mut best: Option<(usize, f64, serde_json::Value)> = None;
+                        for guess in (14..=34).step_by(3) {
+                            let image = as_image(name.clone(), rgb.clone(), guess as f64);
+                            if let Ok(l) = layout::build(&model, &classes, &sizes, &image, &options)
+                            {
+                                let (_, _, hits, _) =
+                                    deploy::align(&deploy::layout_tiles(&l), against);
+                                let c = l["coherence"].as_f64().unwrap_or(0.0);
+                                if best.as_ref().is_none_or(|b| (hits, c) > (b.0, b.1)) {
+                                    best = Some((hits, c, l));
+                                }
+                            }
+                        }
+                        best.map(|b| b.2)
+                    };
+                println!(
+                    "attack {n}: keyframe {:.1} px per tile, coherence {:.2}, {} objects, army bar from y {bar_top}",
+                    tile_px,
+                    base["coherence"].as_f64().unwrap_or(0.0),
+                    base_tiles.len()
+                );
+                // Camera tracking from the keyframe through the attack (8 fps,
+                // quarter resolution); grids at action times follow from it.
+                let key_t = cards["keyframe"]["video_t"]
+                    .as_f64()
+                    .ok_or("keyframe without video_t")?;
+                let last_t = attack["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["video_interval"][0].as_f64())
+                    .fold(key_t, f64::max)
+                    + 1.0;
+                // Stitch the base: frames every 2 s from the scouting phase (25 s
+                // before the keyframe) to the last action add the objects they
+                // show, when they align clearly (12+ shared buildings and a margin
+                // of 5 over any other shift). New objects need three sightings.
+                let mut votes: std::collections::HashMap<(String, i64, i64), u32> =
+                    base_tiles.iter().map(|k| (k.clone(), 3)).collect();
+                let mut stitched = base_tiles.clone();
+                let (mut used, mut tried) = (0, 0);
+                let mut t = (key_t - 25.0).max(0.0);
+                while t < last_t {
+                    let rgb = video::frame_at(&video, t, w, h)?;
+                    tried += 1;
+                    if let Some(l) = matched_layout(format!("{n}@{t}"), &rgb, &stitched) {
+                        let tiles = deploy::layout_tiles(&l);
+                        let (dx, dy, hits, second) = deploy::align(&tiles, &stitched);
+                        if hits >= 12 && hits >= second + 5 {
+                            used += 1;
+                            for (k, x, y) in tiles {
+                                *votes.entry((k, x + dx, y + dy)).or_insert(0) += 1;
+                            }
+                            stitched = votes
+                                .iter()
+                                .filter(|(_, &v)| v >= 3)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                        }
+                    }
+                    t += 2.0;
+                }
+                println!(
+                    "  stitched base: {} objects (keyframe {}) from {used}/{tried} frames",
+                    stitched.len(),
+                    base_tiles.len()
+                );
+                // Re-centre: the keyframe saw only part of the base, so its 44x44
+                // placement is provisional; centre the stitched base instead.
+                // Output tiles and grids carry the same whole-tile shift.
+                let size_of = |k: &str| -> i64 {
+                    if k == "wall" {
+                        1
+                    } else {
+                        sizes.iter().find(|(n, _)| n == k).map_or(1.0, |s| s.1) as i64
+                    }
+                };
+                let span = |axis: usize| {
+                    let lo = stitched
+                        .iter()
+                        .map(|o| if axis == 0 { o.1 } else { o.2 })
+                        .min()
+                        .unwrap_or(0);
+                    let hi = stitched
+                        .iter()
+                        .map(|o| (if axis == 0 { o.1 } else { o.2 }) + size_of(&o.0))
+                        .max()
+                        .unwrap_or(44);
+                    (lo, hi)
+                };
+                let ((x0, x1), (y0, y1)) = (span(0), span(1));
+                let recentre = ((44 - (x1 - x0)) / 2 - x0, (44 - (y1 - y0)) / 2 - y0);
+                println!(
+                    "  stitched base spans {}x{} tiles; shift {recentre:?}",
+                    x1 - x0,
+                    y1 - y0
+                );
+                let shifted = |g: &geometry::Grid| {
+                    let (ox, oy) = g.project(-recentre.0 as f64, -recentre.1 as f64);
+                    geometry::Grid {
+                        cx: ox,
+                        top: oy,
+                        ..*g
+                    }
+                };
+                let stitched_json = {
+                    let mut buildings = Vec::new();
+                    let mut walls = Vec::new();
+                    for (k, x, y) in &stitched {
+                        let (x, y) = (x + recentre.0, y + recentre.1);
+                        if k == "wall" {
+                            walls.push(serde_json::json!([x, y]));
+                        } else {
+                            buildings.push(serde_json::json!({"key": k, "x": x, "y": y}));
+                        }
+                    }
+                    serde_json::json!({"buildings": buildings, "walls": walls})
+                };
+                let fps = 8.0;
+                let small = track::decode(&video, key_t, last_t, fps, 320, 144, &mask)?;
+                let motions = track::track(&small, 4.0);
+                let weak = motions.iter().filter(|m| m.1 < 0.6).count();
+                println!(
+                    "  tracked {} frames from {key_t}s, {weak} weak matches",
+                    motions.len()
+                );
+                let base_grid = geometry::Grid::from_json(&base["grid"])?;
+                // Pass 1: the tap point of every action and, where the frame's
+                // own layout matches the base, that frame's grid in base tile
+                // coordinates.
+                struct Tap {
+                    card: String,
+                    start: f64,
+                    count: serde_json::Value,
+                    point: (f64, f64),
+                    radius: f64,
+                    score: f64,
+                    repeat: bool,
+                    aligned: Option<(geometry::Grid, usize)>,
+                    frame: image::RgbImage,
+                    frame_scale: (f64, f64),
+                }
+                let mut recent: Vec<(f64, f64, f64)> = Vec::new(); // (t, x, y)
+                let mut taps: Vec<Tap> = Vec::new();
+                for action in attack["actions"].as_array().into_iter().flatten() {
+                    let start = action["video_interval"][0].as_f64().unwrap_or(0.0);
+                    let card = action["card"].as_str().unwrap_or("?");
+                    // The disc appears about 0.1 s before the count drops and
+                    // is gone about 0.45 s after.
+                    let before = video::frame_at(&video, start - 0.3, w, h)?;
+                    let after = [-0.1, -0.03, 0.05]
+                        .iter()
+                        .map(|d| video::frame_at(&video, start + d, w, h))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let gone = video::frame_at(&video, start + 0.45, w, h)?;
+                    // This frame's grid first: its scale sets the disc size
+                    // (radius about 0.65 tile).
+                    let frame_layout = matched_layout(format!("{n}@{start}"), &after[2], &stitched);
+                    let frame_tile = frame_layout
+                        .as_ref()
+                        .and_then(|l| l["tile_px"].as_f64())
+                        .unwrap_or(tile_px);
+                    let radii: Vec<f64> = [0.45, 0.55, 0.65, 0.75]
+                        .iter()
+                        .map(|f| f * frame_tile)
+                        .collect();
+                    recent.retain(|r| start - r.0 < 0.5);
+                    let exclude: Vec<(f64, f64)> = recent.iter().map(|r| (r.1, r.2)).collect();
+                    let any =
+                        deploy::locate(&before, &after, &radii, Some(&mask), &[], Some(&gone));
+                    let away =
+                        deploy::locate(&before, &after, &radii, Some(&mask), &exclude, Some(&gone));
+                    // A tap repeated on the previous spot shows no new disc
+                    // elsewhere: when the best disc away from earlier taps is
+                    // much weaker than the best overall, the tap repeats it.
+                    let (x, y, r, score, repeat) = match (any, away, recent.last()) {
+                        (Some(a), Some(b), Some(last)) if b.3 < 0.6 * a.3 => {
+                            (last.1, last.2, a.2, a.3, true)
+                        }
+                        (Some(a), None, Some(last)) if !exclude.is_empty() => {
+                            (last.1, last.2, a.2, a.3, true)
+                        }
+                        (_, Some(b), _) if b.3 >= 40.0 => (b.0, b.1, b.2, b.3, false),
+                        _ => {
+                            println!("  {start:7.2} {card}: no disc");
+                            continue;
+                        }
+                    };
+                    recent.push((start, x, y));
+                    let aligned = frame_layout.as_ref().and_then(|fl| {
+                        let grid = geometry::Grid::from_json(&fl["grid"]).ok()?;
+                        let (dx, dy, hits, second) =
+                            deploy::align(&deploy::layout_tiles(fl), &stitched);
+                        // An ambiguous shift counts as no alignment.
+                        let hits = if hits >= second + 3 { hits } else { 0 };
+                        // Shift the frame grid so base tiles map onto the frame.
+                        let (ox, oy) = grid.project(-dx as f64, -dy as f64);
+                        Some((
+                            geometry::Grid {
+                                cx: ox,
+                                top: oy,
+                                ..grid
+                            },
+                            hits,
+                        ))
+                    });
+                    taps.push(Tap {
+                        card: card.to_owned(),
+                        start,
+                        count: action["count"].clone(),
+                        point: (x, y),
+                        radius: r,
+                        score,
+                        repeat,
+                        aligned,
+                        frame: after[1].clone(),
+                        frame_scale: (
+                            frame_tile,
+                            frame_layout
+                                .as_ref()
+                                .and_then(|l| l["coherence"].as_f64())
+                                .unwrap_or(0.0),
+                        ),
+                    });
+                }
+                // Pass 2: a frame aligned on at least 8 shared buildings gives its
+                // grid directly (checked by eye against camera tracking, which
+                // drifts over a whole attack). Other frames take the nearest such
+                // moment, or the keyframe, plus the camera motion tracked since.
+                let centre = (w as f64 / 2.0, h as f64 / 2.0);
+                let frame_index = |t: f64| {
+                    (((t - 0.03 - key_t) * fps).round().max(0.0) as usize).min(motions.len() - 1)
+                };
+                let mut anchors: Vec<(f64, geometry::Grid)> = vec![(key_t, base_grid)];
+                for tap in &taps {
+                    if let Some((grid, hits)) = tap.aligned {
+                        if hits >= 8 {
+                            anchors.push((tap.start, grid));
+                        }
+                    }
+                }
+                let mut out_actions = Vec::new();
+                let mut checks: Vec<image::RgbImage> = Vec::new();
+                let mut crops: Vec<image::RgbImage> = Vec::new();
+                for tap in &taps {
+                    let (grid, source) = match tap.aligned {
+                        Some((grid, hits)) if hits >= 8 => {
+                            (grid, format!("aligned on {hits} buildings"))
+                        }
+                        _ => {
+                            let (t0, g0) = anchors
+                                .iter()
+                                .min_by(|a, b| {
+                                    (a.0 - tap.start).abs().total_cmp(&(b.0 - tap.start).abs())
+                                })
+                                .copied()
+                                .unwrap_or((key_t, base_grid));
+                            let from = motions[frame_index(t0 + 0.03)].0;
+                            let to = motions[frame_index(tap.start)].0;
+                            let relative = from.inverse().then(to);
+                            (
+                                relative.grid(&g0, centre),
+                                format!("tracked {:.1} s from {t0:.1}", (tap.start - t0).abs()),
+                            )
+                        }
+                    };
+                    let grid = shifted(&grid);
+                    let (u, v) = grid.unproject(tap.point.0, tap.point.1);
+                    println!(
+                        "  {:7.2} {:20} disc ({:4.0}, {:4.0}) r {:4.1} score {:5.1}{} -> tile ({u:5.1}, {v:5.1}) {source}; frame {:.1} px/tile coh {:.2}, tracking predicts {:.1}",
+                        tap.start,
+                        tap.card,
+                        tap.point.0,
+                        tap.point.1,
+                        tap.radius,
+                        tap.score,
+                        if tap.repeat { " repeat" } else { "" },
+                        tap.frame_scale.0,
+                        tap.frame_scale.1
+                        , tile_px * motions[frame_index(tap.start)].0.s
+                    );
+                    if let Ok(debug) = std::env::var("CLASH_DEPLOY_DEBUG") {
+                        // The base drawn through the chosen grid on the tap frame.
+                        let d = std::path::Path::new(&debug);
+                        let _ = std::fs::create_dir_all(d);
+                        let frame_path = d.join(format!("a{n:02}-{:08.2}.png", tap.start));
+                        let _ = tap.frame.save(&frame_path);
+                        let layout_path = d.join(format!("base-{n:02}.json"));
+                        let _ = std::fs::write(&layout_path, stitched_json.to_string());
+                        let grid_path = d.join("grid-chosen.json");
+                        let grid_json = serde_json::json!({"cx": grid.cx, "top": grid.top,
+                            "a": grid.a, "b": grid.b});
+                        let _ = std::fs::write(&grid_path, grid_json.to_string());
+                        let drawn = d.join(format!("a{n:02}-{:08.2}-grid.png", tap.start));
+                        let _ = overlay::draw(
+                            &frame_path,
+                            &layout_path,
+                            &grid_path,
+                            &flag(args, "--rules")?,
+                            &drawn,
+                        );
+                        // Review crop: the tap with the base drawn around it.
+                        if let Ok(img) = image::open(&drawn) {
+                            checks.push(deploy::crop_marked(
+                                &img.to_rgb8(),
+                                tap.point.0,
+                                tap.point.1,
+                                100,
+                            ));
+                        }
+                    }
+                    crops.push(deploy::crop_marked(
+                        &tap.frame,
+                        tap.point.0,
+                        tap.point.1,
+                        64,
+                    ));
+                    out_actions.push(serde_json::json!({"card": tap.card, "video_t": tap.start,
+                        "count": tap.count, "screen": [tap.point.0, tap.point.1],
+                        "disc_radius": tap.radius, "disc_score": tap.score, "repeat": tap.repeat,
+                        "tile": [u, v], "grid_source": source}));
+                }
+                // Review image: the keyframe with its base layout and every
+                // located deploy (troops red, spells cyan).
+                let out = flag(args, "--out")?;
+                let dir = out.with_extension("");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let write = |name: &str, value: &serde_json::Value| {
+                    std::fs::write(dir.join(name), value.to_string()).map_err(|e| e.to_string())
+                };
+                write("layout.json", &stitched_json)?;
+                write("grid.json", &base["grid"])?;
+                let review = dir.join(format!("attack-{n:02}.png"));
+                overlay::draw(
+                    &key_path,
+                    &dir.join("layout.json"),
+                    &dir.join("grid.json"),
+                    &flag(args, "--rules")?,
+                    &review,
+                )?;
+                let grid = shifted(&geometry::Grid::from_json(&base["grid"])?);
+                let mut canvas = image::open(&review).map_err(|e| e.to_string())?.to_rgb8();
+                for a in &out_actions {
+                    let (u, v) = (a["tile"][0].as_f64(), a["tile"][1].as_f64());
+                    if let (Some(u), Some(v)) = (u, v) {
+                        let spell = a["card"].as_str().is_some_and(|c| c.ends_with("Spell"));
+                        let color = if spell {
+                            image::Rgb([0, 230, 255])
+                        } else {
+                            image::Rgb([255, 40, 40])
+                        };
+                        deploy::mark(&mut canvas, &grid, (u, v), color);
+                    }
+                }
+                canvas.save(&review).map_err(|e| e.to_string())?;
+                deploy::sheet(&crops, 8)
+                    .save(dir.join(format!("attack-{n:02}-taps.png")))
+                    .map_err(|e| e.to_string())?;
+                if !checks.is_empty() {
+                    deploy::sheet(&checks, 5)
+                        .save(dir.join(format!("attack-{n:02}-check.png")))
+                        .map_err(|e| e.to_string())?;
+                }
+                report.push(serde_json::json!({"attack": n, "tile_px": tile_px,
+                    "base": stitched_json, "keyframe_layout": base, "actions": out_actions}));
+            }
+            let out = flag(args, "--out")?;
+            std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
+                .map_err(|e| format!("{}: {e}", out.display()))
+        }
+        Some("deploy-check") => {
+            // Tap-disc locator against hand-placed deploy points:
+            // --video V --truth position-truth.json [--mask M].
+            let video = flag(args, "--video")?;
+            let truth = overlay::read_json(&flag(args, "--truth")?)?;
+            let mask = optional(args, "--mask")
+                .map(|m| {
+                    image::open(m)
+                        .map(|i| i.to_luma8())
+                        .map_err(|e| format!("{m}: {e}"))
+                })
+                .transpose()?;
+            let (w, h) = (1280, 576);
+            let mut errors = Vec::new();
+            for p in truth["positions"]
+                .as_array()
+                .ok_or("truth without positions")?
+            {
+                let t = p["video_t"].as_f64().ok_or("position without video_t")?;
+                let (tx, ty) = (
+                    p["screen"][0].as_f64().unwrap_or(0.0),
+                    p["screen"][1].as_f64().unwrap_or(0.0),
+                );
+                let before = video::frame_at(&video, t - 0.25, w, h)?;
+                let after = [0.0, 0.1, 0.2]
+                    .iter()
+                    .map(|d| video::frame_at(&video, t + d, w, h))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let gone = video::frame_at(&video, t + 0.65, w, h)?;
+                let found = deploy::locate(
+                    &before,
+                    &after,
+                    &[9.0, 11.0, 13.0, 15.0],
+                    mask.as_ref(),
+                    &[],
+                    Some(&gone),
+                );
+                match found {
+                    Some((x, y, r, score)) => {
+                        let error = ((x - tx).powi(2) + (y - ty).powi(2)).sqrt();
+                        errors.push(error);
+                        println!(
+                            "attack {} {} t={t}: found ({x:.0}, {y:.0}) r {r} score {score:.1}; truth ({tx:.0}, {ty:.0}) +-{}; error {error:.0} px",
+                            p["attack"], p["card"], p["uncertainty_pixels"]
+                        );
+                    }
+                    None => println!("attack {} {} t={t}: nothing found", p["attack"], p["card"]),
+                }
+            }
+            errors.sort_by(f64::total_cmp);
+            if let Some(median) = errors.get(errors.len() / 2) {
+                println!("median error {median:.0} px over {}", errors.len());
+            }
+            Ok(())
+        }
+        Some("frames") => {
+            // Dump frames for inspection: --video V --times t1,t2,... --size WxH --out DIR.
+            let video = flag(args, "--video")?;
+            let out = flag(args, "--out")?;
+            let (w, h) = optional(args, "--size")
+                .unwrap_or("1280x576")
+                .split_once('x')
+                .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                .ok_or("--size must be WxH")?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            for t in optional(args, "--times")
+                .ok_or("missing --times")?
+                .split(',')
+            {
+                let t: f64 = t.parse().map_err(|e| format!("--times: {e}"))?;
+                let frame = video::frame_at(&video, t, w, h)?;
+                let path = out.join(format!("t{t:08.2}.png"));
+                frame
+                    .save(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             Ok(())
         }
         Some("hud-mask") => {

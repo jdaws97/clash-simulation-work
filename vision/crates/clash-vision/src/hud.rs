@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use image::{GrayImage, Luma};
+use image::{GrayImage, Luma, RgbImage};
 
 /// Name of the mask file in a video's keyframe folder.
 pub const MASK_FILE: &str = "hud-mask.png";
@@ -16,22 +16,32 @@ pub const MASK_FILE: &str = "hud-mask.png";
 /// Pixels whose colour varies less than `max_std` (per channel, 0-255) across
 /// `frames`, closed and grown by `grow` px so panel edges and text are covered.
 pub fn build(frames: &[PathBuf], max_std: f64, grow: u32) -> Result<GrayImage, String> {
+    let images = frames
+        .iter()
+        .map(|path| {
+            image::open(path)
+                .map(|i| i.to_rgb8())
+                .map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    build_images(&images, max_std, grow)
+}
+
+/// `build` on decoded frames.
+pub fn build_images(frames: &[RgbImage], max_std: f64, grow: u32) -> Result<GrayImage, String> {
     if frames.len() < 3 {
         return Err("an overlay mask needs at least 3 frames of one video".into());
     }
     let mut sum: Vec<f64> = Vec::new();
     let mut sum_sq: Vec<f64> = Vec::new();
     let (mut width, mut height) = (0u32, 0u32);
-    for path in frames {
-        let rgb = image::open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .to_rgb8();
+    for rgb in frames {
         if sum.is_empty() {
             (width, height) = rgb.dimensions();
             sum = vec![0.0; rgb.as_raw().len()];
             sum_sq = vec![0.0; rgb.as_raw().len()];
         } else if rgb.dimensions() != (width, height) {
-            return Err(format!("{}: frame size differs", path.display()));
+            return Err("frame sizes differ".into());
         }
         for (i, &v) in rgb.as_raw().iter().enumerate() {
             sum[i] += v as f64;
