@@ -229,3 +229,42 @@ nearest known base (as far as two different human bases). Paired vs the
 user's base (TH18 attackers, 110 groups): −2.0 to +0.3, six of eight not
 significantly different (3★ 69-81%); rb06 +2.6 on the same manifest.
 400 Design seeds: holes min 0, median 16; 197 with ≤15.
+
+## 2026-10-27 — trap planning from traffic (`basesearch traps`)
+
+Mechanics research with sources: `local/research/mechanics/base-mechanics.md`
+(RC retaliates on skeletons/CC troops; invisible units trigger traps and
+reveal Teslas; Seeking Air Mines need flying units of 5+ housing and one max
+mine kills a max Healer; Tornado 3 tiles, 5-7 s, catches heroes and invisible
+units; Tesla reveal 6 / range 7; decoy walls are ignored by Wall Breakers;
+Spring Trap rework of Oct 2025 is already in the engine). Engine trap trigger
+radius, damage radius and damage match ClashKing at TH16 max (Giant Bomb
+damage radius unlisted there). Open: Supercell's "trigger delay on traps has
+been removed" (6 Oct 2025, under the Spring Trap rework) — the wiki still
+documents a 1.5 s Bomb fuse; the engine keeps its fuses
+(`local/research/mechanics/trap-delay.md`).
+
+`trapplan.rs`: traffic from the diagnostics replay of each manifest group
+(heroes on foot / in air, Healers, ground / air armies, weighted toward
+successful attacks), each trap placed where its targets' traffic within its
+trigger radius is greatest, covered traffic then halved; Skeleton traps pick
+air or ground. Planned on battle_seed 777, scored on 9001 (110 groups, TH18
+attackers), paired against the same base with its original traps:
+
+| Base | First version | Restricted to the no-deploy zone |
+|---|---|---|
+| user's base (real trap positions) | +2.10 [+0.75, +3.45] | +1.18 [+0.03, +2.34] |
+| Design-3 / 4 / 6 | −0.05 / +0.03 / +0.33 | −0.12 / +0.14 / +0.72 |
+
+The first version put Spring Traps and an Air Bomb on open deploy ground at
+the sim's fixed drop points (8 approach angles reused by every manifest) — a
+sim artifact; traps are now limited to tiles within one tile of a building or
+wall (Hidden Teslas excluded, they do not block deployment).
+
+## 2026-10-27 — screening 120 Design bases
+
+Screen (55 groups, seed 777): best +2.0 vs the user's base. The top 12
+re-scored on seed 9001 (110 groups): −2.1 to +0.6, none significantly better
+than the user's base; rb06 +1.8 on the same manifest. Design bases differ from
+each other by less than the scoring noise, so more seeds will not beat rb06;
+the generator itself has to improve.

@@ -979,6 +979,27 @@ fn score(
         if first.is_none() {
             first = Some(utilities.clone());
         }
+        // Three-star rate by attack family, to see which armies beat a base.
+        let mut families: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for row in &rows {
+            let family = row
+                .stratum
+                .split('|')
+                .next()
+                .unwrap_or(&row.stratum)
+                .to_owned();
+            let entry = families.entry(family).or_default();
+            entry.0 += usize::from(row.outcome.stars == 3);
+            entry.1 += 1;
+        }
+        println!(
+            "  3-star by family: {}",
+            families
+                .iter()
+                .map(|(f, (three, n))| format!("{f} {:.0}%", 100.0 * *three as f64 / *n as f64))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         println!(
             "{path}: objective {objective:.3}  three-star {:.3}  stars {:.2}  destruction {:.1}  holes {}{}",
             summary.three_star_rate,
