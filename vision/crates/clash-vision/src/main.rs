@@ -81,9 +81,27 @@ fn flag(args: &[String], name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("missing {name} PATH"))
 }
 
-/// Hero card templates from the card reader's crops (every card it named as a
-/// hero; its names are noisy, so the best-matching template wins per frame).
-fn hero_templates(cards: &serde_json::Value, dir: &Path) -> Result<Vec<heroes::Template>, String> {
+/// Hero and siege card templates from the card reader's crops: every card it
+/// named as a hero (or as any siege machine, filed under `siege`); its names
+/// are noisy, so the best-matching template wins per frame. With `heroes`
+/// (the army's own, from its inventory) other hero names are ignored. A
+/// deployed siege machine's card shows a health bar like a hero's.
+fn hero_templates(
+    cards: &serde_json::Value,
+    dir: &Path,
+    heroes: Option<&[String]>,
+    siege: Option<&str>,
+) -> Result<Vec<heroes::Template>, String> {
+    const SIEGES: [&str; 8] = [
+        "Wall Wrecker",
+        "Battle Blimp",
+        "Stone Slammer",
+        "Siege Barracks",
+        "Log Launcher",
+        "Flame Flinger",
+        "Battle Drill",
+        "Troop Launcher",
+    ];
     const HEROES: [&str; 6] = [
         "Barbarian King",
         "Archer Queen",
@@ -95,8 +113,11 @@ fn hero_templates(cards: &serde_json::Value, dir: &Path) -> Result<Vec<heroes::T
     let mut out = Vec::new();
     for card in cards["army_cards"].as_array().into_iter().flatten() {
         if let (Some(name), Some(icon)) = (card["name"].as_str(), card["icon"].as_str()) {
-            if HEROES.contains(&name) {
+            let own = heroes.is_none_or(|list| list.iter().any(|h| h == name));
+            if HEROES.contains(&name) && own {
                 out.push(heroes::Template::load(name, &dir.join(icon))?);
+            } else if let Some(siege) = siege.filter(|_| SIEGES.contains(&name)) {
+                out.push(heroes::Template::load(siege, &dir.join(icon))?);
             }
         }
     }
@@ -1200,7 +1221,25 @@ fn run(args: &[String]) -> Result<(), String> {
                 // (clash-vision heroes); the card reader's grey-card times after
                 // a deploy are the ability (or death: the card cannot tell).
                 let origin = attack["origin_video_t"].as_f64().unwrap_or(key_t);
-                let templates = hero_templates(&cards, &keyframes)?;
+                // The army's own heroes and siege machine, from the card reader's
+                // inventory draft when given.
+                let inventory = match optional(args, "--drafts") {
+                    Some(d) => overlay::read_json(
+                        &Path::new(d).join(format!("attack-{n:02}.blocked.json")),
+                    )?["battle"]["inventory"]
+                        .clone(),
+                    None => serde_json::Value::Null,
+                };
+                let own_heroes: Option<Vec<String>> = inventory["heroes"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|h| h.as_str().map(str::to_owned))
+                        .collect()
+                });
+                let siege = inventory["siege"]
+                    .as_object()
+                    .and_then(|s| s.keys().next().cloned());
+                let templates =
+                    hero_templates(&cards, &keyframes, own_heroes.as_deref(), siege.as_deref())?;
                 let hero_samples = heroes::read(
                     &video,
                     origin - 3.0,
@@ -1495,7 +1534,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{name}: {e}"))
             };
-            let templates = hero_templates(&cards, dir)?;
+            let templates = hero_templates(&cards, dir, None, None)?;
             let bar_top = cards["army_cards"]
                 .as_array()
                 .into_iter()
