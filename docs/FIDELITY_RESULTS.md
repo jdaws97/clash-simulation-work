@@ -4,6 +4,38 @@ Dated, comparable results of the native fidelity checks. Newest first. Each
 entry names the engine commit, data, and settings, so later entries can be
 compared on the same footing. Raw outputs live in ignored `local/`.
 
+## 2026-10-27 — planner vs a top human on 18 TH18 bases (1902a32)
+
+**Data.** The 18 ranked attacks of one top player's session (YouTube
+WRFPgMQfRmI, TH16-level army of Rocket Balloons, Super Minions, Healers,
+Druids, Furnaces, Warden walk; real mean destruction 98.6%, 12 of 18
+three-stars). Bases are stitched from the video (`docs/VISION_PLAN.md`):
+TH18 caps assumed, no traps, empty defending Clan Castle, defending heroes
+King/Queen/Warden/Royal Champion assumed: all assumptions that favour the
+attacker.
+
+**Method.** `clash fidelity planner REPLAY...` builds each attack's army from
+its inventory and lets the playbook attacker play it on that attack's layout:
+eight sides, five skill quantiles, four replicates, visible scouting, raw
+strength. The same attacks replayed from the video's own drops
+(`fidelity observed`, army-bar inputs, `--auto-abilities`) give the human plan
+as reconstructed.
+
+| | Mean destruction | Three-star rate |
+|---|---:|---:|
+| Real | 98.6% | 67% (12/18) |
+| Sim planner, same army and layout | 94.0% | 58% |
+| Sim replaying the reconstructed human drops | 69% | — |
+
+Per base, the planner's three-star rate is higher on the bases the human
+three-starred (mean 0.63) than on those he did not (0.49); AUC 0.66 on 18
+bases (weak, noisy). Reading: on these bases the planner plays this army about
+as well as the top human, within roughly 5 points of destruction and 10 of
+three-star rate (the same shortfall as check A on the user's base: 55.9% vs
+68.2%), while the video reconstruction of the human's drops is the weak link
+in the observed-replay check. Caveat: favourable defense assumptions; with a
+defending Clan Castle and traps the planner would score lower.
+
 ## 2026-10-26 — human-style attacker lanes HA1 and HA2
 
 Both paired against 7a67925 on the same 22-defense CV (20 seeds, r8 prior,
