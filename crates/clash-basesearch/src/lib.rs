@@ -20,6 +20,7 @@ pub mod repair;
 pub mod report;
 pub mod search;
 mod spatial;
+pub mod trapplan;
 mod util;
 
 #[cfg(test)]

@@ -242,7 +242,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     }
     if !matches!(
         command,
-        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate"
+        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate" | "traps"
     ) {
         return Err(USAGE.to_owned());
     }
@@ -542,6 +542,93 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 }
                 println!("crossover {a}x{b}: {made} children {last}");
             }
+        }
+        return Ok(());
+    }
+    if command == "traps" {
+        // Trap plans from each layout's own traffic on this manifest; score
+        // the results on a different battle_seed to avoid fitting noise.
+        let layouts = options
+            .get("--layouts")
+            .and_then(|value| value.to_str())
+            .ok_or("traps requires --layouts A.json,B.json,...")?;
+        let manifest = manifests(
+            &oracle_context,
+            &population,
+            "traps",
+            integer(&config, "score_groups", 110)?,
+            battle_seed,
+            settings.modifier.clone(),
+        )?;
+        let mut evaluator = Evaluator {
+            context: &context,
+            identity: "traps".to_owned(),
+            threads: options
+                .get("--threads")
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(4),
+            budget: Budget {
+                limit: usize::MAX,
+                ..Budget::default()
+            },
+            cache: BTreeMap::new(),
+        };
+        for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let layout = crate::layout::Layout::load(Path::new(path))
+                .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            let base = crate::layout::admit(
+                layout,
+                &context.rules,
+                context.catalog.clone(),
+                &AdmissionPolicy::default(),
+            )
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            let rows = evaluator.assess(&base, &manifest, 0)?;
+            let diagnosis =
+                crate::diagnostics::collect(&context, &base, &rows, "traps", &mut evaluator)?;
+            let runner = crate::runner::Runner::new(
+                context.catalog.clone(),
+                crate::runner::PreparedInputs::new(
+                    vec![base.engine_json()],
+                    vec![rows[0].plan.clone()],
+                ),
+            );
+            let battle = runner
+                .build(&crate::runner::Job::new(
+                    0,
+                    0,
+                    rows[0].scenario.seed,
+                    base.layout().town_hall,
+                    rows[0].scenario.modifier.clone(),
+                ))
+                .map_err(|error| error.to_string())?;
+            let mut shown = std::collections::BTreeSet::new();
+            for t in &battle.traps {
+                if shown.insert((t.key.clone(), t.mode.clone())) {
+                    println!(
+                        "  engine trap {} mode {:?} level {:?} trigger {} radius {} damage {} air {} ground {}",
+                        t.key, t.mode, t.level, t.trigger, t.radius, t.damage, t.air, t.ground
+                    );
+                }
+            }
+            let reach: crate::trapplan::TrapReach = battle
+                .traps
+                .iter()
+                .map(|t| (t.key.clone(), (t.trigger, t.ground, t.air)))
+                .collect();
+            let proposal =
+                crate::trapplan::plan(&context, &base, &diagnosis, &reach, battle_seed as u64)
+                    .map_err(|error| format!("{path}: {error:?}"))?;
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout");
+            write(
+                &out.join(format!("{stem}-traps.json")),
+                &proposal.candidate.engine_json(),
+            )?;
+            println!("{path}: trap plan from {} traced attacks", rows.len());
         }
         return Ok(());
     }
