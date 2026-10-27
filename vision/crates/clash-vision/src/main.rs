@@ -10,6 +10,7 @@ mod gallery;
 mod geometry;
 mod goldeval;
 mod gridfit;
+mod heroes;
 mod hud;
 mod labels;
 mod layout;
@@ -78,6 +79,28 @@ fn flag(args: &[String], name: &str) -> Result<PathBuf, String> {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
         .ok_or_else(|| format!("missing {name} PATH"))
+}
+
+/// Hero card templates from the card reader's crops (every card it named as a
+/// hero; its names are noisy, so the best-matching template wins per frame).
+fn hero_templates(cards: &serde_json::Value, dir: &Path) -> Result<Vec<heroes::Template>, String> {
+    const HEROES: [&str; 6] = [
+        "Barbarian King",
+        "Archer Queen",
+        "Grand Warden",
+        "Royal Champion",
+        "Minion Prince",
+        "Dragon Duke",
+    ];
+    let mut out = Vec::new();
+    for card in cards["army_cards"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(icon)) = (card["name"].as_str(), card["icon"].as_str()) {
+            if HEROES.contains(&name) {
+                out.push(heroes::Template::load(name, &dir.join(icon))?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The value after an optional flag.
@@ -1138,40 +1161,35 @@ fn run(args: &[String]) -> Result<(), String> {
                         ),
                     });
                 }
-                // Heroes: the card reader saw each hero card's state over time.
-                // A deployed hero cannot be recalled, so its deploy is the last
-                // change into a deployed state (health strip or grey) after which
-                // the card never shows "not deployed" again; its first grey state
-                // after that is the ability (or death: the card cannot tell).
-                let mut by_hero: std::collections::BTreeMap<String, Vec<(f64, String)>> =
-                    Default::default();
-                for tr in attack["hero_transitions"].as_array().into_iter().flatten() {
-                    if let (Some(card), Some(t), Some(state)) = (
-                        tr["card"].as_str(),
-                        tr["video_t"].as_f64(),
-                        tr["state"].as_str(),
-                    ) {
-                        by_hero
-                            .entry(card.to_owned())
-                            .or_default()
-                            .push((t, state.to_owned()));
-                    }
-                }
+                // Heroes: deploy times from the health bar on each hero's card
+                // (clash-vision heroes); the card reader's grey-card times after
+                // a deploy are the ability (or death: the card cannot tell).
+                let origin = attack["origin_video_t"].as_f64().unwrap_or(key_t);
+                let templates = hero_templates(&cards, &keyframes)?;
+                let hero_samples = heroes::read(
+                    &video,
+                    origin - 3.0,
+                    last_t + 60.0,
+                    4.0,
+                    bar_top + 6,
+                    &templates,
+                )?;
+                let hero_deploys = heroes::deploy_times(&hero_samples, origin - 3.0);
+                println!("  hero deploys from health bars: {hero_deploys:?}");
                 let mut abilities: Vec<(String, f64)> = Vec::new();
-                for (hero, mut states) in by_hero {
-                    states.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let last_undeployed = states
-                        .iter()
-                        .rposition(|s| s.1 == "coloured_no_health_strip");
-                    let Some(deploy) = states.get(last_undeployed.map_or(0, |i| i + 1)) else {
-                        continue;
-                    };
-                    let deploy_t = deploy.0;
-                    if let Some(grey) = states
-                        .iter()
-                        .find(|s| s.0 > deploy_t && s.1 == "grey_ability_or_death")
+                for (hero, deploy_t) in hero_deploys {
+                    if let Some(t) = attack["hero_transitions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|tr| {
+                            tr["card"].as_str() == Some(hero.as_str())
+                                && tr["state"].as_str() == Some("grey_ability_or_death")
+                        })
+                        .filter_map(|tr| tr["video_t"].as_f64())
+                        .find(|&t| t > deploy_t + 1.0)
                     {
-                        abilities.push((hero.clone(), grey.0));
+                        abilities.push((hero.clone(), t));
                     }
                     // The card changes after the tap: search the 1.4 s before.
                     let before = video::frame_at(&video, deploy_t - 1.6, w, h)?;
@@ -1399,6 +1417,58 @@ fn run(args: &[String]) -> Result<(), String> {
             for path in written {
                 println!("{path}");
             }
+            Ok(())
+        }
+        Some("hero-check") => {
+            // Hero health-bar timeline for one attack: --video V --cards attack-NN.json
+            // --start S --end E.
+            let video = flag(args, "--video")?;
+            let cards_path = flag(args, "--cards")?;
+            let cards = overlay::read_json(&cards_path)?;
+            let dir = cards_path.parent().ok_or("cards file without folder")?;
+            let number = |name: &str| -> Result<f64, String> {
+                optional(args, name)
+                    .ok_or_else(|| format!("missing {name}"))?
+                    .parse()
+                    .map_err(|e| format!("{name}: {e}"))
+            };
+            let templates = hero_templates(&cards, dir)?;
+            let bar_top = cards["army_cards"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["box"][1].as_u64())
+                .min()
+                .ok_or("no card boxes")? as u32;
+            let samples = heroes::read(
+                &video,
+                number("--start")?,
+                number("--end")?,
+                4.0,
+                bar_top,
+                &templates,
+            )?;
+            for s in &samples {
+                let line: Vec<String> = s
+                    .cards
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}:{:.2}{}@{},{}",
+                            &c.0[..4],
+                            c.3,
+                            if c.4 { "+" } else { "-" },
+                            c.1,
+                            c.2
+                        )
+                    })
+                    .collect();
+                println!("{:8.2} {}", s.t, line.join("  "));
+            }
+            println!(
+                "deploys {:?}",
+                heroes::deploy_times(&samples, number("--start")?)
+            );
             Ok(())
         }
         Some("deploy-check") => {
