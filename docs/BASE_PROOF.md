@@ -199,3 +199,33 @@ shared. Traps are ignored (invisible to attackers).
 - Crossovers of public bases (seeds sorted by key so IDs align; the user's
   base does not cross with them because its levels differ): 0.4-9.2 tiles,
   5-49% walls — between parents, not yet new.
+
+## 2026-10-27 — from scratch only; the Design generator
+
+The user wants bases nobody else has: from scratch, not remixes of supplied
+bases (those stay references). Crossovers were screened first anyway (TH18
+attackers, 110 groups, vs rb06): all 22 children were worse, 15 of them
+significantly (−1.9 to −5.2); seams open 10-49 hole tiles.
+
+Old from-scratch layouts against TH18 attackers (110 groups, paired with the
+user's base: 72.7% 3★): search1 cells 1-2 −3.1 / −1.8, Compartment presets
+−2.0 to −2.3 (holes 34-40), Cram −3.2, Freeform −2.5 (208 holes). The gap is
+about 2 points, not the 8 measured against TH16 attackers.
+
+Which buildings human TH16 bases wall in (user's base + rb01-rb10,
+`local/scratch-vs/vinside.ps1`): always crafting, Spell Towers, TH; mostly
+Teslas, Sweepers, Infernos, Eagle, Scattershots, builder huts, banners,
+Monolith; about 60% of Air Defenses; half the X-Bows; mostly outside Wizard
+Towers, Mortars, Archer Towers, Bomb Towers; never army/lab/camp buildings.
+
+`Style::Design` (`design.rs`) uses those shares: walled-in buildings are dealt
+into rooms (one or two key defenses plus fillers), each room packed tight and
+laid snug around the TH so rooms share walls; spare walls wall in outer
+defenses two to a room; the rest forms an outer ring packed layer by layer,
+defenses spread by angle. All randomness comes from the seed.
+
+8 Design bases: holes 6-40; novelty 14.4-15.6 tiles / 74-82% walls from the
+nearest known base (as far as two different human bases). Paired vs the
+user's base (TH18 attackers, 110 groups): −2.0 to +0.3, six of eight not
+significantly different (3★ 69-81%); rb06 +2.6 on the same manifest.
+400 Design seeds: holes min 0, median 16; 197 with ≤15.

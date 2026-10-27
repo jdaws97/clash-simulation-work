@@ -303,9 +303,17 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     }
     if command == "generate" {
         // From-scratch presets of every style x zone x seed, for inspection.
+        // `generate_style` keeps one style; Design ignores the zone.
         let seeds = integer(&config, "generate_seeds", 5)?;
+        let only = config.get("generate_style").and_then(Json::opt_str);
         for style in Style::ALL {
+            if only.is_some_and(|name| name != format!("{style:?}")) {
+                continue;
+            }
             for zone in TownHallZone::ALL {
+                if style == Style::Design && zone != TownHallZone::Central {
+                    continue;
+                }
                 for seed in 0..seeds {
                     let name = format!("{style:?}-{zone:?}-{seed}");
                     match crate::generate::preset(&context, th, style, zone, seed as u64) {
