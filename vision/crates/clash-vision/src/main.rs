@@ -6,6 +6,7 @@ mod dataset;
 mod deploy;
 mod detect;
 mod export;
+mod falls;
 mod gallery;
 mod geometry;
 mod goldeval;
@@ -1514,7 +1515,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("export-replay") => {
             // Observed replays from deploys: --deploys D --actions A --drafts DIR
             // --cards DIR --caps DIR --rules R --th N --out DIR --out-rel PATH
-            // (the out dir relative to the repo, as the replay references it).
+            // (the out dir relative to the repo, as the replay references it)
+            // [--hero-lives FILE] (clash-vision hero-lives: adds icon-cast Revives).
             let th: u32 = optional(args, "--th")
                 .unwrap_or("18")
                 .parse()
@@ -1529,11 +1531,214 @@ fn run(args: &[String]) -> Result<(), String> {
                 th,
                 &flag(args, "--out")?,
                 optional(args, "--out-rel").ok_or("missing --out-rel")?,
+                optional(args, "--hero-lives")
+                    .map(|p| overlay::read_json(Path::new(p)))
+                    .transpose()?
+                    .as_ref(),
             )?;
             for path in written {
                 println!("{path}");
             }
             Ok(())
+        }
+        Some("falls") => {
+            // When each base building falls: --video V --actions A --keyframes DIR
+            // --deploys D (stitched bases) --weights W --rules R --out FILE
+            // [--attacks 1,2] [--step S]. Frames every S seconds (default 1)
+            // from the attack's origin to the end of its damage counter.
+            let video = flag(args, "--video")?;
+            let actions = overlay::read_json(&flag(args, "--actions")?)?;
+            let keyframes = flag(args, "--keyframes")?;
+            let deploys = overlay::read_json(&flag(args, "--deploys")?)?;
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let step: f64 = optional(args, "--step")
+                .unwrap_or("1")
+                .parse()
+                .map_err(|e| format!("--step: {e}"))?;
+            let video_mask = hud::load_for(&keyframes.join("x"));
+            let (w, h) = (1280u32, 576u32);
+            let as_image = |name: String, rgb: image::RgbImage, tile_px: f64| dataset::Image {
+                name,
+                width: rgb.width() as usize,
+                height: rgb.height() as usize,
+                tile_px,
+                village: [0.0, 0.0, rgb.width() as f64, rgb.height() as f64],
+                grid: None,
+                pixels: rgb.into_raw(),
+                instances: Vec::new(),
+            };
+            let mut report = Vec::new();
+            for attack in deploys["attacks"]
+                .as_array()
+                .ok_or("deploys without attacks")?
+            {
+                let n = attack["attack"].as_i64().ok_or("attack without number")?;
+                if optional(args, "--attacks")
+                    .is_some_and(|list| !list.split(',').any(|a| a == n.to_string()))
+                {
+                    continue;
+                }
+                let origin = actions["attacks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a["attack"].as_i64() == Some(n))
+                    .and_then(|a| a["origin_video_t"].as_f64())
+                    .ok_or_else(|| format!("no origin for attack {n}"))?;
+                let cards = overlay::read_json(&keyframes.join(format!("attack-{n:02}.json")))?;
+                let series: Vec<(f64, f64)> = cards["damage_series"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some((p["video_t"].as_f64()?, p["percent"].as_f64()?)))
+                    .collect();
+                let end = series.last().map_or(origin + 180.0, |s| s.0) + 2.0;
+                let bar_top = cards["army_cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["box"][1].as_u64())
+                    .min()
+                    .map_or(h, |y| (y as u32).saturating_sub(6));
+                // Battle HUD: pixels static across this attack's frames (every
+                // 5 s), plus the scouting mask and everything below the bar top.
+                let mut mask_frames = Vec::new();
+                let mut t = origin;
+                while t < end {
+                    mask_frames.push(video::frame_at(&video, t, w, h)?);
+                    t += 5.0;
+                }
+                let mut mask = hud::build_images(&mask_frames, 6.0, 4)?;
+                drop(mask_frames);
+                if let Some(v) = &video_mask {
+                    for (m, p) in mask.pixels_mut().zip(v.pixels()) {
+                        m.0[0] = m.0[0].max(p.0[0]);
+                    }
+                }
+                for y in bar_top..h {
+                    for x in 0..w {
+                        mask.put_pixel(x, y, image::Luma([255]));
+                    }
+                }
+                let options = layout::Options {
+                    threshold: 0.3,
+                    mask: Some(&mask),
+                    bank: None,
+                    caps_dir: None,
+                };
+                let base = &attack["base"];
+                let base_tiles = deploy::layout_tiles(base);
+                let size_of = |k: &str| -> i64 {
+                    sizes.iter().find(|(n, _)| n == k).map_or(1.0, |s| s.1) as i64
+                };
+                let mut tracks: Vec<falls::Track> = base["buildings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| {
+                        Some(falls::Track {
+                            key: b["key"].as_str()?.to_owned(),
+                            x: b["x"].as_i64()?,
+                            y: b["y"].as_i64()?,
+                            seen: Vec::new(),
+                        })
+                    })
+                    .collect();
+                // Scale: full search every 10 s or after a failed frame,
+                // otherwise near the last good scale.
+                let mut last_tile: Option<f64> = None;
+                let (mut aligned, mut sampled) = (0, 0);
+                let mut t = origin;
+                let mut since_full = f64::INFINITY;
+                while t <= end {
+                    let rgb = video::frame_at(&video, t, w, h)?;
+                    sampled += 1;
+                    let guesses: Vec<f64> = match last_tile {
+                        Some(tile) if since_full < 10.0 => {
+                            vec![tile * 0.94, tile * 0.97, tile, tile * 1.03, tile * 1.06]
+                        }
+                        _ => {
+                            since_full = 0.0;
+                            (14..=34).step_by(2).map(|g| g as f64).collect()
+                        }
+                    };
+                    let mut best: Option<(usize, usize, f64, serde_json::Value)> = None;
+                    for guess in guesses {
+                        let image = as_image(format!("{n}@{t}"), rgb.clone(), guess);
+                        if let Ok(l) = layout::build(&model, &classes, &sizes, &image, &options) {
+                            let (_, _, hits, second) =
+                                deploy::align(&deploy::layout_tiles(&l), &base_tiles);
+                            let c = l["coherence"].as_f64().unwrap_or(0.0);
+                            if best.as_ref().is_none_or(|b| (hits, c) > (b.0, b.2)) {
+                                best = Some((hits, second, c, l));
+                            }
+                        }
+                    }
+                    let good = best.filter(|b| b.0 >= 6 && b.0 >= b.1 + 3);
+                    if let Some((_, _, _, l)) = &good {
+                        aligned += 1;
+                        last_tile = l["tile_px"].as_f64();
+                        let frame_tiles = deploy::layout_tiles(l);
+                        let (dx, dy, _, _) = deploy::align(&frame_tiles, &base_tiles);
+                        let grid = geometry::Grid::from_json(&l["grid"])?;
+                        let frame_buildings: Vec<(i64, i64)> = frame_tiles
+                            .iter()
+                            .filter(|o| o.0 != "wall")
+                            .map(|o| (o.1, o.2))
+                            .collect();
+                        for track in &mut tracks {
+                            let s = size_of(&track.key);
+                            let (fx, fy) = (track.x - dx, track.y - dy);
+                            let (px, py) = grid
+                                .project(fx as f64 + s as f64 / 2.0, fy as f64 + s as f64 / 2.0);
+                            let inside = px >= 20.0
+                                && px < w as f64 - 20.0
+                                && py >= 20.0
+                                && py < bar_top as f64 - 10.0;
+                            if !inside || hud::excluded(Some(&mask), px, py) {
+                                continue;
+                            }
+                            let found = frame_buildings
+                                .iter()
+                                .any(|&(x, y)| (x - fx).abs() <= 1 && (y - fy).abs() <= 1);
+                            track.seen.push((t, found));
+                        }
+                    } else {
+                        last_tile = None;
+                    }
+                    since_full += step;
+                    t += step;
+                }
+                println!("attack {n}: {aligned}/{sampled} frames aligned");
+                let rel = |t: f64| ((t - origin) * 100.0).round() / 100.0;
+                let mut out = Vec::new();
+                for track in &tracks {
+                    let fall = falls::fall_time(track, 2);
+                    let detections = track.seen.iter().filter(|s| s.1).count();
+                    out.push(serde_json::json!({
+                        "key": track.key, "x": track.x, "y": track.y,
+                        "views": track.seen.len(), "detections": detections,
+                        "fall_t": fall.map(|f| rel(f.0)),
+                        "last_seen_t": fall.map(|f| rel(f.1)),
+                        "first_missing_t": fall.map(|f| rel(f.2)),
+                    }));
+                }
+                let fallen = out.iter().filter(|o| !o["fall_t"].is_null()).count();
+                println!(
+                    "  {} buildings, {fallen} with a fall time, {} never in an aligned view",
+                    out.len(),
+                    out.iter().filter(|o| o["views"] == 0).count()
+                );
+                report.push(serde_json::json!({"attack": n, "origin_video_t": origin,
+                    "times": "seconds from origin", "step_s": step,
+                    "aligned_frames": aligned, "sampled_frames": sampled,
+                    "damage": series.iter().map(|s| serde_json::json!([rel(s.0), s.1])).collect::<Vec<_>>(),
+                    "buildings": out}));
+            }
+            let out = flag(args, "--out")?;
+            std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
+                .map_err(|e| format!("{}: {e}", out.display()))
         }
         Some("hero-lives") => {
             // Real hero (and siege machine) deploy and death times from the
@@ -1603,7 +1808,15 @@ fn run(args: &[String]) -> Result<(), String> {
                     let spans: Vec<String> = life
                         .alive
                         .iter()
-                        .map(|a| format!("{:.2}-{:.2} (min {:.2})", rel(a.0), rel(a.1), a.2))
+                        .map(|a| {
+                            format!(
+                                "{:.2}-{:.2} (start {:.2}, min {:.2})",
+                                rel(a.0),
+                                rel(a.1),
+                                a.3,
+                                a.2
+                            )
+                        })
                         .collect();
                     println!(
                         "  {:16} deployed {:7.2}  bar {}{}",
@@ -1618,7 +1831,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     );
                     out.push(serde_json::json!({"hero": life.hero, "deployed": rel(life.deployed),
                         "alive": life.alive.iter().map(|a| serde_json::json!(
-                            {"from": rel(a.0), "to": rel(a.1), "min_fill": (a.2 * 100.0).round() / 100.0}))
+                            {"from": rel(a.0), "to": rel(a.1), "min_fill": (a.2 * 100.0).round() / 100.0, "start_fill": (a.3 * 100.0).round() / 100.0}))
                             .collect::<Vec<_>>(),
                         "dead_at_end": life.dead_at_end}));
                 }

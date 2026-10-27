@@ -214,14 +214,14 @@ fn health_bar(frame: &[u8], x: u32, y: u32) -> Option<f64> {
 /// A deployed hero's (or siege machine's) life from its card: the intervals
 /// its health bar shows, with the lowest fill seen in each. An ability greys
 /// the card but keeps the bar; a death removes it, and a revive brings it
-/// back, starting a new interval. A gap needs two consecutive well-matched
-/// samples without a bar; samples where the card is not found (scrolled out
-/// of view) are skipped.
+/// back, starting a new interval. A gap needs at least 3 s without a bar on
+/// the well-matched samples; samples where the card is not found (scrolled
+/// out of view) are skipped.
 pub struct Life {
     pub hero: String,
     pub deployed: f64,
-    /// (first, last sample with a bar, lowest fill)
-    pub alive: Vec<(f64, f64, f64)>,
+    /// (first, last sample with a bar, lowest fill, fill at the first sample)
+    pub alive: Vec<(f64, f64, f64, f64)>,
     /// A well-matched sample without a bar after the last interval.
     pub dead_at_end: bool,
 }
@@ -240,7 +240,7 @@ pub fn lives(samples: &[Sample], deploys: &[(String, f64)]) -> Vec<Life> {
             .filter(|s| s.t >= *deploy_t && s.cards[h].3 > 0.5)
             .map(|s| (s.t, s.cards[h].4))
             .collect();
-        let mut alive: Vec<(f64, f64, f64)> = Vec::new();
+        let mut alive: Vec<(f64, f64, f64, f64)> = Vec::new();
         let mut open = false;
         for (i, &(t, fill)) in seen.iter().enumerate() {
             match fill {
@@ -250,7 +250,7 @@ pub fn lives(samples: &[Sample], deploys: &[(String, f64)]) -> Vec<Life> {
                     last.2 = last.2.min(f);
                 }
                 Some(f) if seen.get(i + 1).is_some_and(|s| s.1.is_some()) => {
-                    alive.push((t, t, f));
+                    alive.push((t, t, f, f));
                     open = true;
                 }
                 Some(_) => {}
@@ -261,6 +261,20 @@ pub fn lives(samples: &[Sample], deploys: &[(String, f64)]) -> Vec<Life> {
                 }
             }
         }
+        // The bar blinks (about 1 s on, 1 s off) when a hero is low or an
+        // ability is active: gaps under MIN_GAP seconds are one life.
+        const MIN_GAP: f64 = 3.0;
+        let mut merged: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for a in alive {
+            match merged.last_mut() {
+                Some(m) if a.0 - m.1 < MIN_GAP => {
+                    m.1 = a.1;
+                    m.2 = m.2.min(a.2);
+                }
+                _ => merged.push(a),
+            }
+        }
+        let alive = merged;
         let dead_at_end = seen
             .last()
             .is_some_and(|s| s.1.is_none() && alive.last().is_none_or(|a| a.1 < s.0));

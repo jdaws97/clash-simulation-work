@@ -35,6 +35,7 @@ fn track(
     battle: &Battle,
     curve: &mut Vec<Json>,
     falls: &mut Json,
+    all_falls: &mut Json,
     stars: &mut Json,
     final_sample: bool,
 ) {
@@ -49,12 +50,15 @@ fn track(
         ]));
     }
     for building in &battle.buildings {
-        if !building.alive && KEY_KINDS.contains(&building.key.as_str()) {
+        if !building.alive && (building.counted || KEY_KINDS.contains(&building.key.as_str())) {
             let x = (building.x - battle.catalog.margin - building.size as f64 / 2.0).round();
             let y = (building.y - battle.catalog.margin - building.size as f64 / 2.0).round();
             let label = format!("{}({x},{y})", building.key);
-            if falls.get(&label).is_none() {
+            if KEY_KINDS.contains(&building.key.as_str()) && falls.get(&label).is_none() {
                 put(falls, &label, num(battle.t));
+            }
+            if building.counted && all_falls.get(&label).is_none() {
+                put(all_falls, &label, num(battle.t));
             }
         }
     }
@@ -253,6 +257,7 @@ fn one(
     let mut ability_index = 0;
     let mut curve = Vec::new();
     let mut falls = obj([] as [(&str, Json); 0]);
+    let mut all_falls = falls.clone();
     let mut stars = falls.clone();
     let mut missed = Vec::new();
     // Death time per attacker (index into attacker_order), for the unit summary.
@@ -281,19 +286,34 @@ fn one(
             } else {
                 "brewed"
             };
-            if controller
-                .stock
-                .iter()
-                .any(|stock| stock.name == name && stock.remaining > 0 && stock.origin == origin)
-            {
-                controller.cast_spell(
-                    &mut battle,
-                    name,
+            // A Revive can be cast onto a downed hero's icon (since the August
+            // 2026 update): such a cast names the hero instead of a tile and
+            // lands where that hero fell.
+            let hero = text(cast, "hero", "");
+            let target = if hero.is_empty() {
+                Some((
                     number(cast, "x", 0.0) + catalog.margin,
                     number(cast, "y", 0.0) + catalog.margin,
-                    None,
-                    Some(origin),
-                );
+                ))
+            } else {
+                battle
+                    .attacker_order
+                    .iter()
+                    .map(|unit| battle.unit(*unit))
+                    .find(|unit| unit.is_hero && unit.name == hero && !unit.alive)
+                    .map(|unit| (unit.x, unit.y))
+            };
+            let stocked = controller
+                .stock
+                .iter()
+                .any(|stock| stock.name == name && stock.remaining > 0 && stock.origin == origin);
+            if let (true, Some((x, y))) = (stocked, target) {
+                controller.cast_spell(&mut battle, name, x, y, None, Some(origin));
+            } else if stocked {
+                missed.push(string(format!(
+                    "{name} on {hero} at {}: hero not down",
+                    number(cast, "t", 0.0)
+                )));
             } else {
                 missed.push(string(format!(
                     "{name} at {}: no matching inventory",
@@ -326,7 +346,14 @@ fn one(
             }
             ability_index += 1;
         }
-        track(&battle, &mut curve, &mut falls, &mut stars, false);
+        track(
+            &battle,
+            &mut curve,
+            &mut falls,
+            &mut all_falls,
+            &mut stars,
+            false,
+        );
         battle.step();
         if battle.destroyed_counted >= battle.total_counted
             || battle.offense_finished()
@@ -336,7 +363,14 @@ fn one(
             break;
         }
     }
-    track(&battle, &mut curve, &mut falls, &mut stars, true);
+    track(
+        &battle,
+        &mut curve,
+        &mut falls,
+        &mut all_falls,
+        &mut stars,
+        true,
+    );
     deaths.resize(battle.attacker_order.len(), None);
     for (index, unit) in battle.attacker_order.iter().enumerate() {
         if deaths[index].is_none() && !battle.unit(*unit).alive {
@@ -373,6 +407,14 @@ fn one(
                         deaths.get(index).copied().flatten().map_or(Json::Null, num),
                     ),
                     ("damage", num(unit.damage_dealt.round())),
+                    (
+                        "end_x",
+                        num(((unit.x - catalog.margin) * 10.0).round() / 10.0),
+                    ),
+                    (
+                        "end_y",
+                        num(((unit.y - catalog.margin) * 10.0).round() / 10.0),
+                    ),
                 ])
             }))
     } else {
@@ -411,6 +453,10 @@ fn one(
         ("end_reason", string(reason)),
         ("curve", arr(curve)),
         ("falls", falls),
+        (
+            "all_falls",
+            if jitter == 0.0 { all_falls } else { Json::Null },
+        ),
         ("stars_t", stars),
         ("missed", arr(missed)),
         ("units_left", num(result.units_left as f64)),

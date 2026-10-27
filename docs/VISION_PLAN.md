@@ -239,6 +239,75 @@ Checks so far, one at a time:
 - Stitching determinism: two runs on the same video gave different layouts
   (fixed above); attack 1 now gives byte-identical deploys output twice.
 
+### Degradation test on an exactly known attack (2026-10-27)
+
+The user's recorded Maroon Machine defense (`data/source/replays/2026-10-21-maroon-machine.json`:
+exact base, account levels, traps, share-code army) simulates within 2-4
+points of the real curve. `local/scratch-vs/vdegrade.ps1` damages one input at
+a time the way the video pipeline does (`local/degrade/maroon`, `--levels
+engine --strength raw`, 6 seeds):
+
+| Variant | Curve MAE | Bias | Final % per seed |
+|---|---|---|---|
+| exact | 3.2 | +2.7 | 100 95 96 100 100 100 |
+| 25% of buildings dropped (3 draws) | 9.6-11.1 | +9.5 to +11.1 | all 100 |
+| 30% of walls dropped | 2.6 | +2.0 | 98 95 100 100 100 100 |
+| no traps | 5.8 | +5.7 | all 100 |
+| TH16 cap levels | 2.3 | +0.7 | 100 100 100 98 100 94 |
+| TH18 cap levels (Town Hall set to 18) | 2.7 | -1.7 | 100 88 100 95 98 94 |
+| 25% of troop drops removed | 8.1 | -7.9 | 86 76 90 85 88 82 |
+| no Clan Castle troops or spells | 4.0 | -3.6 | 93 92 98 93 96 98 |
+| no hero abilities | 2.2 | -0.3 | 100 86 96 100 100 100 |
+| hero abilities 20 s late | 1.7 | +0.9 | 100 93 100 100 100 97 |
+| tap noise 3 tiles (`--jitter 3`) | 2.8 | +1.5 | 100 93 94 88 99 100 |
+| all of the above except jitter ("video-like") | 3.8 | +3.6 | all 100 |
+
+No error of the kind the pipeline makes, alone or combined, turns this attack
+into a ~50% one; only missing troops cost more than a few points. Caveat:
+this is a TH17 attacker with TH18-level troops against a TH16 base, a
+lopsided matchup that tolerates damage; Patman's are TH18 against max TH18.
+Missing buildings bias the curve UP (fewer buildings, each worth more).
+
+### Revive audit (2026-10-27)
+
+Supercell's 30 Aug 2026 patch notes: Revive "can now be cast directly onto a
+fallen Hero's icon" (select the spell, tap the downed hero's pulsing icon) and
+revives the hero "exactly where they fell". The army-bar Revive card (winged
+bottle, level 3) read at the end of each attack:
+
+| Revive used | Not used | Card off-screen at the end |
+|---|---|---|
+| 2, 4, 5, 6, 8, 9, 10, 11, 13, 14, 17, 18 | 1, 3, 12, 16 | 7, 15 |
+
+The card reader recorded a Revive count drop only in attacks 7, 8, 11 and 17,
+so at least 9 real Revive casts (2, 4, 5, 6, 9, 10, 13, 14, 18) are missing
+from the replays. Attack 18's Warden refill (5% to full in 4 s) fits one.
+Finding them needs the hero-card lives (knock-out, then the bar returns) plus
+the Revive card count; the observed-replay controller can then cast Revive at
+the hero's death position.
+
+### Video-extraction research (2026-10-27)
+
+Six web-enabled Codex reports, `local/research/video-extraction/*.md`
+(briefs in `prompts/`): building falls, unit tracking, spells/CC/abilities,
+base reconstruction, new approaches, ground truth. Common recommendations
+(claims are leads; the Revive one is verified above):
+- Build hand-checked event ledgers for a few attacks first (hero lives and
+  Revives, siege/CC releases, building-fall intervals) and use them to judge
+  each extractor before training anything.
+- Building falls: register each building, compare with its own scouting crop,
+  and assign the counter's steps (equal weight per counted building) to
+  candidate buildings; output intervals, not false precision.
+- Base: the stitcher's thresholds (3 sightings, 12 shared buildings, 2 s
+  sampling) drop briefly seen objects; sprite levels are read per building but
+  discarded at export (Town Hall caps used instead). Public Roboflow datasets
+  include TH18 classes and level-specific labels (licenses and fit unchecked).
+- Analysis-by-synthesis: once observed events exist, let the simulator choose
+  among a small set of evidence-supported input hypotheses, validated on
+  withheld events, never by curve fit alone.
+- Owner-recorded friendly challenges with the in-game village export would
+  give exact truth packets for benchmarking.
+
 Not yet checked: Clan Castle troops (never deployed in these replays), the
 Revive casts, and the engine's balance itself. The next real-data step is
 when each building falls in the video (a building replaced by rubble between

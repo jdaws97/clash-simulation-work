@@ -90,6 +90,7 @@ pub fn run(
     town_hall: u32,
     out: &Path,
     out_rel: &str,
+    hero_lives: Option<&Value>,
 ) -> Result<Vec<String>, String> {
     let deploys = read_json(deploys)?;
     let actions = read_json(actions)?;
@@ -151,6 +152,55 @@ pub fn run(
                     "y": y, "pos_quality": quality}));
             }
         }
+        // Revives cast onto a downed hero's icon leave no battlefield tap;
+        // the hero's card shows them: its health bar returns at about 70%
+        // (the Revive's heal) after at least 3 s without one.
+        let mut lives_out = Value::Null;
+        if let Some(lives) = hero_lives.and_then(|l| {
+            l["attacks"]
+                .as_array()?
+                .iter()
+                .find(|a| a["attack"].as_i64() == Some(n))
+        }) {
+            lives_out = lives["heroes"].clone();
+            let stocked = inventory["spells"]["Revive Spell"].as_u64().unwrap_or(0) as usize;
+            let tapped = spells
+                .iter()
+                .filter(|s| s["spell"] == "Revive Spell")
+                .count();
+            let mut found: Vec<(f64, String)> = Vec::new();
+            for hero in lives["heroes"].as_array().into_iter().flatten() {
+                let name = hero["hero"].as_str().unwrap_or("");
+                let own = inventory["heroes"].as_array().into_iter().flatten();
+                if !own.into_iter().any(|h| h == name) {
+                    continue; // siege machines also have card bars
+                }
+                let alive: Vec<&Value> = hero["alive"].as_array().into_iter().flatten().collect();
+                for pair in alive.windows(2) {
+                    let (gap_from, from) = (pair[0]["to"].as_f64(), pair[1]["from"].as_f64());
+                    let start = pair[1]["start_fill"].as_f64().unwrap_or(0.0);
+                    if let (Some(a), Some(b)) = (gap_from, from) {
+                        if b - a >= 3.0 && (0.55..=0.8).contains(&start) {
+                            found.push((b, name.to_owned()));
+                        }
+                    }
+                }
+            }
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (t, hero) in found.into_iter().take(stocked.saturating_sub(tapped)) {
+                let t = ((t - 0.25).max(0.0) * 100.0).round() / 100.0;
+                spells.push(json!({"spell": "Revive Spell", "t": t, "hero": hero,
+                    "origin": "brewed",
+                    "pos_quality": "cast on the downed hero's icon; time from its card's \
+                                    health bar returning at about 70%"}));
+            }
+            spells.sort_by(|a, b| {
+                a["t"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&b["t"].as_f64().unwrap_or(0.0))
+            });
+        }
         // Real destruction every 2 s from the damage counter.
         let series: Vec<(f64, f64)> = card_file["damage_series"]
             .as_array()
@@ -197,6 +247,7 @@ pub fn run(
                     "evidence": "hero card turned grey: ability or death"}))
                 .collect::<Vec<_>>(),
             "destruction_every_2s": curve,
+            "observed_hero_lives": lives_out,
         });
         let path = out.join(format!("{name}.json"));
         std::fs::write(
