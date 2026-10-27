@@ -243,7 +243,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     }
     if !matches!(
         command,
-        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate" | "traps"
+        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate" | "traps" | "survival"
     ) {
         return Err(USAGE.to_owned());
     }
@@ -698,6 +698,114 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 &proposal.candidate.engine_json(),
             )?;
             println!("{path}: trap plan from {} traced attacks", rows.len());
+        }
+        return Ok(());
+    }
+    if command == "survival" {
+        // Which buildings attacks fail to reach: per-building survival over a
+        // manifest's battles, TH survival by army, and a digit map (0-9 =
+        // survival in tenths) of each layout.
+        let layouts = options
+            .get("--layouts")
+            .and_then(|value| value.to_str())
+            .ok_or("survival requires --layouts A.json,B.json,...")?;
+        let manifest = manifests(
+            &oracle_context,
+            &population,
+            "survival",
+            integer(&config, "score_groups", 110)?,
+            battle_seed,
+            settings.modifier.clone(),
+        )?;
+        let mut evaluator = Evaluator {
+            context: &context,
+            identity: "survival".to_owned(),
+            threads: options
+                .get("--threads")
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(4),
+            budget: Budget {
+                limit: usize::MAX,
+                ..Budget::default()
+            },
+            cache: BTreeMap::new(),
+            scout: clash_scoring::scouting::ScoutPolicy::Visible,
+        };
+        for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let layout = crate::layout::Layout::load(Path::new(path))
+                .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            let base = crate::layout::admit(
+                layout,
+                &context.rules,
+                context.catalog.clone(),
+                &AdmissionPolicy::default(),
+            )
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            let rows = evaluator.assess(&base, &manifest, 0)?;
+            let diagnosis =
+                crate::diagnostics::collect(&context, &base, &rows, "survival", &mut evaluator)?;
+            let mut by_family: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            for row in &rows {
+                let family = row
+                    .stratum
+                    .split(':')
+                    .next()
+                    .unwrap_or(&row.stratum)
+                    .to_owned();
+                let entry = by_family.entry(family).or_default();
+                entry.0 += usize::from(!row.outcome.th_destroyed);
+                entry.1 += 1;
+            }
+            println!(
+                "{path}: TH survives by army: {}",
+                by_family
+                    .iter()
+                    .map(|(f, (a, n))| format!("{f} {}/{n}", a))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let n = diagnosis.battles.max(1) as f64;
+            let mut grid = vec![b' '; 44 * 44];
+            for w in &base.layout().walls {
+                grid[(w.position.1 * 44 + w.position.0) as usize] = b'#';
+            }
+            let mut table = Vec::new();
+            for b in &base.layout().buildings {
+                let s = crate::spatial::size(&context, &b.key, false)
+                    .map_err(|error| format!("{error:?}"))?;
+                let alive = 1.0 - *diagnosis.fell.get(&b.id).unwrap_or(&0) as f64 / n;
+                let digit = if b.key == "th" {
+                    b'T'
+                } else {
+                    b'0' + ((alive * 10.0).floor() as u8).min(9)
+                };
+                for dy in 0..s {
+                    for dx in 0..s {
+                        grid[((b.position.1 + dy) * 44 + b.position.0 + dx) as usize] = digit;
+                    }
+                }
+                table.push(object([
+                    ("key", string(&b.key)),
+                    ("x", num(b.position.0 as usize)),
+                    ("y", num(b.position.1 as usize)),
+                    ("survival", Json::Num(alive)),
+                ]));
+            }
+            for row in grid.chunks(44) {
+                println!("  {}", String::from_utf8_lossy(row));
+            }
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout");
+            write(
+                &out.join(format!("{stem}-survival.json")),
+                &object([
+                    ("battles", num(diagnosis.battles)),
+                    ("buildings", Json::Arr(table)),
+                ]),
+            )?;
         }
         return Ok(());
     }

@@ -19,6 +19,9 @@ pub struct Diagnosis {
     pub contributions: BTreeMap<String, f64>,
     pub trap_triggers: BTreeMap<String, usize>,
     pub traces: Vec<Json>,
+    /// Battles replayed, and in how many of them each building fell.
+    pub battles: usize,
+    pub fell: BTreeMap<String, usize>,
 }
 
 fn tile_json<T: Copy + Into<f64>>(map: &BTreeMap<Tile, T>) -> Json {
@@ -168,6 +171,8 @@ pub fn collect(
         contributions: BTreeMap::new(),
         trap_triggers: BTreeMap::new(),
         traces: Vec::new(),
+        battles: 0,
+        fell: BTreeMap::new(),
     };
     let mut total_weight = 0.0;
     let mut allocations = BTreeMap::<&str, usize>::new();
@@ -267,8 +272,10 @@ pub fn collect(
         if replay.to_json() != row.outcome.to_json() {
             return Err(format!("diagnostic replay differs for {}", row.group_id));
         }
+        diagnosis.battles += 1;
         for (index, time) in fell {
             if let Some(building) = base.layout().buildings.get(index) {
+                *diagnosis.fell.entry(building.id.clone()).or_default() += 1;
                 *diagnosis.early.entry(building.id.clone()).or_default() +=
                     weight * (1.0 - time / result.time.max(1.0));
             }
