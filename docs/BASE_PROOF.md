@@ -268,3 +268,31 @@ re-scored on seed 9001 (110 groups): −2.1 to +0.6, none significantly better
 than the user's base; rb06 +1.8 on the same manifest. Design bases differ from
 each other by less than the scoring noise, so more seeds will not beat rb06;
 the generator itself has to improve.
+
+## 2026-10-27 — real attack mix, heroes/CC, and single moves on new bases
+
+**Real attack mix.** The battle log's defenses carry each attacker's army code
+(`clash dataimport battlelog decode --root . CODE`). 23 ranked defenses on the
+same layout: Dragon/Dragon Rider 5 (5 three-starred), E-Drag incl.
+Balloon+E-Drag 7 (4), Thrower 5 (4), Root Rider 3 (2), other 3 (1). Sim on that
+base (TH18 attackers): Dragon 100%, E-Drag 90% (overrated, p≈0.03), Thrower
+55%, Root Rider 30% (small n). `family_weights` now weights scoring to the
+mix the user faces (Dragon .25, E-Drag .25, Thrower .22, Root Rider .15, Super
+Bowler .10; other families dropped); the paired comparison is weighted the
+same way.
+
+**Generated bases had no defending heroes or CC.** The synthetic template has
+empty heroes/CC and max levels. `template_layout` now lends an account's
+inventory, levels, heroes and CC (the user's base); every position is
+re-placed. Under the mix (110 groups, seed 9001), vs the user's base: Design
+original −1.56 mean (best −0.85); off-centre TH + fewer walled-in (`u3`)
+−1.02 mean, best −0.14 and −0.25 (69-71% 3★ vs 73%). Spacing variants (pad,
+gap) were worse (−3.4 to −4.3 without heroes). Design-2 is clumpy (4.1
+buildings within one tile per defense vs 1.9-2.1 on human bases): Super
+Bowler 86% (user's base 82%, rb06 50%), Thrower 50% (59%, 68%).
+
+**Single moves on u3 Design-1/2** (2 per operator, 110 groups): none
+significant; several +0.3 to +0.8 (rb02's best was +0.12). The two best
+(+0.77, +0.72) re-scored on fresh seed 4242 with 220 groups: −0.17 and −0.13.
+Selection noise; the current operators cannot improve these bases by steps the
+scorer can detect at this sample size.
