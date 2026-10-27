@@ -80,3 +80,23 @@ Compartments are 4-connected non-wall regions (buildings count as non-wall)
 not reachable from the border, area at least 4. No base of either kind has
 three Air Defenses on one line. A `Compartment` generator style with these
 targets is being built on branch `gen-compartment` (Codex, to be reviewed).
+
+### Compartment generator (branch gen-compartment, Codex, reviewed)
+
+`Style::Compartment`: a 4x4 grid of walled cells whose seam positions vary by
+1-2 tiles, an outer wall ring, core defenses and Air Defenses placed inside
+cells (Air Defenses 16-17 tiles apart, none collinear), economy and army in an
+outer ring. On 15 TH16 presets: 16-17 compartments, outer radius 26.9, 55-62
+buildings outside walls; it meets every structural target, but its wall net is
+nearly fixed (low diversity), and Edge-zone Town Halls sit in a box attached
+below the grid. Scored on the fresh manifest (150 groups, per-family):
+
+| Layout | Sim 3★ | Holes | Objective vs user base |
+|---|---:|---:|---|
+| user base | 34.7% | 8 | — |
+| Compartment presets (5) | 60-63% | 34-71 | −7.7 to −7.9 |
+| old Grid preset | 74.0% | 64 | −9.5 |
+
+Better than the old generator, still far below the human base before any
+search: large empty cells ("holes", penalised by the ranked objective) and no
+local tuning. Kept on its branch until the seeded-search result.
