@@ -265,19 +265,35 @@ fn one(
     let mut all_falls = falls.clone();
     let mut stars = falls.clone();
     let mut missed = Vec::new();
-    // Death time per attacker (index into attacker_order), for the unit summary.
-    let mut deaths: Vec<Option<f64>> = Vec::new();
+    // Death times per attacker, keyed by unit (the engine reorders
+    // attacker_order: Rocket Backpack dashes, Recall). A death is the unit
+    // out of play with no health left (a recalled unit is out with health); a
+    // Revive brings it back, so a unit can die more than once.
+    let mut deaths: Vec<(UnitRef, Vec<f64>)> = Vec::new();
+    let mut down: Vec<UnitRef> = Vec::new();
+    let note_deaths =
+        |battle: &Battle, deaths: &mut Vec<(UnitRef, Vec<f64>)>, down: &mut Vec<UnitRef>| {
+            for unit in &battle.attacker_order {
+                let u = battle.unit(*unit);
+                let dead = !u.alive && u.hp <= 0.0;
+                let was = down.contains(unit);
+                if dead && !was {
+                    down.push(*unit);
+                    match deaths.iter_mut().find(|d| d.0 == *unit) {
+                        Some(d) => d.1.push(battle.t),
+                        None => deaths.push((*unit, vec![battle.t])),
+                    }
+                } else if !dead && was {
+                    down.retain(|d| d != unit);
+                }
+            }
+        };
     // Unjittered rows: once a second, each living attacking hero's health,
     // position, target and the defenses aiming at it.
     let mut hero_trace = Vec::new();
     let mut next_trace = 0.0;
     while !battle.ended && battle.t < battle.max_time {
-        deaths.resize(battle.attacker_order.len(), None);
-        for (index, unit) in battle.attacker_order.iter().enumerate() {
-            if deaths[index].is_none() && !battle.unit(*unit).alive {
-                deaths[index] = Some(battle.t);
-            }
-        }
+        note_deaths(&battle, &mut deaths, &mut down);
         if jitter == 0.0 && battle.t + 1e-9 >= next_trace {
             next_trace += 1.0;
             for reference in &battle.attacker_order {
@@ -416,52 +432,46 @@ fn one(
         &mut stars,
         true,
     );
-    deaths.resize(battle.attacker_order.len(), None);
-    for (index, unit) in battle.attacker_order.iter().enumerate() {
-        if deaths[index].is_none() && !battle.unit(*unit).alive {
-            deaths[index] = Some(battle.t);
-        }
-    }
+    note_deaths(&battle, &mut deaths, &mut down);
     let reason = replay::end_reason(&battle);
     // Unjittered rows list every attacker: when it spawned and died, its
     // stats and the damage it dealt (to compare lifetimes with the video).
     let units = if jitter == 0.0 {
-        arr(battle
-            .attacker_order
-            .iter()
-            .enumerate()
-            .map(|(index, unit)| {
-                let unit = battle.unit(*unit);
-                obj([
-                    ("name", string(&unit.name)),
-                    (
-                        "level",
-                        unit.level
-                            .as_ref()
-                            .map_or(Json::Null, |level| string(level.to_string())),
-                    ),
-                    ("hero", Json::Bool(unit.is_hero)),
-                    ("max_hp", num(unit.max_hp.round())),
-                    (
-                        "dps",
-                        num((unit.dmg / unit.interval.max(1e-9) * 10.0).round() / 10.0),
-                    ),
-                    ("spawned", num(unit.spawned_at)),
-                    (
-                        "died",
-                        deaths.get(index).copied().flatten().map_or(Json::Null, num),
-                    ),
-                    ("damage", num(unit.damage_dealt.round())),
-                    (
-                        "end_x",
-                        num(((unit.x - catalog.margin) * 10.0).round() / 10.0),
-                    ),
-                    (
-                        "end_y",
-                        num(((unit.y - catalog.margin) * 10.0).round() / 10.0),
-                    ),
-                ])
-            }))
+        arr(battle.attacker_order.iter().map(|reference| {
+            let died = deaths
+                .iter()
+                .find(|d| d.0 == *reference)
+                .map_or(&[][..], |d| d.1.as_slice());
+            let unit = battle.unit(*reference);
+            obj([
+                ("name", string(&unit.name)),
+                (
+                    "level",
+                    unit.level
+                        .as_ref()
+                        .map_or(Json::Null, |level| string(level.to_string())),
+                ),
+                ("hero", Json::Bool(unit.is_hero)),
+                ("max_hp", num(unit.max_hp.round())),
+                (
+                    "dps",
+                    num((unit.dmg / unit.interval.max(1e-9) * 10.0).round() / 10.0),
+                ),
+                ("spawned", num(unit.spawned_at)),
+                ("died", died.first().copied().map_or(Json::Null, num)),
+                ("deaths", arr(died.iter().copied().map(num))),
+                ("alive_at_end", Json::Bool(unit.alive)),
+                ("damage", num(unit.damage_dealt.round())),
+                (
+                    "end_x",
+                    num(((unit.x - catalog.margin) * 10.0).round() / 10.0),
+                ),
+                (
+                    "end_y",
+                    num(((unit.y - catalog.margin) * 10.0).round() / 10.0),
+                ),
+            ])
+        }))
     } else {
         Json::Null
     };

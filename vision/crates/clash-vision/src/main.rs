@@ -1,6 +1,7 @@
 //! clash-vision: trained detectors for attack-video frames (see docs/VISION_PLAN.md).
 
 mod assist;
+mod bar;
 mod candidates;
 mod dataset;
 mod deploy;
@@ -1516,7 +1517,8 @@ fn run(args: &[String]) -> Result<(), String> {
             // Observed replays from deploys: --deploys D --actions A --drafts DIR
             // --cards DIR --caps DIR --rules R --th N --out DIR --out-rel PATH
             // (the out dir relative to the repo, as the replay references it)
-            // [--hero-lives FILE] (clash-vision hero-lives: adds icon-cast Revives).
+            // [--hero-lives FILE] (clash-vision hero-lives: adds icon-cast Revives)
+            // [--bar DIR] (clash-vision bar files attack-NN.json: counts from the army bar).
             let th: u32 = optional(args, "--th")
                 .unwrap_or("18")
                 .parse()
@@ -1535,6 +1537,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .map(|p| overlay::read_json(Path::new(p)))
                     .transpose()?
                     .as_ref(),
+                optional(args, "--bar").map(Path::new),
             )?;
             for path in written {
                 println!("{path}");
@@ -1739,6 +1742,84 @@ fn run(args: &[String]) -> Result<(), String> {
             let out = flag(args, "--out")?;
             std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
                 .map_err(|e| format!("{}: {e}", out.display()))
+        }
+        Some("bar-bank") => {
+            // Card templates and count digits from a hand-made spec:
+            // --video V --spec SPEC.json --out DIR (writes DIR/bank.json).
+            let video = flag(args, "--video")?;
+            let spec = overlay::read_json(&flag(args, "--spec")?)?;
+            let out = flag(args, "--out")?;
+            let bank = bar::build_bank(&video, &spec, &out)?;
+            println!("digits known: {}", bank["digits_known"]);
+            std::fs::write(out.join("bank.json"), bank.to_string()).map_err(|e| e.to_string())
+        }
+        Some("bar-glyphs") => {
+            // Count region as text: --video V --at "T:X,Y;..." (card top-left).
+            let video = flag(args, "--video")?;
+            for item in optional(args, "--at").ok_or("--at")?.split(';') {
+                let (t, xy) = item.split_once(':').ok_or("T:X,Y")?;
+                let (x, y) = xy.split_once(',').ok_or("T:X,Y")?;
+                let p = |s: &str| s.trim().parse::<f64>().map_err(|e| e.to_string());
+                let band = bar::band_at(&video, p(t)?)?;
+                println!("{item}");
+                print!(
+                    "{}",
+                    bar::glyph_text(&band, p(x)? as u32, p(y)? as u32 - bar::BAND_TOP)
+                );
+            }
+            Ok(())
+        }
+        Some("bar") => {
+            // Every card's count over time: --video V --bank BANK --start S
+            // --end E (video seconds) [--origin O] [--fps F] [--out FILE].
+            let video = flag(args, "--video")?;
+            let (cards, digits) = bar::load_bank(&flag(args, "--bank")?)?;
+            let num = |name: &str, default: Option<f64>| -> Result<f64, String> {
+                match optional(args, name) {
+                    Some(v) => v.parse().map_err(|e| format!("{name}: {e}")),
+                    None => default.ok_or(format!("{name} required")),
+                }
+            };
+            let (start, end) = (num("--start", None)?, num("--end", None)?);
+            let origin = num("--origin", Some(start))?;
+            let fps = num("--fps", Some(2.0))?;
+            let mut samples = bar::read(&video, start, end, fps, &cards, &digits)?;
+            bar::consistent(&mut samples);
+            let rel = |t: f64| ((t - origin) * 100.0).round() / 100.0;
+            let mut drops_json = Vec::new();
+            for (name, first, events) in bar::drops(&samples, &cards, 0.8) {
+                let list: Vec<String> = events
+                    .iter()
+                    .map(|d| format!("{:.1}: {}->{}", rel(d.t), d.from, d.to))
+                    .collect();
+                println!(
+                    "{name:<20} start {:?}  {}",
+                    first.map(|f| f.0),
+                    list.join(", ")
+                );
+                drops_json.push(serde_json::json!({"card": name, "start": first.map(|f| f.0),
+                    "first_t": first.map(|f| rel(f.1)),
+                    "drops": events.iter().map(|d| serde_json::json!({"t": rel(d.t),
+                        "from": d.from, "to": d.to, "after": rel(d.after), "before": rel(d.before)}))
+                        .collect::<Vec<_>>()}));
+            }
+            if let Some(out) = optional(args, "--out") {
+                let rows: Vec<serde_json::Value> = samples
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({"t": rel(s.t), "cards": s.cards.iter().map(|c| serde_json::json!([
+                            c.x, c.y, (c.score * 1000.0).round() / 1000.0,
+                            c.count.map(|n| n.0), c.count.map(|n| (n.1 * 100.0).round() / 100.0),
+                            c.colour.round()])).collect::<Vec<_>>()})
+                    })
+                    .collect();
+                let names: Vec<&str> = cards.iter().map(|c| c.name.as_str()).collect();
+                let doc = serde_json::json!({"origin_video_t": origin, "fps": fps,
+                    "cards": names, "counts": drops_json,
+                    "row": "[x, y, match, count, count_match, colour]", "samples": rows});
+                std::fs::write(out, doc.to_string()).map_err(|e| e.to_string())?;
+            }
+            Ok(())
         }
         Some("locate") => {
             // Base tile under screen points, for hand-checked ledgers:

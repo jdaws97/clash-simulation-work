@@ -422,10 +422,10 @@ attack; hero equipment is still the fallback loadout; the later Headhunter,
 Wall Breaker and Super Minion positions are guesses.
 
 Other frame observations (attack 6):
-- Defending heroes stand at their banners with level badges 80, 80, 89 and
-  65; the layout assumes TH18 caps (110, 110, 85, 55). Defending Clan Castle
-  troops are present (a level-12 Dragon at 11 s); the layout assumes empty.
-  So the defense is weaker than assumed in heroes and stronger in the CC.
+- Defending Clan Castle troops are present (a level-12 red winged unit by the
+  Clan Castle at 11 s, beside a level-65 unit); the layout assumes an empty
+  Clan Castle. (Badges reading 80 sit on storage health bars and 89 comes with
+  a teal drop icon: not defending hero levels, as first read.)
 - The falls extractor's earliest times are occlusion errors near fights: the
   Clan Castle "fell" at 7.5 s but its label is visible at 25 s.
 - A Siege Barracks card turns teal with a release arrow after deploying; that
@@ -434,5 +434,47 @@ Other frame observations (attack 6):
   pipeline-replay sim Warden died at 44 s.
 
 Next: read the army bar automatically for all 18 attacks (counts per card
-every 0.5 s → complete deploy and spell times; hero cards → ability times),
-then the defending hero levels from their badges.
+every 0.5 s → complete deploy and spell times; hero cards → ability times).
+
+### Army-bar reader (2026-10-27)
+
+`clash-vision bar-bank` cuts card templates and count-digit glyphs from a hand
+spec (`local/vision/bar/patman-spec.json`: 20 cards and 15 count examples from
+attack 6); `clash-vision bar` then reads every card every 0.5 s (about 12 s
+per attack):
+- cards are found by grayscale portrait correlation at two scales (a selected
+  card is drawn about 5.5% larger), one card per place, and every match must
+  agree with the frame's single scroll offset (cards keep their order and
+  spacing along the bar; positions learned from confident matches);
+- counts: white glyphs split into columns (a selected card's white border is
+  ignored), digits matched by correlation against glyphs from the examples
+  (0-6 and 8 known; 7 and 9 not yet seen); a greyed card reads 0;
+- a drop is accepted when the new count is the majority of the next five
+  readings, so a brief misread cannot stick.
+
+Against the attack-6 hand ledger it finds every troop and spell drop within
+about 2.5 s, and it corrected two of my hand readings (both Furnaces went at
+~75 s, not 70 and 76; Super Minions at 0.2, 36, 97 and 147 s). Hero cards
+change appearance once deployed, so hero deploys and deaths stay with
+`hero-lives`, and ability timing stays with `--auto-abilities`.
+
+`export-replay --bar DIR` rebuilds deployments and spells from the bar's drops:
+positions from taps of the same card inside each drop's interval (±2.5 s for
+tap-time error), then taps there labelled with another card of the same kind
+that no drop of their own claims (the pipeline mislabels: attack 6's "Rage" tap
+at 31.8 s was the Ice Block), then the nearest tap in time; taps the bar does
+not support are dropped. Each replay lists what was filled, relabelled or
+dropped under `source.bar`.
+
+All 18 attacks (`replays-bar`, `--auto-abilities`, TH18 caps): mean MAE 13.7
+(pipeline replays with auto abilities 15.0, without 18.3), mean final 65.7
+(61.3, 49.9), median simulated Warden life 60 s (real 131 s). Attack 6: MAE
+7.5, final 83 (hand ledger 5.4, 89: there I put the Ice Block and Rage on the
+Warden by eye; the bar replay has them at tap positions 6 tiles and 20 tiles
+off).
+
+Fix along the way: `fidelity observed` recorded unit deaths by index into
+`attacker_order`, which the engine reorders (Rocket Backpack dashes, Recall);
+deaths are now keyed by unit, with every death listed and `alive_at_end`.
+The Warden numbers above were unaffected (he enters before any reorder); some
+Queen and pet lives changed.

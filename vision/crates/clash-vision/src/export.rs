@@ -79,6 +79,253 @@ fn layout(
     })
 }
 
+/// Units still to place for one bar count drop.
+struct Need {
+    card: String,
+    t: f64,
+    k: u64,
+    window: (f64, f64),
+}
+
+/// A located tap from the deploys pipeline.
+struct Tap {
+    card: String,
+    t: f64,
+    x: f64,
+    y: f64,
+    units: u64,
+    quality: String,
+    used: bool,
+}
+
+/// Tap times are uncertain by about 2 s, so a drop claims taps this far
+/// outside the interval its count changed in.
+const SLACK: f64 = 2.5;
+
+/// Deployments and spells from the army bar (`clash-vision bar`): each count
+/// drop says when and how many of a card went down. Positions come from, in
+/// order: taps of that card inside the drop's interval (widened by SLACK);
+/// taps there labelled with another card of the same kind (troop or spell)
+/// that no drop of their own claims (the pipeline mislabels cards); the
+/// nearest tap in time within 10 s of the same card, then of any card; the
+/// nearest tap of the same card at any time. Taps of a card the bar tracks
+/// that no drop claims are dropped. Heroes, siege machines and Revives keep
+/// their taps. Returns notes on what was filled, relabelled or dropped.
+fn from_bar(
+    bar: &Value,
+    inventory: &Value,
+    deployments: &mut Vec<Value>,
+    spells: &mut Vec<Value>,
+    cc_only: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let keep = |card: &str| {
+        card == "Revive Spell"
+            || inventory["siege"].get(card).is_some()
+            || inventory["heroes"]
+                .as_array()
+                .is_some_and(|h| h.iter().any(|x| x == card))
+    };
+    let stock = |card: &str| {
+        ["troops", "spells", "cc_spells"]
+            .iter()
+            .filter_map(|k| inventory[*k][card].as_u64())
+            .sum::<u64>()
+    };
+    let tap = |v: &Value, card: &str, units: u64| Tap {
+        card: card.to_owned(),
+        t: v["t"].as_f64().unwrap_or(0.0),
+        x: v["x"].as_f64().unwrap_or(0.0),
+        y: v["y"].as_f64().unwrap_or(0.0),
+        units,
+        quality: v["pos_quality"].as_str().unwrap_or("").to_owned(),
+        used: false,
+    };
+    let mut taps: Vec<Tap> = deployments
+        .iter()
+        .map(|d| {
+            let card = d["unit"].as_str().unwrap_or("");
+            tap(d, card, d["count"].as_u64().unwrap_or(1))
+        })
+        .chain(
+            spells
+                .iter()
+                .map(|s| tap(s, s["spell"].as_str().unwrap_or(""), 1)),
+        )
+        .collect();
+    let mut needs = Vec::new();
+    let mut barred = Vec::new();
+    for entry in bar["counts"].as_array().into_iter().flatten() {
+        let card = entry["card"].as_str().unwrap_or("").to_owned();
+        let total = stock(&card);
+        if keep(&card) || total == 0 {
+            continue;
+        }
+        let Some(start) = entry["start"].as_u64() else {
+            continue;
+        };
+        barred.push(card.clone());
+        if start < total {
+            // Gone before the first reading (the card was selected or hidden).
+            let first = entry["first_t"].as_f64().unwrap_or(1.0);
+            needs.push(Need {
+                card: card.clone(),
+                t: (first / 2.0 * 100.0).round() / 100.0,
+                k: total - start,
+                window: (-SLACK, first + SLACK),
+            });
+        }
+        for d in entry["drops"].as_array().into_iter().flatten() {
+            let k = d["from"].as_u64().unwrap_or(0) - d["to"].as_u64().unwrap_or(0);
+            needs.push(Need {
+                card: card.clone(),
+                t: d["t"].as_f64().unwrap_or(0.0),
+                k,
+                window: (
+                    d["after"].as_f64().unwrap_or(0.0) - SLACK,
+                    d["before"].as_f64().unwrap_or(0.0) + SLACK,
+                ),
+            });
+        }
+    }
+    // A tap is an orphan when the bar tracks its card and no drop of that card
+    // covers its time: it may be another card's, mislabelled.
+    let orphan = |tp: &Tap| {
+        barred.contains(&tp.card)
+            && !needs
+                .iter()
+                .any(|n| n.card == tp.card && tp.t >= n.window.0 && tp.t <= n.window.1)
+    };
+    let orphans: Vec<bool> = taps.iter().map(orphan).collect();
+    let is_spell = |card: &str| card.ends_with("Spell");
+    let mut out_d = Vec::new();
+    let mut out_s = Vec::new();
+    let mut push = |card: &str, t: f64, x: f64, y: f64, units: u64, quality: String| {
+        if is_spell(card) {
+            for _ in 0..units {
+                out_s.push(json!({"spell": card, "t": t, "x": x, "y": y,
+                    "origin": if cc_only(card) { "clan castle" } else { "brewed" },
+                    "pos_quality": quality}));
+            }
+        } else {
+            out_d.push(json!({"unit": card, "count": units, "t": t, "x": x, "y": y,
+                "pos_quality": quality}));
+        }
+    };
+    // Claim taps in the window: own card first, then orphans of the same kind.
+    for pass in 0..2 {
+        for need in &mut needs {
+            if need.k == 0 {
+                continue;
+            }
+            let mut idx: Vec<usize> = (0..taps.len())
+                .filter(|&i| {
+                    let tp = &taps[i];
+                    let label = if pass == 0 {
+                        tp.card == need.card
+                    } else {
+                        orphans[i] && !keep(&tp.card) && is_spell(&tp.card) == is_spell(&need.card)
+                    };
+                    label && !tp.used && tp.t >= need.window.0 && tp.t <= need.window.1
+                })
+                .collect();
+            idx.sort_by(|&a, &b| {
+                (taps[a].t - need.t)
+                    .abs()
+                    .total_cmp(&(taps[b].t - need.t).abs())
+            });
+            for i in idx {
+                if need.k == 0 {
+                    break;
+                }
+                let units = taps[i].units.min(need.k);
+                need.k -= units;
+                taps[i].used = true;
+                let quality = if pass == 0 {
+                    format!("{}; bar count drop {:.1}", taps[i].quality, need.t)
+                } else {
+                    notes.push(format!(
+                        "{} tap at {:.1} relabelled {} (bar drop {:.1})",
+                        taps[i].card, taps[i].t, need.card, need.t
+                    ));
+                    format!(
+                        "{}; tap labelled {}, relabelled by the bar count drop {:.1}",
+                        taps[i].quality, taps[i].card, need.t
+                    )
+                };
+                push(&need.card, taps[i].t, taps[i].x, taps[i].y, units, quality);
+            }
+        }
+    }
+    for need in needs.iter().filter(|n| n.k > 0) {
+        let nearest = |same: bool, within: f64| {
+            taps.iter()
+                .filter(|tp| (!same || tp.card == need.card) && (tp.t - need.t).abs() <= within)
+                .min_by(|a, b| (a.t - need.t).abs().total_cmp(&(b.t - need.t).abs()))
+                .map(|tp| {
+                    (
+                        tp.x,
+                        tp.y,
+                        if same { "same card" } else { "another card" },
+                        tp.t,
+                    )
+                })
+        };
+        match nearest(true, 10.0)
+            .or_else(|| nearest(false, 10.0))
+            .or_else(|| nearest(true, f64::INFINITY))
+        {
+            Some((x, y, from, at)) => {
+                notes.push(format!(
+                    "{} x{} at {:.1}: no tap; placed at the {from} tap at {at:.1}",
+                    need.card, need.k, need.t
+                ));
+                push(
+                    &need.card,
+                    need.t,
+                    x,
+                    y,
+                    need.k,
+                    format!(
+                        "bar count drop {:.1}; position from the {from} tap at {at:.1} (ASSUMED)",
+                        need.t
+                    ),
+                );
+            }
+            None => notes.push(format!(
+                "{} x{} at {:.1}: no tap to place it; left out",
+                need.card, need.k, need.t
+            )),
+        }
+    }
+    for tp in &taps {
+        if tp.used || keep(&tp.card) {
+            continue;
+        }
+        if barred.contains(&tp.card) {
+            notes.push(format!(
+                "{} x{} tap at {:.1}: no bar drop; dropped",
+                tp.card, tp.units, tp.t
+            ));
+        } else {
+            push(&tp.card, tp.t, tp.x, tp.y, tp.units, tp.quality.clone());
+        }
+    }
+    deployments.retain(|d| keep(d["unit"].as_str().unwrap_or("")));
+    spells.retain(|s| keep(s["spell"].as_str().unwrap_or("")));
+    deployments.extend(out_d);
+    spells.extend(out_s);
+    let by_t = |a: &Value, b: &Value| {
+        a["t"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&b["t"].as_f64().unwrap_or(0.0))
+    };
+    deployments.sort_by(by_t);
+    spells.sort_by(by_t);
+    notes
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     deploys: &Path,
@@ -91,6 +338,7 @@ pub fn run(
     out: &Path,
     out_rel: &str,
     hero_lives: Option<&Value>,
+    bar_dir: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let deploys = read_json(deploys)?;
     let actions = read_json(actions)?;
@@ -151,6 +399,14 @@ pub fn run(
                 deployments.push(json!({"unit": card, "count": tap["count"], "t": t, "x": x,
                     "y": y, "pos_quality": quality}));
             }
+        }
+        let mut bar_notes = Vec::new();
+        if let Some(bar) = bar_dir
+            .map(|d| d.join(format!("attack-{n:02}.json")))
+            .filter(|p| p.is_file())
+        {
+            let bar = read_json(&bar)?;
+            bar_notes = from_bar(&bar, inventory, &mut deployments, &mut spells, &cc_only);
         }
         // Revives cast onto a downed hero's icon leave no battlefield tap;
         // the hero's card shows them: its health bar returns at about 70%
@@ -235,6 +491,7 @@ pub fn run(
                 "tile_coords": "layout tiles 0..43; drops outside the base fall outside 0..43",
                 "missing": "Clan Castle troop releases are not extracted; hero abilities \
                             are grey-card times (ability or death)",
+                "bar": if bar_dir.is_some() { json!(bar_notes) } else { Value::Null },
             },
             "deployments": deployments,
             "spells": spells,
