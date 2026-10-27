@@ -585,9 +585,13 @@ fn exclusive(seen: &mut [Seen]) {
 /// confident cards with known positions. Matches more than 8 px from where
 /// the offset puts them, or of cards with no known position, are dropped
 /// (score set to 0).
-pub fn consistent(samples: &mut [Sample]) {
+pub fn consistent(samples: &mut [Sample]) -> Geometry {
+    let mut geometry = Geometry {
+        place: Vec::new(),
+        offset: vec![None; samples.len()],
+    };
     let Some(first) = samples.first() else {
-        return;
+        return geometry;
     };
     let mut place: Vec<Option<i64>> = vec![None; first.cards.len()];
     for (i, s) in samples.iter_mut().enumerate() {
@@ -610,6 +614,7 @@ pub fn consistent(samples: &mut [Sample]) {
             }
             continue;
         };
+        geometry.offset[i] = Some(offset);
         for &k in &confident {
             if place[k].is_none() {
                 place[k] = Some(s.cards[k].x as i64 - offset);
@@ -622,4 +627,48 @@ pub fn consistent(samples: &mut [Sample]) {
             }
         }
     }
+    geometry.place = place;
+    geometry
+}
+
+/// Where each card sits on the bar (None: never confidently seen) and each
+/// frame's scroll offset (None: no confident card with a known place).
+pub struct Geometry {
+    pub place: Vec<Option<i64>>,
+    pub offset: Vec<Option<i64>>,
+}
+
+/// When a once-only card (hero, siege machine) was deployed: it matches its
+/// undeployed template until then and looks different after (raised, health
+/// bar, greyed). The time is the midpoint between its last good match (score at
+/// least 0.85 at its place) and the first of two consecutive frames where its
+/// place is in view but it does not match there.
+pub fn deploy_times(samples: &[Sample], geometry: &Geometry) -> Vec<Option<f64>> {
+    (0..geometry.place.len())
+        .map(|k| {
+            let place = geometry.place[k]?;
+            let mut last_good = None;
+            let mut misses = 0;
+            for (i, s) in samples.iter().enumerate() {
+                let Some(offset) = geometry.offset[i] else {
+                    continue;
+                };
+                let x = place + offset;
+                if !(5..=1200).contains(&x) {
+                    continue;
+                }
+                let c = &s.cards[k];
+                if c.score >= 0.85 && (c.x as i64 - x).abs() <= 8 {
+                    last_good = Some(s.t);
+                    misses = 0;
+                } else if let Some(good) = last_good {
+                    misses += 1;
+                    if misses == 2 {
+                        return Some((good + s.t) / 2.0 - 0.25);
+                    }
+                }
+            }
+            None
+        })
+        .collect()
 }

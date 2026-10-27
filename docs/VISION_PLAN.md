@@ -473,6 +473,29 @@ All 18 attacks (`replays-bar`, `--auto-abilities`, TH18 caps): mean MAE 13.7
 Warden by eye; the bar replay has them at tap positions 6 tiles and 20 tiles
 off).
 
+**Hero and siege deploy times from the bar.** A hero or siege card matches its
+undeployed template until it goes down, then looks different (raised, health
+bar). `bar` now reports `deployed_t` per card: the midpoint between the last
+good match at its place and the first of two in-view misses. Against
+`hero-lives` it agrees within about 1 s, and it exposes tap errors: the King
+at 24 s instead of 70 s (attack 14), the Queen at 46-47 s instead of ~80 s
+(attacks 1 and 2) and at 202.75 s instead of 90 s (attack 4), the Duke at 38 s
+instead of 77 s (attack 5); and missing deploys: King (attacks 1, 15), Queen
+(7, 12), Siege Barracks (4). The exporter now times heroes and siege machines
+from the bar and places them at their own tap within 6 s, else an unclaimed
+tap within 3 s, else the nearest tap within 5 s, then 10 s (ASSUMED).
+
+All 18, bar replays with bar hero times, `--auto-abilities`: mean MAE 13.6,
+mean final 68.3 (TH18 caps); 74.4 at TH16 caps, 78.3 at TH15 caps. Hero
+positions are now the noisiest input: the simulated Queen dies within 5-8 s of
+deploying in four attacks (real median first life 34 s).
+
+**Attack 11 frames.** Defending units carry level badges 110, 110, 95 and 25
+at 40 s: maxed TH18 King/Queen, Minion Prince and Dragon Duke, not the assumed
+King, Queen, Warden and Royal Champion. The real Warden walks the top edge
+(39.7,-1) → (31.5,0.5) at 40 s → (30.4,1) at 50 s; the simulated one turns
+inward to (37.9,2) → (36.2,4.2) into X-Bow and Firespitter fire.
+
 Fix along the way: `fidelity observed` recorded unit deaths by index into
 `attacker_order`, which the engine reorders (Rocket Backpack dashes, Recall);
 deaths are now keyed by unit, with every death listed and `alive_at_end`.

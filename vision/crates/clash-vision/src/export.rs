@@ -257,6 +257,83 @@ fn from_bar(
             }
         }
     }
+    // Heroes and siege machines: the bar's deploy time (the card stops looking
+    // undeployed) rules; the position comes from a tap of that card within 6 s
+    // (tap times are off by up to about 4 s), else an unclaimed tap of another
+    // card within 3 s (mislabelled), else the nearest tap in time within 5 s,
+    // then 10 s, then its own tap at any time. Its other taps are dropped.
+    let once = |card: &str| {
+        inventory["siege"].get(card).is_some()
+            || inventory["heroes"]
+                .as_array()
+                .is_some_and(|h| h.iter().any(|x| x == card))
+    };
+    let mut timed = Vec::new();
+    for entry in bar["counts"].as_array().into_iter().flatten() {
+        let card = entry["card"].as_str().unwrap_or("");
+        let Some(t) = entry["deployed_t"].as_f64().filter(|_| once(card)) else {
+            continue;
+        };
+        timed.push(card.to_owned());
+        let pick = |pred: &dyn Fn(usize, &Tap) -> bool, within: f64| {
+            (0..taps.len())
+                .filter(|&i| !taps[i].used && pred(i, &taps[i]) && (taps[i].t - t).abs() <= within)
+                .min_by(|&a, &b| (taps[a].t - t).abs().total_cmp(&(taps[b].t - t).abs()))
+        };
+        let chosen = pick(&|_, tp: &Tap| tp.card == card, 6.0)
+            .map(|i| (i, "its own tap"))
+            .or_else(|| {
+                pick(&|i, tp: &Tap| orphans[i] && !once(&tp.card), 3.0)
+                    .map(|i| (i, "an unclaimed tap of another card"))
+            })
+            .or_else(|| pick(&|_, tp: &Tap| !once(&tp.card), 5.0).map(|i| (i, "the nearest tap")))
+            .or_else(|| {
+                // Heroes often go down together; a missed tap is better placed
+                // approximately than left out.
+                (0..taps.len())
+                    .filter(|&i| (taps[i].t - t).abs() <= 10.0 && taps[i].card != card)
+                    .min_by(|&a, &b| (taps[a].t - t).abs().total_cmp(&(taps[b].t - t).abs()))
+                    .map(|i| (i, "the nearest tap within 10 s (ASSUMED)"))
+            })
+            .or_else(|| {
+                (0..taps.len())
+                    .filter(|&i| taps[i].card == card)
+                    .min_by(|&a, &b| (taps[a].t - t).abs().total_cmp(&(taps[b].t - t).abs()))
+                    .map(|i| (i, "its own tap at another time (ASSUMED)"))
+            });
+        let t = (t * 100.0).round() / 100.0;
+        match chosen {
+            Some((i, how)) => {
+                let tp = &mut taps[i];
+                if tp.card == card {
+                    tp.used = true;
+                } else if how.starts_with("an unclaimed") {
+                    tp.used = true;
+                    notes.push(format!(
+                        "{} tap at {:.1} relabelled {card} (bar deploy {t:.1})",
+                        tp.card, tp.t
+                    ));
+                }
+                let time = if (tp.t - t).abs() <= 1.5 { tp.t } else { t };
+                let quality = format!("{}; bar deploy {t:.1}; position from {how}", tp.quality);
+                let (x, y) = (tp.x, tp.y);
+                push(card, time, x, y, 1, quality);
+            }
+            None => notes.push(format!(
+                "{card} deployed at {t:.1} (bar): no tap near; left out"
+            )),
+        }
+    }
+    for tp in taps
+        .iter_mut()
+        .filter(|tp| !tp.used && timed.contains(&tp.card))
+    {
+        tp.used = true;
+        notes.push(format!(
+            "{} tap at {:.1}: far from the bar deploy; dropped",
+            tp.card, tp.t
+        ));
+    }
     for need in needs.iter().filter(|n| n.k > 0) {
         let nearest = |same: bool, within: f64| {
             taps.iter()
@@ -311,7 +388,10 @@ fn from_bar(
             push(&tp.card, tp.t, tp.x, tp.y, tp.units, tp.quality.clone());
         }
     }
-    deployments.retain(|d| keep(d["unit"].as_str().unwrap_or("")));
+    deployments.retain(|d| {
+        let card = d["unit"].as_str().unwrap_or("");
+        keep(card) && !timed.iter().any(|c| c == card)
+    });
     spells.retain(|s| keep(s["spell"].as_str().unwrap_or("")));
     deployments.extend(out_d);
     spells.extend(out_s);

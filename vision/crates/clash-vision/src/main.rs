@@ -1784,10 +1784,13 @@ fn run(args: &[String]) -> Result<(), String> {
             let origin = num("--origin", Some(start))?;
             let fps = num("--fps", Some(2.0))?;
             let mut samples = bar::read(&video, start, end, fps, &cards, &digits)?;
-            bar::consistent(&mut samples);
+            let geometry = bar::consistent(&mut samples);
+            let deployed = bar::deploy_times(&samples, &geometry);
             let rel = |t: f64| ((t - origin) * 100.0).round() / 100.0;
             let mut drops_json = Vec::new();
-            for (name, first, events) in bar::drops(&samples, &cards, 0.8) {
+            for (k, (name, first, events)) in
+                bar::drops(&samples, &cards, 0.8).into_iter().enumerate()
+            {
                 let list: Vec<String> = events
                     .iter()
                     .map(|d| format!("{:.1}: {}->{}", rel(d.t), d.from, d.to))
@@ -1799,6 +1802,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 );
                 drops_json.push(serde_json::json!({"card": name, "start": first.map(|f| f.0),
                     "first_t": first.map(|f| rel(f.1)),
+                    "deployed_t": deployed[k].map(rel),
                     "drops": events.iter().map(|d| serde_json::json!({"t": rel(d.t),
                         "from": d.from, "to": d.to, "after": rel(d.after), "before": rel(d.before)}))
                         .collect::<Vec<_>>()}));
