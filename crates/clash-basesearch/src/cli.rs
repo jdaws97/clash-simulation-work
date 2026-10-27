@@ -306,6 +306,34 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         // `generate_style` keeps one style; Design ignores the zone.
         let seeds = integer(&config, "generate_seeds", 5)?;
         let only = config.get("generate_style").and_then(Json::opt_str);
+        // Optional Design choices: {"anchors":[min,max],"inside_scale":x,"th_offset":r}.
+        if let Some(design) = config.get("design") {
+            let mut params = crate::design::DesignParams::default();
+            if let Some(anchors) = design.get("anchors") {
+                params.anchors = (
+                    anchors.arr()[0].f64() as usize,
+                    anchors.arr()[1].f64() as usize,
+                );
+            }
+            if let Some(scale) = design.get("inside_scale") {
+                params.inside_scale = scale.f64();
+            }
+            params.th_offset = design.get("th_offset").map(Json::f64);
+            let template = crate::generate::template(&context, th).map_err(|e| format!("{e:?}"))?;
+            let first = integer(&config, "generate_first_seed", 0)?;
+            for seed in first..first + seeds {
+                let name = format!("Design-{seed}");
+                match crate::design::design_with(&context, &template, seed as u64, &params) {
+                    Ok(proposal) => {
+                        let base = proposal.candidate;
+                        write(&out.join(format!("{name}.json")), &base.engine_json())?;
+                        println!("{name}: holes {}", base.hole_tiles());
+                    }
+                    Err(error) => println!("{name}: {error:?}"),
+                }
+            }
+            return Ok(());
+        }
         for style in Style::ALL {
             if only.is_some_and(|name| name != format!("{style:?}")) {
                 continue;

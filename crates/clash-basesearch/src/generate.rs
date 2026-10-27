@@ -206,6 +206,12 @@ pub fn preset(
     zone: TownHallZone,
     seed: u64,
 ) -> Result<AdmittedLayout, Rejection> {
+    Ok(generate(context, &template(context, th)?, style, zone, seed)?.candidate)
+}
+
+/// The declared fully merged synthetic inventory for a TH, admitted, before
+/// any style places it.
+pub fn template(context: &Context, th: i64) -> Result<AdmittedLayout, Rejection> {
     let inventory = context
         .rules
         .town_halls
@@ -268,7 +274,7 @@ pub fn preset(
     };
     let template = admit(template, &context.rules, context.catalog.clone(), &policy)
         .map_err(Rejection::Admission)?;
-    Ok(generate(context, &template, style, zone, seed)?.candidate)
+    Ok(template)
 }
 
 pub fn generate(

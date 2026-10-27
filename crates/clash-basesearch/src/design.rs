@@ -185,10 +185,40 @@ fn gaps(occupied: &[bool; 1936]) -> [u8; 1936] {
     gap
 }
 
+/// Design choices under test; the defaults are the original generator.
+#[derive(Clone, Debug)]
+pub struct DesignParams {
+    /// Key defenses per room, inclusive range.
+    pub anchors: (usize, usize),
+    /// Multiplier on the human inside shares (TH, Spell Towers stay inside).
+    pub inside_scale: f64,
+    /// TH centre this many tiles from the map centre, in a random direction.
+    pub th_offset: Option<f64>,
+}
+
+impl Default for DesignParams {
+    fn default() -> Self {
+        Self {
+            anchors: (1, 2),
+            inside_scale: 1.0,
+            th_offset: None,
+        }
+    }
+}
+
 pub fn design(
     context: &Context,
     parent: &AdmittedLayout,
     seed: u64,
+) -> Result<Proposal, Rejection> {
+    design_with(context, parent, seed, &DesignParams::default())
+}
+
+pub fn design_with(
+    context: &Context,
+    parent: &AdmittedLayout,
+    seed: u64,
+    params: &DesignParams,
 ) -> Result<Proposal, Rejection> {
     context.check(parent)?;
     let mut rng = ProposalRng::new(seed);
@@ -208,7 +238,17 @@ pub fn design(
 
     // Walled-in set, sampled by the human shares; the rest is the outer ring.
     let mut inside: Vec<usize> = (0..n)
-        .filter(|&i| i != th && rng.unit() < inside_share(&draft.buildings[i].key))
+        .filter(|&i| {
+            i != th
+                && rng.unit() < {
+                    let share = inside_share(&draft.buildings[i].key);
+                    if share >= 1.0 {
+                        1.0
+                    } else {
+                        (params.inside_scale * share).min(1.0)
+                    }
+                }
+        })
         .collect();
     let mut outer: Vec<usize> = (0..n)
         .filter(|&i| i != th && !inside.contains(&i))
@@ -232,7 +272,7 @@ pub fn design(
     }
     let mut cursor = 0;
     while cursor < anchors.len() {
-        let take = 1 + rng.index(2);
+        let take = params.anchors.0 + rng.index(params.anchors.1 - params.anchors.0 + 1);
         rooms.push(anchors[cursor..(cursor + take).min(anchors.len())].to_vec());
         cursor += take;
     }
@@ -243,7 +283,16 @@ pub fn design(
     }
 
     // Lay rooms snug around the TH: fewest new walls first, then nearest.
-    let centre = (14 + rng.index(9) as i32, 14 + rng.index(9) as i32);
+    let centre = match params.th_offset {
+        None => (14 + rng.index(9) as i32, 14 + rng.index(9) as i32),
+        Some(r) => {
+            let angle = rng.unit() * std::f64::consts::TAU;
+            (
+                (20.0 + r * angle.cos()).round() as i32,
+                (20.0 + r * angle.sin()).round() as i32,
+            )
+        }
+    };
     let snug = 2 + rng.index(4) as i64;
     let mut grid = Grid([FREE; 1936]);
     let mut board = Board::new();
