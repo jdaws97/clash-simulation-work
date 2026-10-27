@@ -1,0 +1,70 @@
+# Base-scoring proof (prove before search)
+
+Short, cheap checks that must pass before any long base search
+(user rule, 2026-10-21): the scorer ranks known-good above known-bad layouts
+beyond noise; a short search finds layouts that beat the user's base on fresh
+battles; its outputs are structurally new.
+
+## 2026-10-27 — scorer sensitivity (`clash basesearch score`, 1902a32)
+
+`basesearch score --config C --layouts A,B,...` scores fixed layouts on one
+shared manifest (same armies, sides, skills, scouting seeds) and gives each
+layout's paired utility difference from the first (95% normal interval).
+Synthetic fully researched TH16 account, ranked objective, visible scouting.
+Variants of the user's base (`local/scratch-vs/vbroken.ps1`) swap same-size
+buildings, so walls and footprints stay unchanged.
+
+**Attacker population matters.** The default population is the first two
+cited army seeds: two mass-Dragon variants. `population_per_family: true`
+(new) takes one seed per cited family: 10 armies, equally weighted.
+
+| Layout (135 groups, per-family) | Sim 3★ | Objective vs user base |
+|---|---:|---|
+| user base (your-base-2026-10-21) | 37.8% | — |
+| Town Hall swapped to the edge | 45.3% | −2.84 [−4.56, −1.12] |
+| random same-size shuffles 1/2/3 | 40.8/46.9/42.4% | −3.19 / −5.13 / −3.19 (all significant) |
+| 22 core defenses swapped outward | 32.0% | +0.33 [−1.77, +2.44] |
+| 4 Air Defenses swapped outward | 29.6% | +0.93 [−0.77, +2.63] |
+| ten public ranked TH16 bases | 25-45% | 8 within noise, rb06 and rb09 better (+2.4) |
+
+With the two-Dragon default (100 groups), the gutted variants also scored
+the same as the original, and the public bases mostly scored much better.
+
+Per family, moving defenses or Air Defenses outward helps the defense against
+mass Dragons (+6.5 / +6.0 utility) and Electro Dragons (+1.7 / +5.6), and hurts
+it against Super Minion air (−7.9 / −5.7) and Super Bowlers (−5.1 / −2.6).
+
+**Unresolved: are edge defenses really no worse?** Codex research
+(`local/research/parallel/edge-defenses.md`) found no public comparative data:
+exposed Air Defenses are recognised targets (Queen-ability snipes before
+Dragons; Giant Arrow does double damage to Air Defenses since May 2026), but
+deliberate ring designs are used in high Legend. Treat the sim's preference as
+unconfirmed; check any search winner for exposed Air Defenses and core
+defenses before recommending it.
+
+## 2026-10-27 — short search from generated layouts: fails
+
+`clash basesearch run` (config `local/proof/search-th16.json`: synthetic TH16
+account, ranked, per-family population, 6 waves of 12, 80,000-battle budget,
+16 workers) used its whole budget in wave 6 after 58 min, before the finalist
+gate, so it wrote no report. Its archive held 14 cells. The top five by the
+search's own objective, re-scored with `basesearch score` on a fresh manifest
+(battle seed 777, 150 groups, per-family population):
+
+| Layout | Sim 3★ | Objective vs user base |
+|---|---:|---|
+| user base | 34.7% | — |
+| search cells 1-5 | 61-75% | −6.7 to −9.6 (all significant) |
+| public rb06 / rb09 | 28.0% / 24.7% | +1.8 / +1.8 (borderline) |
+
+Every search candidate is far weaker than the user's and the public human
+bases. The candidates come from the preset generator (Grid/Wide/Scatter):
+compact rectangles (outermost building ~21 tiles from the centre against
+27-28 for human bases), straight wall rows, defenses packed in long rows (one
+has three Air Defenses in a line, against principle 2.3). Local operators do
+not turn these into human-quality designs within a short run; two earlier
+multi-hour searches found the same. **The starting-layout generator is the
+bottleneck.** Next: (a) a short search seeded with public human bases, to test
+whether search improves a good base at all; (b) a generator that builds
+human-like structure (full-map use, compartment rings, spread and
+non-collinear Air Defenses).
