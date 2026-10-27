@@ -1740,6 +1740,92 @@ fn run(args: &[String]) -> Result<(), String> {
             std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
                 .map_err(|e| format!("{}: {e}", out.display()))
         }
+        Some("locate") => {
+            // Base tile under screen points, for hand-checked ledgers:
+            // --video V --keyframes DIR --deploys D --weights W --rules R
+            // --attack N --points "VIDEO_T:PX,PY;..." (1280x576 pixels).
+            let video = flag(args, "--video")?;
+            let keyframes = flag(args, "--keyframes")?;
+            let deploys = overlay::read_json(&flag(args, "--deploys")?)?;
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let n: i64 = optional(args, "--attack")
+                .ok_or("--attack N")?
+                .parse()
+                .map_err(|e| format!("--attack: {e}"))?;
+            let attack = deploys["attacks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|a| a["attack"].as_i64() == Some(n))
+                .ok_or_else(|| format!("no attack {n} in deploys"))?;
+            let base_tiles = deploy::layout_tiles(&attack["base"]);
+            let mut mask = hud::load_for(&keyframes.join("x"))
+                .unwrap_or_else(|| image::GrayImage::new(1280, 576));
+            for y in 460..576 {
+                for x in 0..1280 {
+                    mask.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+            let options = layout::Options {
+                threshold: 0.3,
+                mask: Some(&mask),
+                bank: None,
+                caps_dir: None,
+            };
+            for point in optional(args, "--points").ok_or("--points")?.split(';') {
+                let parse = |s: &str| s.trim().parse::<f64>().map_err(|e| format!("{s}: {e}"));
+                let (t, xy) = point.split_once(':').ok_or("point is T:PX,PY")?;
+                let (px, py) = xy.split_once(',').ok_or("point is T:PX,PY")?;
+                let (t, px, py) = (parse(t)?, parse(px)?, parse(py)?);
+                let rgb = video::frame_at(&video, t, 1280, 576)?;
+                let mut best: Option<(usize, usize, f64, serde_json::Value)> = None;
+                for guess in (14..=34).step_by(2) {
+                    let image = dataset::Image {
+                        name: format!("{n}@{t}"),
+                        width: 1280,
+                        height: 576,
+                        tile_px: guess as f64,
+                        village: [0.0, 0.0, 1280.0, 576.0],
+                        grid: None,
+                        pixels: rgb.clone().into_raw(),
+                        instances: Vec::new(),
+                    };
+                    if let Ok(l) = layout::build(&model, &classes, &sizes, &image, &options) {
+                        let (_, _, hits, second) =
+                            deploy::align(&deploy::layout_tiles(&l), &base_tiles);
+                        let c = l["coherence"].as_f64().unwrap_or(0.0);
+                        if best.as_ref().is_none_or(|b| (hits, c) > (b.0, b.2)) {
+                            best = Some((hits, second, c, l));
+                        }
+                    }
+                }
+                match best.filter(|b| b.0 >= 6 && b.0 >= b.1 + 3) {
+                    Some((hits, second, _, l)) => {
+                        let (dx, dy, _, _) = deploy::align(&deploy::layout_tiles(&l), &base_tiles);
+                        let grid = geometry::Grid::from_json(&l["grid"])?;
+                        let (gx, gy) = grid.unproject(px, py);
+                        println!(
+                            "{t} ({px},{py}) -> base tile ({:.1}, {:.1})  [{hits} hits vs {second}]",
+                            gx + dx as f64,
+                            gy + dy as f64
+                        );
+                        // --tiles "X,Y;...": where base tiles appear in this frame.
+                        for tile in optional(args, "--tiles")
+                            .into_iter()
+                            .flat_map(|s| s.split(';'))
+                        {
+                            let (x, y) = tile.split_once(',').ok_or("tile is X,Y")?;
+                            let (x, y) = (parse(x)? - dx as f64, parse(y)? - dy as f64);
+                            let (sx, sy) = grid.project(x, y);
+                            println!("    tile {tile} -> pixel ({sx:.0}, {sy:.0})");
+                        }
+                    }
+                    None => println!("{t} ({px},{py}) -> frame not aligned"),
+                }
+            }
+            Ok(())
+        }
         Some("hero-lives") => {
             // Real hero (and siege machine) deploy and death times from the
             // army-bar health bars, every attack: --video V --actions A

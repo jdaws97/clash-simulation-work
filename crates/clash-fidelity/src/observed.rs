@@ -219,7 +219,12 @@ fn one(
                 })
             })),
         ),
-        ("auto_ability_on_ko", Json::Bool(false)),
+        // Off by default: only observed ability times fire. `--auto-abilities` lets
+        // a hero use its ability when knocked out (diagnostic of ability timing).
+        (
+            "auto_ability_on_ko",
+            Json::Bool(args.flag("--auto-abilities")),
+        ),
         ("observed", Json::Bool(true)),
     ]);
     for key in [

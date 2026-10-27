@@ -57,6 +57,7 @@ impl Arguments {
             "--techniques",
             "--refit",
             "--full-scout",
+            "--auto-abilities",
         ];
         let valued = [
             "--video",

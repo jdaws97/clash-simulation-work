@@ -378,3 +378,61 @@ heroes (the Warden dead at a median 31 s instead of 131 s) and attack 6's map
 holds: first the Warden's path, targeting and Eternal Tome use against the
 real attack-6 frames, then the burst from Firespitter, Inferno and Super
 Wizard Tower on the hero group.
+
+### Where the 50 points go (2026-10-27)
+
+Sensitivity runs over all 18 attacks (`local/scratch-vs/vrunset.ps1`,
+`vcapvar.ps1`, `vlayvar.ps1`; `--levels engine --strength raw`, 6 seeds;
+mean simulated final, real mean 98.6):
+
+| Variant | Mean MAE | Mean final | Median Warden life |
+|---|---|---|---|
+| pipeline replays | 18.3 | 49.9 | 31 s |
+| + heroes use their ability when knocked out (`--auto-abilities`) | 15.0 | 61.3 | 35 s |
+| + no defending heroes | 13.2 | 67.5 | 45 s |
+| auto abilities, defenses at TH16 caps | 13.6 | 66.7 | 42 s |
+| auto abilities, TH15 caps | 12.5 | 70.5 | 35 s |
+| auto abilities, TH14 caps | 11.5 | 74.5 | 35 s |
+
+`--auto-abilities` (new flag on `fidelity observed`) lets the engine fire a
+hero's ability at knock-out; the default stays off. On the exact Maroon replay
+it changes nothing.
+
+**Hand-checked ledger, attack 6.** The army bar is crisp: strips every 2 s
+(`local/scratch-vs/vledger.sh`) give every card's count over time, and
+`clash-vision locate` (new) turns a frame pixel into a base tile (Town Hall
+check: 1 tile off). Against the bar, the pipeline replay missed one Super
+Minion at 2 s, two of five Healers (14-18 s), the Ice Block (33.5 s, cast on
+the Warden and his Healers, frame-confirmed), one of five Earthquakes, one
+Rocket Balloon, two Headhunters, two Wall Breakers and a Super Minion, and had
+the Clan Castle Rage at 31.8 s instead of ~59 s and a Super Minion at 91 s
+instead of ~99 s. The ledger replay (`local/scratch-vs/vledger6.ps1`,
+`local/vision/ledger/`), with `--auto-abilities`:
+
+| Defense levels | Curve MAE | Final % per seed | Sim Warden (seed row) |
+|---|---|---|---|
+| TH18 caps | 5.4 | 74 82 95 84 99 99 | dies at 57 s |
+| TH16 caps | 3.9 | 100 100 100 84 100 100 | dies at 92 s |
+| TH15 caps | 4.7 | 100 100 100 81 100 100 | alive |
+
+Pipeline replay on the same attack: MAE 10.6, finals ~69. With complete inputs
+and human-like ability use the engine reproduces this attack within ~5 points;
+the 50-point gap is mostly missing inputs, not engine physics. Caveats: one
+attack; hero equipment is still the fallback loadout; the later Headhunter,
+Wall Breaker and Super Minion positions are guesses.
+
+Other frame observations (attack 6):
+- Defending heroes stand at their banners with level badges 80, 80, 89 and
+  65; the layout assumes TH18 caps (110, 110, 85, 55). Defending Clan Castle
+  troops are present (a level-12 Dragon at 11 s); the layout assumes empty.
+  So the defense is weaker than assumed in heroes and stronger in the CC.
+- The falls extractor's earliest times are occlusion errors near fights: the
+  Clan Castle "fell" at 7.5 s but its label is visible at 25 s.
+- A Siege Barracks card turns teal with a release arrow after deploying; that
+  is not an unused card (frame 954 shows it landing at 6.75 s).
+- The real Warden was raged and alive at (38, 28) at 59 s, the spot where the
+  pipeline-replay sim Warden died at 44 s.
+
+Next: read the army bar automatically for all 18 attacks (counts per card
+every 0.5 s → complete deploy and spell times; hero cards → ability times),
+then the defending hero levels from their badges.
