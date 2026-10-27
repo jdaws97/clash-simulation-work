@@ -16,9 +16,9 @@ detector.
 
 - `vision/` is a separate Cargo workspace with its own lockfile, so the
   simulator workspace keeps zero external dependencies and its offline gate.
-- Rust only, using [Burn](https://burn.dev): the `wgpu` backend trains on the
-  local RTX 4090 natively on Windows (DirectX 12 / Vulkan, no CUDA install);
-  the `ndarray` backend runs tests and inference on CPU.
+- Rust only, using [Burn](https://burn.dev) 0.22.1: the CUDA backend trains and
+  runs on the local RTX 4090 inside WSL (CUDA 12.6); the `flex` backend runs
+  tests on CPU.
 - Models are small CenterNet-style detectors: a convolutional backbone that
   outputs a heatmap per class plus offset and size. Simple to train and fast
   enough for video.
@@ -40,8 +40,10 @@ detector.
 | V4 | Hero card-state classifier -> hero deploy and ability times | >=90% recall, <=0.3 s on hand-labelled attacks |
 | V5 | Export observed-replay JSON per attack; run `clash fidelity observed` | Real vs simulated curves for every processed attack, with quality flags |
 
-Building levels: Town Hall level is detected; other levels default to the TH
-cap, with per-type level classes added only where the data supports them.
+Building levels come from per-level sprite matching (ClashKing renders of every
+level of every building). The Town Hall is inferred from those levels: the
+lowest hall whose caps (`clash dataimport account caps --th N`) allow 90% of the
+confident matches. Matching then repeats within that hall's caps.
 Hidden traps and Clan Castle contents stay declared assumptions.
 
 ## Data rules
@@ -50,3 +52,36 @@ Videos are downloaded one session at a time and deleted right after
 extraction. Frames used for labels are kept only as small crops or labelled
 JSON under ignored `local/`. Hand-labelled validation sets are frozen before
 any model is evaluated on them.
+
+## Results (2026-10-26)
+
+Detector (`clash-vision train`): CenterNet-style, 44 classes, trained on
+random crops of the 12 training screenshots (rb10 and t18d held out). det-v3
+adds copy-paste synthesis: sprites of every level pasted on real crops.
+
+Held-out screenshots, 36 px per tile, threshold 0.3:
+
+| Model | Defenses recall | Defenses precision | Other recall | Walls recall |
+|---|---|---|---|---|
+| det-v2 (corrected labels) | 0.77 | 0.58 | 0.85 | 0.93 |
+| det-v3 (+ sprite synthesis) | 0.79 | 0.59 | 0.89 | 0.92 |
+
+Real video frames (`clash-vision gold-eval`): 115 buildings on 3 keyframes
+(Patman2013, two full-base scouting views from other channels), labelled by
+sprite-assisted review (`clash-vision assist`). Gold frames are incomplete, so
+only recall and class accuracy are exact. Gold candidates were seeded partly by
+det-v2, which favours det-v2.
+
+| Model | Threshold | Found within 1 tile | Class correct (of found) |
+|---|---|---|---|
+| det-v2 | 0.3 | 0.78 | 0.98 |
+| det-v3 | 0.3 | 0.85 | 0.99 |
+| det-v3 | 0.2 | 0.91 | 0.98 |
+
+Town Hall inference from building levels: 14/14 correct on the labelled
+screenshots (10 TH16, 4 TH18). Only TH16 and TH18 are tested so far, and the
+sprite anchors were calibrated on these screenshots.
+
+Known gaps: the HUD mask is fitted to Patman's layout (other channels' buttons
+and banners get matched); the isometric lattice check is too weak to reject
+false matches; frames zoomed out below ~12 px per tile are not handled.

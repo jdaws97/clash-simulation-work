@@ -78,29 +78,50 @@ fn score_at(image: &Image, bank: &Bank, entry: usize, scale: f64, cx: f64, cy: f
     cov / (va * vb).sqrt().max(1e-9)
 }
 
-/// Best sprite near (x, y): every class, its top `levels` levels, centre within
-/// `radius` tiles, frame scale `tile_px` (screen px per tile edge).
+/// Which sprite levels a search tries: the top `top` levels of each class that
+/// the Town Hall caps allow (every level when no caps are known).
+pub struct Levels {
+    pub top: usize,
+    pub caps: Option<std::collections::BTreeMap<usize, u32>>,
+}
+
+impl Levels {
+    pub fn top(top: usize) -> Self {
+        Self { top, caps: None }
+    }
+
+    fn allows(&self, class: usize, level: u32) -> bool {
+        self.caps
+            .as_ref()
+            .is_none_or(|caps| caps.get(&class).is_some_and(|&cap| level <= cap))
+    }
+}
+
+/// Best sprite near (x, y): every class at the levels `limits` allows, centre
+/// within `radius` tiles, frame scale `tile_px` (screen px per tile edge).
 pub fn best_match(
     image: &Image,
     bank: &Bank,
     x: f64,
     y: f64,
     tile_px: f64,
-    levels: usize,
     radius: f64,
+    limits: &Levels,
 ) -> Option<Match> {
     let scale = tile_px / bank.px_per_tile;
     // Entries per class, highest levels first.
     let mut by_class: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
     for (i, e) in bank.entries.iter().enumerate() {
-        by_class.entry(e.class).or_default().push(i);
+        if limits.allows(e.class, e.level) {
+            by_class.entry(e.class).or_default().push(i);
+        }
     }
     let mut best: Option<Match> = None;
     let mut class_best: std::collections::BTreeMap<usize, f64> = Default::default();
     let step = (tile_px * 0.12).max(1.0);
     for (class, mut entries) in by_class {
         entries.sort_by_key(|&i| std::cmp::Reverse(bank.entries[i].level));
-        for &entry in entries.iter().take(levels) {
+        for &entry in entries.iter().take(limits.top) {
             let mut dy = -radius * tile_px;
             while dy <= radius * tile_px {
                 let mut dx = -radius * tile_px;
@@ -137,14 +158,68 @@ pub fn best_match(
     Some(best)
 }
 
+/// Town Hall `th` level caps by class, from `clash dataimport account caps`
+/// output (`dir/th{N}.json`, `levels` keyed by building key).
+pub fn load_caps(
+    dir: &std::path::Path,
+    th: u32,
+    classes: &[String],
+) -> Result<std::collections::BTreeMap<usize, u32>, String> {
+    let caps = crate::overlay::read_json(&dir.join(format!("th{th}.json")))?;
+    let levels = caps["levels"].as_object().ok_or("caps without levels")?;
+    Ok(classes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, key)| Some((i, levels.get(key)?.as_f64()? as u32)))
+        .collect())
+}
+
+/// The lowest Town Hall whose caps allow at least 90% of the confident matches
+/// (score >= 0.6): building levels read from the art bound the hall from below,
+/// whatever the Town Hall itself looks like (skins, name tag over it).
+pub fn infer_th(
+    bank: &Bank,
+    matches: &[Match],
+    caps_dir: &std::path::Path,
+    classes: &[String],
+) -> Result<Option<u32>, String> {
+    let anchors: Vec<&Match> = matches.iter().filter(|m| m.score >= 0.6).collect();
+    if anchors.len() < 5 {
+        return Ok(None);
+    }
+    let allowed = anchors.len() / 10;
+    for th in 1..=18 {
+        let caps = load_caps(caps_dir, th, classes)?;
+        let over: Vec<String> = anchors
+            .iter()
+            .filter(|m| {
+                let e = &bank.entries[m.entry];
+                caps.get(&e.class).is_none_or(|&cap| e.level > cap)
+            })
+            .map(|m| {
+                let e = &bank.entries[m.entry];
+                format!("{} L{}", classes[e.class], e.level)
+            })
+            .collect();
+        if over.len() <= allowed {
+            println!(
+                "Town Hall {th} inferred from {} confident matches (over its caps: {over:?})",
+                anchors.len()
+            );
+            return Ok(Some(th));
+        }
+    }
+    Ok(None)
+}
+
 /// `best_match` for every seed, spread over all cores.
 pub fn match_all(
     image: &Image,
     bank: &Bank,
     seeds: &[(f64, f64)],
     tile_px: f64,
-    levels: usize,
     radius: f64,
+    limits: &Levels,
 ) -> Vec<Match> {
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let chunk = seeds.len().div_ceil(threads).max(1);
@@ -154,7 +229,7 @@ pub fn match_all(
             .map(|part| {
                 scope.spawn(move || {
                     part.iter()
-                        .filter_map(|p| best_match(image, bank, p.0, p.1, tile_px, levels, radius))
+                        .filter_map(|p| best_match(image, bank, p.0, p.1, tile_px, radius, limits))
                         .collect::<Vec<_>>()
                 })
             })

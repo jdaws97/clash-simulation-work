@@ -348,7 +348,15 @@ fn run(args: &[String]) -> Result<(), String> {
                         let mean = probe
                             .iter()
                             .filter_map(|p| {
-                                assist::best_match(&image, &bank, p.0, p.1, tile_px, 2, 0.3)
+                                assist::best_match(
+                                    &image,
+                                    &bank,
+                                    p.0,
+                                    p.1,
+                                    tile_px,
+                                    0.3,
+                                    &assist::Levels::top(2),
+                                )
                             })
                             .map(|m| m.score)
                             .sum::<f64>()
@@ -375,7 +383,14 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(spacing) = optional(args, "--dense") {
                 let spacing: f64 = spacing.parse().map_err(|e| format!("--dense: {e}"))?;
                 let grid = assist::grid_seeds(image.width, image.height, tile_px, spacing);
-                let coarse = assist::match_all(&image, &bank, &grid, tile_px, 1, spacing / 2.0);
+                let coarse = assist::match_all(
+                    &image,
+                    &bank,
+                    &grid,
+                    tile_px,
+                    spacing / 2.0,
+                    &assist::Levels::top(1),
+                );
                 let peaks = assist::suppress(coarse, 0.4, tile_px * 1.2);
                 println!(
                     "dense scan: {} grid seeds, {} peaks",
@@ -384,7 +399,29 @@ fn run(args: &[String]) -> Result<(), String> {
                 );
                 seeds.extend(peaks.iter().map(|m| (m.x, m.y)));
             }
-            let matches = assist::match_all(&image, &bank, &seeds, tile_px, 3, 0.4);
+            // Pass 1 tries every level of every class. The levels it reads bound
+            // the Town Hall from below (a building above a hall's cap cannot be
+            // there); pass 2 re-matches within that hall's caps, so impossible
+            // levels and buildings stop competing.
+            let mut limits = assist::Levels {
+                top: usize::MAX,
+                caps: None,
+            };
+            let mut matches = assist::match_all(&image, &bank, &seeds, tile_px, 0.4, &limits);
+            let th = match (optional(args, "--th"), optional(args, "--caps")) {
+                (Some(t), _) => Some(t.parse::<u32>().map_err(|e| format!("--th: {e}"))?),
+                (None, Some(dir)) => {
+                    assist::infer_th(&bank, &matches, std::path::Path::new(dir), &classes)?
+                }
+                (None, None) => None,
+            };
+            if let (Some(th), Some(dir)) = (th, optional(args, "--caps")) {
+                println!("Town Hall {th}: matching within its level caps");
+                limits.caps = Some(assist::load_caps(std::path::Path::new(dir), th, &classes)?);
+                matches = assist::match_all(&image, &bank, &seeds, tile_px, 0.4, &limits);
+            } else {
+                println!("Town Hall unknown: no level caps applied");
+            }
             let min_score: f64 = optional(args, "--min-score")
                 .unwrap_or("-1")
                 .parse()
