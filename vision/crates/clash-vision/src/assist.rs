@@ -241,15 +241,21 @@ pub fn match_all(
     })
 }
 
-/// Seeds on a square grid every `spacing` tiles, outside the HUD.
-pub fn grid_seeds(width: usize, height: usize, tile_px: f64, spacing: f64) -> Vec<(f64, f64)> {
+/// Seeds on a square grid every `spacing` tiles, outside the screen overlay.
+pub fn grid_seeds(
+    width: usize,
+    height: usize,
+    tile_px: f64,
+    spacing: f64,
+    mask: Option<&image::GrayImage>,
+) -> Vec<(f64, f64)> {
     let step = spacing * tile_px;
     let mut seeds = Vec::new();
     let mut y = step / 2.0;
     while y < height as f64 {
         let mut x = step / 2.0;
         while x < width as f64 {
-            if !crate::candidates::in_hud(x, y, width, height) {
+            if !crate::hud::excluded(mask, x, y, width, height) {
                 seeds.push((x, y));
             }
             x += step;

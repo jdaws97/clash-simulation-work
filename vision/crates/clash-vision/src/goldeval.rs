@@ -33,6 +33,7 @@ pub fn evaluate(
         let rgb = image::open(&local)
             .map_err(|e| format!("{local}: {e}"))?
             .to_rgb8();
+        let mask = crate::hud::load_for(Path::new(&local));
         let tile_px = gold["tile_px"].as_f64().ok_or("gold without tile_px")?;
         let image = Image {
             name: local.clone(),
@@ -49,7 +50,7 @@ pub fn evaluate(
                 .into_iter()
                 .filter(|d| {
                     Some(d.class) != wall
-                        && !crate::candidates::in_hud(d.x, d.y, image.width, image.height)
+                        && !crate::hud::excluded(mask.as_ref(), d.x, d.y, image.width, image.height)
                 })
                 .collect();
         let buildings = gold["buildings"]

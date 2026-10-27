@@ -7,6 +7,7 @@ mod detect;
 mod gallery;
 mod geometry;
 mod goldeval;
+mod hud;
 mod labels;
 mod model;
 mod overlay;
@@ -325,7 +326,12 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             // Detector candidates at a mid-range zoom; positions are only seeds for
             // the sprite search, which also estimates the true frame scale.
-            let mut candidates = candidates::points(&model, &classes, &image, 22.0, 0.2);
+            let mask = hud::load_for(&path);
+            if mask.is_some() {
+                println!("using the video's overlay mask");
+            }
+            let mut candidates =
+                candidates::points(&model, &classes, &image, 22.0, 0.2, mask.as_ref());
             // Manual seeds for buildings the detector missed: "x,y x,y ...".
             if let Some(points) = optional(args, "--points") {
                 for pair in points.split_whitespace() {
@@ -382,7 +388,8 @@ fn run(args: &[String]) -> Result<(), String> {
             // finds buildings the detector missed; its peaks become extra seeds.
             if let Some(spacing) = optional(args, "--dense") {
                 let spacing: f64 = spacing.parse().map_err(|e| format!("--dense: {e}"))?;
-                let grid = assist::grid_seeds(image.width, image.height, tile_px, spacing);
+                let grid =
+                    assist::grid_seeds(image.width, image.height, tile_px, spacing, mask.as_ref());
                 let coarse = assist::match_all(
                     &image,
                     &bank,
@@ -486,6 +493,40 @@ fn run(args: &[String]) -> Result<(), String> {
             let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
             let written = gallery::sheets(&dataset, &flag(args, "--out")?)?;
             println!("{written} class sheets");
+            Ok(())
+        }
+        Some("hud-mask") => {
+            // Overlay mask for one video from its attack keyframes:
+            // --frames DIR [--max-std S] [--grow PX]; writes DIR/hud-mask.png.
+            let dir = flag(args, "--frames")?;
+            let mut frames: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|p| p.to_string_lossy().ends_with("-keyframe.jpg"))
+                .collect();
+            frames.sort();
+            let number = |name: &str, default: &str| {
+                optional(args, name)
+                    .unwrap_or(default)
+                    .parse::<f64>()
+                    .map_err(|e| format!("{name}: {e}"))
+            };
+            let mask = hud::build(
+                &frames,
+                number("--max-std", "6")?,
+                number("--grow", "4")? as u32,
+            )?;
+            let covered = mask.pixels().filter(|p| p[0] > 0).count() as f64
+                / (mask.width() * mask.height()) as f64;
+            let out = dir.join(hud::MASK_FILE);
+            mask.save(&out)
+                .map_err(|e| format!("{}: {e}", out.display()))?;
+            println!(
+                "{} frames, overlay covers {:.1}% -> {}",
+                frames.len(),
+                covered * 100.0,
+                out.display()
+            );
             Ok(())
         }
         Some("gold-eval") => {

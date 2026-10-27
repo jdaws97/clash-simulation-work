@@ -257,19 +257,23 @@ pub fn write_sheets(
 }
 
 /// Class-agnostic building points (x, y, score) in a frame, strongest first:
-/// detector peaks outside the HUD, walls excluded, merged within 1.2 tiles.
+/// detector peaks outside the screen overlay, walls excluded, merged within 1.2 tiles.
 pub fn points(
     model: &Detector,
     classes: &[String],
     image: &Image,
     tile_px: f64,
     threshold: f32,
+    mask: Option<&image::GrayImage>,
 ) -> Vec<(f64, f64, f32)> {
     let wall = classes.iter().position(|c| c == "wall");
     let found = detect::run(model, image, classes.len(), 36.0 / tile_px, threshold);
     let mut order: Vec<&detect::Detection> = found
         .iter()
-        .filter(|d| Some(d.class) != wall && !in_hud(d.x, d.y, image.width, image.height))
+        .filter(|d| {
+            Some(d.class) != wall
+                && !crate::hud::excluded(mask, d.x, d.y, image.width, image.height)
+        })
         .collect();
     order.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<(f64, f64, f32)> = Vec::new();
