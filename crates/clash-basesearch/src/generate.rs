@@ -24,10 +24,12 @@ pub enum Style {
     Cram,
     Onion,
     Scatter,
+    Compartment,
+    Design,
 }
 
 impl Style {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Grid,
         Self::Offset,
         Self::Rings,
@@ -37,6 +39,8 @@ impl Style {
         Self::Cram,
         Self::Onion,
         Self::Scatter,
+        Self::Compartment,
+        Self::Design,
     ];
 }
 
@@ -158,6 +162,33 @@ fn wall_plan(style: Style, rng: &mut ProposalRng) -> Vec<Tile> {
                 }
             }
         }
+        Style::Design => {}
+        Style::Compartment => {
+            // Four bands in each direction, with 5..8 free tiles per cell.
+            // The fixed seam at 19 keeps the central TH footprint intact;
+            // the final column also accommodates the mid-zone TH at x=30.
+            let axes = std::array::from_fn::<_, 2, _>(|_| {
+                let first = 6 + rng.index(2) as i32;
+                let last_seam = 27 + rng.index(2) as i32;
+                [
+                    first,
+                    first + 6,
+                    19,
+                    last_seam,
+                    last_seam + 8 + rng.index(2) as i32,
+                ]
+            });
+            for x in axes[0] {
+                for y in axes[1][0]..=axes[1][4] {
+                    walls.insert((x, y));
+                }
+            }
+            for y in axes[1] {
+                for x in axes[0][0]..=axes[0][4] {
+                    walls.insert((x, y));
+                }
+            }
+        }
     }
     if style == Style::Offset {
         walls.into_iter().map(|(x, y)| (x + 3, y - 2)).collect()
@@ -251,6 +282,18 @@ pub fn generate(
     let mut rng = ProposalRng::new(seed);
     let mut draft = parent.layout().clone();
     let target = zone.target(&mut rng);
+    if style == Style::Design {
+        return crate::design::design(context, parent, seed);
+    }
+    if style == Style::Compartment {
+        let mut compartment_rng = rng.clone();
+        match generate_compartment(context, parent, zone, seed, target, &mut compartment_rng) {
+            // Partial owned inventories may have only a handful of walls.
+            // Retain bounded packing when they cannot support a closed network.
+            Err(Rejection::NotApplicable(_)) => {}
+            result => return result,
+        }
+    }
     let mut plan = wall_plan(style, &mut rng);
     // Leave the TH footprint and its immediate ring free in every zone.
     plan.retain(|&(x, y)| {
@@ -333,4 +376,608 @@ pub fn generate(
         seed,
         RepairLimits::default(),
     )
+}
+
+fn compartment_core(key: &str) -> bool {
+    matches!(
+        key,
+        "inferno" | "scatter" | "mono" | "eagle" | "xbow" | "swt" | "firespitter" | "revenge"
+    )
+}
+
+fn rotate_compartment(mut position: Tile, footprint: i32, turns: usize) -> Tile {
+    for _ in 0..turns {
+        position = (44 - footprint - position.1, position.0);
+    }
+    position
+}
+
+// Doubled centres preserve half-tile footprints without floating-point choices.
+fn compartment_center(position: Tile, footprint: i32) -> Tile {
+    (2 * position.0 + footprint, 2 * position.1 + footprint)
+}
+
+const COMPARTMENT_WALL: usize = usize::MAX;
+
+/// Label wall-only, four-connected regions. Buildings never obstruct this fill.
+/// Zero denotes only the border-connected exterior.
+fn compartment_regions(walls: &[Tile]) -> ([usize; 44 * 44], usize) {
+    const UNVISITED: usize = usize::MAX - 1;
+    let mut regions = [UNVISITED; 44 * 44];
+    for &(x, y) in walls {
+        regions[(y * 44 + x) as usize] = COMPARTMENT_WALL;
+    }
+    let mut next_region = 1;
+    for start in 0..regions.len() {
+        if regions[start] != UNVISITED {
+            continue;
+        }
+        let mut tiles = vec![start];
+        regions[start] = next_region;
+        let mut cursor = 0;
+        let mut border = false;
+        while cursor < tiles.len() {
+            let index = tiles[cursor];
+            cursor += 1;
+            let x = (index % 44) as i32;
+            let y = (index / 44) as i32;
+            border |= x == 0 || y == 0 || x == 43 || y == 43;
+            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if !(0..44).contains(&nx) || !(0..44).contains(&ny) {
+                    continue;
+                }
+                let neighbor = (ny * 44 + nx) as usize;
+                if regions[neighbor] == UNVISITED {
+                    regions[neighbor] = next_region;
+                    tiles.push(neighbor);
+                }
+            }
+        }
+        if border {
+            for index in tiles {
+                regions[index] = 0;
+            }
+        } else {
+            next_region += 1;
+        }
+    }
+    (regions, next_region)
+}
+
+fn compartment_walls(
+    target: Tile,
+    count: usize,
+    turns: usize,
+    rng: &mut ProposalRng,
+) -> Result<Vec<Tile>, Rejection> {
+    let mut walls: BTreeSet<_> = wall_plan(Style::Compartment, rng).into_iter().collect();
+    let left = walls.iter().map(|p| p.0).min().unwrap();
+    let right = walls.iter().map(|p| p.0).max().unwrap();
+    let top = walls.iter().map(|p| p.1).min().unwrap();
+    let bottom = walls.iter().map(|p| p.1).max().unwrap();
+    if target.0 == 38 || target.1 == 38 || target.0 == 2 || target.1 == 2 {
+        // Keep the main defensive network central; attach a seventeenth room
+        // for an edge TH rather than translating the entire base to the edge.
+        for x in right..=42 {
+            walls.insert((x, 19));
+            walls.insert((x, 26));
+        }
+        for y in 19..=26 {
+            walls.insert((42, y));
+        }
+    }
+    if walls.len() > count {
+        return Err(Rejection::NotApplicable(
+            "not enough owned walls for the compartment network".to_owned(),
+        ));
+    }
+    let (regions, _) = compartment_regions(&walls.iter().copied().collect::<Vec<_>>());
+    let mut ring = Vec::new();
+    for x in left - 1..=right + 1 {
+        ring.push((x, top - 1));
+    }
+    for y in top..=bottom + 1 {
+        ring.push((right + 1, y));
+    }
+    for x in (left - 1..=right).rev() {
+        ring.push((x, bottom + 1));
+    }
+    for y in (top..=bottom).rev() {
+        ring.push((left - 1, y));
+    }
+    let start = rng.index(ring.len());
+    for offset in 0..ring.len() {
+        if walls.len() == count {
+            break;
+        }
+        let p = ring[(start + offset) % ring.len()];
+        if regions[(p.1 * 44 + p.0) as usize] == 0 {
+            walls.insert(p);
+        }
+    }
+    if walls.len() != count {
+        return Err(Rejection::NotApplicable(
+            "owned walls exceed the compartment outer ring".to_owned(),
+        ));
+    }
+    Ok(walls
+        .into_iter()
+        .map(|p| rotate_compartment(p, 1, turns))
+        .collect())
+}
+
+struct CompartmentBoard {
+    board: Board,
+    regions: [usize; 44 * 44],
+    loads: Vec<usize>,
+}
+
+impl CompartmentBoard {
+    fn new(walls: &[Tile]) -> Self {
+        let (regions, count) = compartment_regions(walls);
+        let mut board = Board::new();
+        for &p in walls {
+            board.take(p, 1);
+        }
+        Self {
+            board,
+            regions,
+            loads: vec![0; count],
+        }
+    }
+
+    fn region(&self, position: Tile, footprint: i32) -> usize {
+        let center = (position.0 + footprint / 2, position.1 + footprint / 2);
+        self.regions[(center.1 * 44 + center.0) as usize]
+    }
+
+    fn place(
+        &mut self,
+        footprint: i32,
+        aim: Tile,
+        enclosed: bool,
+        allowed: impl Fn(Tile) -> bool,
+    ) -> Result<Tile, Rejection> {
+        let position = (0..=44 - footprint)
+            .flat_map(|y| (0..=44 - footprint).map(move |x| (x, y)))
+            .filter(|&p| {
+                self.board.fits(p, footprint)
+                    && (self.region(p, footprint) != 0) == enclosed
+                    && allowed(p)
+            })
+            .min_by_key(|&p| {
+                let load = self.loads[self.region(p, footprint)];
+                (load, distance(p, aim), p.1, p.0)
+            })
+            .ok_or(Rejection::RepairBudget)?;
+        self.board.take(position, footprint);
+        if enclosed {
+            let region = self.region(position, footprint);
+            self.loads[region] += 1;
+        }
+        Ok(position)
+    }
+}
+
+fn compartment_air_spacing(candidate: Tile, centers: &[Tile]) -> bool {
+    if centers.iter().any(|&p| distance(candidate, p) < 18 * 18) {
+        return false;
+    }
+    for (i, &a) in centers.iter().enumerate() {
+        for &b in &centers[..i] {
+            let cross = (b.0 - a.0) as i64 * (candidate.1 - a.1) as i64
+                - (b.1 - a.1) as i64 * (candidate.0 - a.0) as i64;
+            // Every altitude of the triangle must exceed 1.5 tiles, including
+            // distances from earlier ADs to lines through the new placement.
+            let longest = distance(a, b)
+                .max(distance(a, candidate))
+                .max(distance(b, candidate));
+            if cross * cross <= 9 * longest {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn generate_compartment(
+    context: &Context,
+    parent: &AdmittedLayout,
+    zone: TownHallZone,
+    seed: u64,
+    target: Tile,
+    rng: &mut ProposalRng,
+) -> Result<Proposal, Rejection> {
+    let turns = if target.0 < 20 {
+        2
+    } else if target.1 < 20 {
+        3
+    } else if target.1 > 20 {
+        1
+    } else {
+        0
+    };
+    let mut draft = parent.layout().clone();
+    let walls = compartment_walls(target, draft.walls.len(), turns, rng)?;
+    let mut board = CompartmentBoard::new(&walls);
+    for (wall, position) in draft.walls.iter_mut().zip(walls) {
+        wall.position = position;
+    }
+
+    // Put camps and non-storage economy/army buildings outside first. Keep
+    // storages as compartment fillers, and mix ordinary defenses into the ring.
+    let mut outer_order: Vec<_> = draft
+        .buildings
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.key != "th" && b.key != "ad" && !compartment_core(&b.key))
+        .map(|(i, b)| {
+            let priority = if b.key == "camp" {
+                0
+            } else if matches!(b.key.as_str(), "gs" | "es" | "ds") {
+                3
+            } else if role(&b.key) == 120 || b.key == "crafting" {
+                1
+            } else {
+                2
+            };
+            (priority, rng.next_u64(), i)
+        })
+        .collect();
+    outer_order.sort_unstable();
+    let mut outside = vec![false; draft.buildings.len()];
+    for &(_, _, i) in outer_order.iter().take(55 + rng.index(11)) {
+        outside[i] = true;
+    }
+    let mut order: Vec<_> = (0..draft.buildings.len()).collect();
+    order.sort_by_key(|&i| {
+        let b = &draft.buildings[i];
+        let group = if b.key == "th" {
+            0
+        } else if b.key == "ad" {
+            1
+        } else if compartment_core(&b.key) {
+            2
+        } else if !outside[i] {
+            3
+        } else {
+            4
+        };
+        (
+            group,
+            std::cmp::Reverse(size(context, &b.key, false).unwrap_or(0)),
+            role(&b.key),
+            i,
+        )
+    });
+
+    let mut air_centers = Vec::new();
+    let mut camps = 0;
+    for i in order {
+        let b = &mut draft.buildings[i];
+        let footprint = size(context, &b.key, false)?;
+        b.position = if b.key == "th" {
+            board.place(footprint, target, true, |p| p == target)?
+        } else if b.key == "ad" {
+            let anchors = [(14, 8), (31, 14), (25, 31), (8, 25)];
+            let anchor = anchors[air_centers.len() % anchors.len()];
+            let aim = (
+                anchor.0 + rng.index(3) as i32 - 1,
+                anchor.1 + rng.index(3) as i32 - 1,
+            );
+            let position = board.place(
+                footprint,
+                rotate_compartment(aim, footprint, turns),
+                true,
+                |p| compartment_air_spacing(compartment_center(p, footprint), &air_centers),
+            )?;
+            air_centers.push(compartment_center(position, footprint));
+            position
+        } else if compartment_core(&b.key) {
+            let anchors = [
+                (11, 20),
+                (29, 20),
+                (20, 11),
+                (20, 29),
+                (13, 13),
+                (27, 13),
+                (27, 27),
+                (13, 27),
+            ];
+            let aim = anchors[rng.index(anchors.len())];
+            board.place(footprint, aim, true, |p| {
+                distance(compartment_center(p, footprint), (44, 44)) <= 28 * 28
+            })?
+        } else if outside[i] {
+            let edge = 43 - footprint;
+            let aim = if b.key == "camp" && camps < 4 {
+                let corner = [(1, 1), (edge, 1), (edge, edge), (1, edge)][camps];
+                camps += 1;
+                corner
+            } else {
+                let along = 1 + rng.index(edge as usize) as i32;
+                match rng.index(4) {
+                    0 => (along, 1),
+                    1 => (edge, along),
+                    2 => (along, edge),
+                    _ => (1, along),
+                }
+            };
+            board.place(footprint, aim, false, |_| true)?
+        } else {
+            let aim = (8 + rng.index(27) as i32, 8 + rng.index(27) as i32);
+            board.place(footprint, aim, true, |_| true)?
+        };
+        if b.key == "firespitter" {
+            b.mode = Some(if b.position.0 < target.0 {
+                Mode::W
+            } else if b.position.0 > target.0 {
+                Mode::E
+            } else if b.position.1 < target.1 {
+                Mode::N
+            } else {
+                Mode::S
+            });
+        }
+    }
+    let mut budget = 2_000_000;
+    for trap in &mut draft.traps {
+        let aim = (8 + rng.index(27) as i32, 8 + rng.index(27) as i32);
+        trap.position = board
+            .board
+            .near(aim, size(context, &trap.key, true)?, &mut budget)?;
+    }
+    finish(
+        context,
+        parent,
+        draft,
+        &format!("generate/Compartment/{zone:?}"),
+        seed,
+        RepairLimits::default(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::{Arc, OnceLock};
+
+    use super::*;
+    use crate::layout::BaseRules;
+
+    fn context() -> &'static Context {
+        static CONTEXT: OnceLock<Context> = OnceLock::new();
+        CONTEXT.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            Context {
+                rules: Arc::new(
+                    BaseRules::load(&root.join("data/generated/base_rules.json")).unwrap(),
+                ),
+                catalog: Arc::new(
+                    crate::catalog::Catalog::load(&root.join("data/generated/catalog.json"))
+                        .unwrap(),
+                ),
+            }
+        })
+    }
+
+    // Deliberately measure the admitted wall set independently of the packing
+    // board. Buildings are non-wall tiles, including their entire footprints.
+    fn measure_regions(layout: &Layout) -> (Vec<Vec<Tile>>, [usize; 44 * 44]) {
+        let walls: BTreeSet<_> = layout.walls.iter().map(|w| w.position).collect();
+        let mut visited = BTreeSet::new();
+        let mut compartments = Vec::new();
+        let mut labels = [usize::MAX; 44 * 44];
+        for y in 0..44 {
+            for x in 0..44 {
+                let start = (x, y);
+                if walls.contains(&start) || !visited.insert(start) {
+                    continue;
+                }
+                let mut pending = vec![start];
+                let mut component = Vec::new();
+                let mut border = false;
+                while let Some(p) = pending.pop() {
+                    component.push(p);
+                    border |= p.0 == 0 || p.0 == 43 || p.1 == 0 || p.1 == 43;
+                    for q in [
+                        (p.0 - 1, p.1),
+                        (p.0 + 1, p.1),
+                        (p.0, p.1 - 1),
+                        (p.0, p.1 + 1),
+                    ] {
+                        if (0..44).contains(&q.0)
+                            && (0..44).contains(&q.1)
+                            && !walls.contains(&q)
+                            && visited.insert(q)
+                        {
+                            pending.push(q);
+                        }
+                    }
+                }
+                if border {
+                    for (px, py) in component {
+                        labels[(py * 44 + px) as usize] = 0;
+                    }
+                } else if component.len() >= 4 {
+                    compartments.push(component);
+                    for &(px, py) in compartments.last().unwrap() {
+                        labels[(py * 44 + px) as usize] = compartments.len();
+                    }
+                }
+            }
+        }
+        (compartments, labels)
+    }
+
+    fn measure_layout(context: &Context, layout: &Layout, target: Tile) -> [f64; 6] {
+        let (compartments, labels) = measure_regions(layout);
+        assert!((10..=18).contains(&compartments.len()));
+        assert_eq!(
+            layout.walls.len(),
+            context.rules.town_halls[&layout.town_hall].walls
+        );
+        let unique_walls: BTreeSet<_> = layout.walls.iter().map(|w| w.position).collect();
+        assert_eq!(unique_walls.len(), layout.walls.len());
+
+        let mut radius = 0.0_f64;
+        let mut outside = 0;
+        let mut core_radii = Vec::new();
+        let mut air = Vec::new();
+        let mut economy_inside = 0;
+        let mut economy_outside = 0;
+        for b in &layout.buildings {
+            let footprint = size(context, &b.key, false).unwrap();
+            let center = (
+                b.position.0 as f64 + footprint as f64 / 2.0,
+                b.position.1 as f64 + footprint as f64 / 2.0,
+            );
+            let center_tile = (center.0.floor() as usize, center.1.floor() as usize);
+            let label = labels[center_tile.1 * 44 + center_tile.0];
+            let enclosed = (1..=compartments.len()).contains(&label);
+            let exterior = label == 0;
+            let r = (center.0 - 22.0).hypot(center.1 - 22.0);
+            radius = radius.max(r);
+            outside += usize::from(exterior);
+            if b.key == "th" {
+                assert_eq!(b.position, target);
+                assert!(enclosed, "Town Hall is outside the walls");
+            }
+            if matches!(
+                b.key.as_str(),
+                "inferno"
+                    | "scatter"
+                    | "mono"
+                    | "eagle"
+                    | "xbow"
+                    | "swt"
+                    | "firespitter"
+                    | "revenge"
+            ) {
+                assert!(enclosed, "{} is outside the walls", b.key);
+                core_radii.push(r);
+            }
+            if b.key == "ad" {
+                assert!(enclosed, "Air Defense is outside the walls");
+                air.push(center);
+            }
+            if matches!(
+                b.key.as_str(),
+                "gs" | "es"
+                    | "ds"
+                    | "gm"
+                    | "ec"
+                    | "dd"
+                    | "camp"
+                    | "barracks"
+                    | "dbarracks"
+                    | "lab"
+                    | "sf"
+                    | "dsf"
+                    | "workshop"
+                    | "pethouse"
+                    | "smith"
+                    | "herohall"
+                    | "helper"
+                    | "bh"
+                    | "bob"
+                    | "crafting"
+            ) {
+                economy_inside += usize::from(enclosed);
+                economy_outside += usize::from(exterior);
+            }
+        }
+        assert!(economy_inside > 0 && economy_outside > 0);
+        assert!(radius >= 25.0, "outer radius {radius}");
+        assert!((40..=80).contains(&outside), "outside buildings {outside}");
+        let core_mean = core_radii.iter().sum::<f64>() / core_radii.len() as f64;
+        assert!(core_mean <= 14.0, "core mean radius {core_mean}");
+        assert_eq!(air.len(), 4);
+        let mut air_distance = f64::INFINITY;
+        let mut air_clearance = f64::INFINITY;
+        for (i, &a) in air.iter().enumerate() {
+            for (j, &b) in air.iter().enumerate().skip(i + 1) {
+                let length = (b.0 - a.0).hypot(b.1 - a.1);
+                air_distance = air_distance.min(length);
+                for (k, &c) in air.iter().enumerate() {
+                    if k != i && k != j {
+                        let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+                        air_clearance = air_clearance.min(cross.abs() / length);
+                    }
+                }
+            }
+        }
+        assert!(air_distance >= 9.0, "AD pair distance {air_distance}");
+        assert!(air_clearance > 1.5, "AD line clearance {air_clearance}");
+        [
+            compartments.len() as f64,
+            radius,
+            outside as f64,
+            air_distance,
+            air_clearance,
+            core_mean,
+        ]
+    }
+
+    fn print_statistics(label: &str, samples: &[[f64; 6]]) {
+        let metrics = [
+            "compartments",
+            "outer radius",
+            "outside buildings",
+            "AD minimum pair distance",
+            "AD minimum line clearance",
+            "core mean radius",
+        ];
+        println!("{label}: {} successes", samples.len());
+        for (i, metric) in metrics.iter().enumerate() {
+            let mut values: Vec<_> = samples.iter().map(|row| row[i]).collect();
+            values.sort_by(f64::total_cmp);
+            let middle = values.len() / 2;
+            let median = (values[middle] + values[(values.len() - 1) / 2]) / 2.0;
+            println!(
+                "  {metric}: min={:.3}, median={median:.3}, max={:.3}",
+                values[0],
+                values[values.len() - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn compartment_presets_meet_human_structure_requirements() {
+        let context = context();
+        let mut all_samples = Vec::new();
+        for th in 16..=18 {
+            let mut th_samples = Vec::new();
+            for zone in TownHallZone::ALL {
+                let mut successes = 0;
+                for seed in 0..20 {
+                    let result = preset(context, th, Style::Compartment, zone, seed);
+                    let layout = match result {
+                        Ok(layout) => layout,
+                        Err(error) => {
+                            println!("TH{th}/{zone:?}/seed={seed}: {error:?}");
+                            continue;
+                        }
+                    };
+                    let target = zone.target(&mut ProposalRng::new(seed));
+                    let sample = std::panic::catch_unwind(|| {
+                        measure_layout(context, layout.layout(), target)
+                    })
+                    .unwrap_or_else(|error| {
+                        eprintln!("measurement failed: TH{th}/{zone:?}/seed={seed}");
+                        std::panic::resume_unwind(error)
+                    });
+                    th_samples.push(sample);
+                    successes += 1;
+                }
+                assert!(
+                    successes >= 18,
+                    "TH{th}/{zone:?}: only {successes}/20 succeeded"
+                );
+            }
+            print_statistics(&format!("TH{th}"), &th_samples);
+            all_samples.extend(th_samples);
+        }
+        print_statistics("TH16..18, all zones, seeds 0..20", &all_samples);
+    }
 }

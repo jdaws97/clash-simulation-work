@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod cli;
 pub mod completion_proof;
 pub mod crossover;
+pub mod design;
 pub mod diagnostics;
 pub mod eval;
 pub mod generate;

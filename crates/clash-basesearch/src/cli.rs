@@ -240,7 +240,10 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         println!("{}", crate::util::encode(&receipt));
         return Ok(());
     }
-    if !matches!(command, "run" | "smoke" | "score" | "mutate" | "novelty") {
+    if !matches!(
+        command,
+        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate"
+    ) {
         return Err(USAGE.to_owned());
     }
     let config = if command == "smoke" {
@@ -297,6 +300,25 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     let th = integer(&config, "town_hall", 16)? as i64;
     if command == "novelty" {
         return novelty(&context, &options);
+    }
+    if command == "generate" {
+        // From-scratch presets of every style x zone x seed, for inspection.
+        let seeds = integer(&config, "generate_seeds", 5)?;
+        for style in Style::ALL {
+            for zone in TownHallZone::ALL {
+                for seed in 0..seeds {
+                    let name = format!("{style:?}-{zone:?}-{seed}");
+                    match crate::generate::preset(&context, th, style, zone, seed as u64) {
+                        Ok(base) => {
+                            write(&out.join(format!("{name}.json")), &base.engine_json())?;
+                            println!("{name}: holes {}", base.hole_tiles());
+                        }
+                        Err(error) => println!("{name}: {error:?}"),
+                    }
+                }
+            }
+        }
+        return Ok(());
     }
     let mut compiler = Compiler::load(&root, &catalog.stats)?;
     // Ranked matches a base against higher-TH attackers; war needs equal THs.
