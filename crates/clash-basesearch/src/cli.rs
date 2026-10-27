@@ -322,6 +322,8 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             params.th_offset = design.get("th_offset").map(Json::f64);
             params.gap = design.get("gap").map_or(0, |v| v.f64() as i32);
             params.pad = design.get("pad").map_or(0, |v| v.f64() as i32);
+            params.keep = design.get("keep").map_or(0, |v| v.f64() as usize);
+            params.pillars = design.get("pillars").map_or(0, |v| v.f64() as usize);
             // `template_layout` lends its inventory, levels, defending heroes and
             // CC troops (an account's own base); every position is re-placed.
             let template = match config.get("template_layout").and_then(Json::opt_str) {

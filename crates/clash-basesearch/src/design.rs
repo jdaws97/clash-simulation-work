@@ -197,6 +197,12 @@ pub struct DesignParams {
     /// Free tiles between buildings in a room, and between them and its walls.
     pub gap: i32,
     pub pad: i32,
+    /// Key defenses moved into the TH's own room (a keep); the main core is
+    /// then built around the map centre instead of around the TH.
+    pub keep: usize,
+    /// Walls held back from rooms and spread as single pillars around the
+    /// base, pushing drop points outward.
+    pub pillars: usize,
 }
 
 impl Default for DesignParams {
@@ -207,6 +213,8 @@ impl Default for DesignParams {
             th_offset: None,
             gap: 0,
             pad: 0,
+            keep: 0,
+            pillars: 0,
         }
     }
 }
@@ -266,13 +274,18 @@ pub fn design_with(
 
     // Rooms: the TH with up to two fillers, then one or two anchors each with
     // fillers dealt round-robin.
-    let (anchors, mut fillers): (Vec<usize>, Vec<usize>) = inside
+    let (mut anchors, mut fillers): (Vec<usize>, Vec<usize>) = inside
         .iter()
         .partition(|&&i| anchor(&draft.buildings[i].key));
     let mut rooms: Vec<Vec<usize>> = vec![vec![th]];
     for _ in 0..rng.index(3) {
         if let Some(f) = fillers.pop() {
             rooms[0].push(f);
+        }
+    }
+    for _ in 0..params.keep {
+        if let Some(a) = anchors.pop() {
+            rooms[0].push(a);
         }
     }
     let mut cursor = 0;
@@ -304,8 +317,17 @@ pub fn design_with(
     let mut placed = vec![false; n];
     let mut extra = outer.clone();
     let mut queue: std::collections::VecDeque<Vec<usize>> = rooms.into();
+    // The keep's interior, so the main core can stay clear of it.
+    let mut keep_room: Option<(i32, i32, i32, i32)> = None;
     while let Some(mut members) = queue.pop_front() {
         members.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+        // With a keep, the TH room sits at its offset and the rest gather at
+        // the map centre.
+        let aim = if params.keep > 0 && !members.contains(&th) {
+            (20, 20)
+        } else {
+            centre
+        };
         // Spacing: footprints packed `gap` apart, then `pad` free tiles to the walls.
         let (offsets, w, h) = pack(
             &members
@@ -327,10 +349,17 @@ pub fn design_with(
                 let Some(new) = grid.cost(x, y, w, h) else {
                     continue;
                 };
-                if grid.walls() + new > owned_walls {
+                if let Some((kx, ky, kw, kh)) = keep_room {
+                    let gx = (kx - (x + w)).max(x - (kx + kw));
+                    let gy = (ky - (y + h)).max(y - (ky + kh));
+                    if gx.max(gy) < 4 {
+                        continue;
+                    }
+                }
+                if grid.walls() + new + params.pillars > owned_walls {
                     continue;
                 }
-                let d = distance((2 * x + w, 2 * y + h), (2 * centre.0 + 4, 2 * centre.1 + 4));
+                let d = distance((2 * x + w, 2 * y + h), (2 * aim.0 + 4, 2 * aim.1 + 4));
                 let key = (snug * new as i64 * 16 + d, d, y, x);
                 if best.is_none_or(|(k, _)| key < k) {
                     best = Some((key, (x, y)));
@@ -346,13 +375,16 @@ pub fn design_with(
             continue;
         };
         grid.build(x, y, w, h);
+        if params.keep > 0 && members.contains(&th) {
+            keep_room = Some((x, y, w, h));
+        }
         for (&i, &(dx, dy)) in members.iter().zip(&offsets) {
             draft.buildings[i].position = (x + dx, y + dy);
             board.take((x + dx, y + dy), sizes[i]);
             placed[i] = true;
         }
         // Spare walls wall in outer defenses too, two to a room.
-        if queue.is_empty() && grid.walls() + 16 < owned_walls {
+        if queue.is_empty() && grid.walls() + 16 + params.pillars < owned_walls {
             let mut room = Vec::new();
             while room.len() < 2 {
                 let Some(k) = extra
@@ -454,9 +486,37 @@ pub fn design_with(
         draft.buildings[i].position = position;
     }
 
-    // Unused walls go to the map's edge rows; traps go near the core.
+    // Held-back walls become pillars: each on the open tile 2-4 steps from the
+    // base that takes the most drop tiles out of play. Any still unused go to
+    // the map's edge rows; traps go near the core.
+    let mut pillars: Vec<(i32, i32)> = Vec::new();
+    while pillars.len() < params.pillars && walls.len() + pillars.len() < draft.walls.len() {
+        let gap = gaps(&occupied);
+        let mut best: Option<((usize, std::cmp::Reverse<u8>), (i32, i32))> = None;
+        for y in 1..43 {
+            for x in 1..43 {
+                let here = gap[(y * 44 + x) as usize];
+                if !(2..=4).contains(&here) {
+                    continue;
+                }
+                let blocked = (-1..=1)
+                    .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+                    .filter(|&(a, b)| gap[(b * 44 + a) as usize] >= 2)
+                    .count();
+                let key = (blocked, std::cmp::Reverse(here));
+                if best.is_none_or(|(k, _)| key > k) {
+                    best = Some((key, (x, y)));
+                }
+            }
+        }
+        let Some((_, p)) = best else { break };
+        occupied[(p.1 * 44 + p.0) as usize] = true;
+        board.take(p, 1);
+        pillars.push(p);
+    }
+    let placed_walls: Vec<(i32, i32)> = walls.iter().chain(&pillars).copied().collect();
     for (k, wall) in draft.walls.iter_mut().enumerate() {
-        wall.position = if let Some(&p) = walls.get(k) {
+        wall.position = if let Some(&p) = placed_walls.get(k) {
             p
         } else {
             board.near(
