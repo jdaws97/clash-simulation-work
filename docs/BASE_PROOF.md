@@ -322,3 +322,34 @@ screens select noise; no long run on this evidence.
 crowded free spot): inapplicable on Design bases — the room lattice leaves no
 free less-crowded footprint inside the walls. Spacing is being tested at the
 generator level instead (pad/gap with the user's inventory).
+
+## 2026-10-27 — does a stronger attacker change base rankings? No
+
+`check-a` on the 22 real defenses: visible side choice 52.7% 3★ (Brier
+0.275, destruction MAE 7.5) vs real 68.2%; oracle side choice (best of the
+completed candidates) 68.2% (Brier 0.218, MAE 6.1). Real attackers perform at
+about our attacker's best-of-tries: the gap is plan quality, not knowledge.
+
+`basesearch score` now takes `scout_policy` (visible | oracle). Six bases on
+seed 4242, 220 groups, user's mix, paired vs the user's base:
+
+| Base | Visible | Oracle |
+|---|---|---|
+| rb02 | +0.01 | +0.18 |
+| Design-2 (planned traps) | −0.08 | −0.26 |
+| Design-1 (planned traps) | −0.29 | −0.61 |
+| rb06 | −0.35 | −0.13 |
+| search3 winner | −1.77 | −0.96 |
+
+Same order within noise; 3★ rates rise 6-10 points under oracle. A stronger
+(free-form move search) attacker would not change design decisions now; not
+built.
+
+**TH survival drives the ranked score** (defender keeps 25 for a 95% 1★, 9 for
+a 95% 2★). Star split 0/1/2/3 and TH survival (visible): user's base
+0/13/18/69, TH 13% (real ≈2/23); rb02 11%; rb06 10%; Design-2 0/3/33/64, TH
+3%; Design-1 3%; search winner 5%. Design bases stop 3-stars as well as human
+bases but lose the TH on almost every failed attack. Spacing (pad/gap with the
+user's inventory) made bases worse (−1.2 to −3.6), including vs Super Bowlers
+(75-95%) — contrary to the user's real-play experience; unresolved (wall
+coverage confound or a bounce-fidelity gap).
