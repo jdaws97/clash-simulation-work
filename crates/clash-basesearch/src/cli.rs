@@ -240,7 +240,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         println!("{}", crate::util::encode(&receipt));
         return Ok(());
     }
-    if !matches!(command, "run" | "smoke" | "score") {
+    if !matches!(command, "run" | "smoke" | "score" | "mutate") {
         return Err(USAGE.to_owned());
     }
     let config = if command == "smoke" {
@@ -443,6 +443,39 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         catalog: &catalog,
     };
     let battle_seed = integer(&config, "battle_seed", 8191)? as i64;
+    if command == "mutate" {
+        // Single-operator mutations of each seed layout, for paired scoring:
+        // writes the seed as seed-K.json and mutations as K-OPERATOR-I.json.
+        let per = integer(&config, "mutations_per_operator", 3)?;
+        for (k, parent) in settings.seed_layouts.iter().enumerate() {
+            write(&out.join(format!("seed-{k}.json")), &parent.engine_json())?;
+            for (operator, _) in &settings.operator_weights {
+                let mut made = 0;
+                for attempt in 0..per * 8 {
+                    if made == per {
+                        break;
+                    }
+                    let seed = (k * 1_000_003 + attempt * 7919 + operator.name().len()) as u64;
+                    if let Ok(proposal) = crate::operators::propose(
+                        &context,
+                        parent,
+                        *operator,
+                        seed,
+                        None,
+                        crate::repair::RepairLimits::default(),
+                    ) {
+                        write(
+                            &out.join(format!("{k}-{}-{made}.json", operator.name())),
+                            &proposal.candidate.engine_json(),
+                        )?;
+                        made += 1;
+                    }
+                }
+                println!("seed {k} {}: {made} mutations", operator.name());
+            }
+        }
+        return Ok(());
+    }
     if command == "score" {
         let layouts = options
             .get("--layouts")
