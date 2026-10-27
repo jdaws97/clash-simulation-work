@@ -100,3 +100,33 @@ below the grid. Scored on the fresh manifest (150 groups, per-family):
 Better than the old generator, still far below the human base before any
 search: large empty cells ("holes", penalised by the ranked objective) and no
 local tuning. Kept on its branch until the seeded-search result.
+
+## 2026-10-27 — search seeded with the ten public bases: no improvement
+
+`basesearch run` with `seed_layouts` (new: human layouts replace generated
+immigrants; missing walls completed on free border tiles; config
+`local/proof/search-th16-seeded.json`, 4 waves of 12, per-family population)
+finished within 37,086 battles. Only 5 archive cells; the winner is rb02 with
+all 95 buildings in place, border walls completed and one trap moved. On the
+fresh manifest (150 groups, per-family):
+
+| Layout | Sim 3★ | Objective vs user base |
+|---|---:|---|
+| user base | 34.7% | — |
+| search winner (rb02 + trap) | 22.0% | +1.63 [−0.22, +3.49] |
+| rb02 as transcribed | 23.3% | +1.65 [−0.20, +3.50] |
+| rb06 / rb09 | 28.0% / 24.7% | +1.77 / +1.81 (borderline) |
+| rb05 / rb07 / rb08 | 30.7-34.7% | within noise |
+| rb01 / rb03 / rb04 / rb10 | 35-44% | −2.0 to −2.4 (worse) |
+
+**Verdict so far:** the scorer separates layouts (shuffles, an exposed Town
+Hall, several public bases), but neither a generated-start nor a human-seeded
+short search improves on the best starting layout: the winner equals its seed.
+Per-candidate noise (about ±2 objective at 50 screen groups) is larger than
+what one local move changes in a good base. A long search is not justified on
+this evidence (prove-before-search rule).
+
+**Real-world check available now:** the sim ranks public base rb02 above the
+user's base (3★ 23% vs 35%, borderline). If the user tried rb02 in ranked for
+a stretch, the real three-star rate against it versus the user's base (68%
+over 22 defenses) would test the scorer's cross-base ranking directly.
