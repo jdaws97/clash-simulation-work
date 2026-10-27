@@ -1,5 +1,6 @@
 //! clash-vision: trained detectors for attack-video frames (see docs/VISION_PLAN.md).
 
+mod assist;
 mod candidates;
 mod dataset;
 mod detect;
@@ -289,6 +290,81 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("residual {}", report["residual_rms_tiles"]);
             let out = flag(args, "--out")?;
             std::fs::write(&out, report.to_string()).map_err(|e| format!("{}: {e}", out.display()))
+        }
+        Some("assist") => {
+            // Sprite-assisted labels for one real frame: candidates from the
+            // detector, type/level/centre from sprite matching, review sheet.
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let shell = dataset::Dataset {
+                classes: classes.clone(),
+                images: Vec::new(),
+            };
+            let bank = sprite_bank(args, &shell)?.ok_or("--sprites is required")?;
+            let path = flag(args, "--image")?;
+            let rgb = image::open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .to_rgb8();
+            let image = dataset::Image {
+                name: path.to_string_lossy().into_owned(),
+                width: rgb.width() as usize,
+                height: rgb.height() as usize,
+                tile_px: 37.0,
+                village: [0.0, 0.0, rgb.width() as f64, rgb.height() as f64],
+                grid: None,
+                pixels: rgb.into_raw(),
+                instances: Vec::new(),
+            };
+            // Detector candidates at a mid-range zoom; positions are only seeds for
+            // the sprite search, which also estimates the true frame scale.
+            let candidates = candidates::points(&model, &classes, &image, 22.0, 0.2);
+            // Frame scale: the tile size whose sprite matches score best on the
+            // strongest candidates.
+            let probe: Vec<_> = candidates.iter().take(6).collect();
+            let mut scale_scores = Vec::new();
+            let mut tile_px = 16.0;
+            while tile_px <= 48.0 {
+                let mean = probe
+                    .iter()
+                    .filter_map(|p| assist::best_match(&image, &bank, p.0, p.1, tile_px, 2, 0.3))
+                    .map(|m| m.score)
+                    .sum::<f64>()
+                    / probe.len().max(1) as f64;
+                scale_scores.push((tile_px, mean));
+                tile_px += 2.0;
+            }
+            let tile_px = scale_scores
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|s| s.0)
+                .unwrap_or(37.0);
+            println!("frame scale {tile_px} px per tile (probe scores {scale_scores:?})");
+            let matches: Vec<assist::Match> = std::thread::scope(|scope| {
+                let handles: Vec<_> = candidates
+                    .iter()
+                    .map(|p| {
+                        let (image, bank) = (&image, &bank);
+                        scope.spawn(move || {
+                            assist::best_match(image, bank, p.0, p.1, tile_px, 3, 0.4)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+            let out = flag(args, "--out")?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            assist::sheet(&image, &bank, &matches, tile_px, &out.join("review.png"))?;
+            let list = assist::to_json(&bank, &classes, &matches);
+            std::fs::write(
+                out.join("matches.json"),
+                serde_json::json!({"image": image.name, "tile_px": tile_px, "matches": list})
+                    .to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{} candidates matched", matches.len());
+            Ok(())
         }
         Some("gallery") => {
             let dataset = dataset::Dataset::load(&flag(args, "--labels")?, None)?;
