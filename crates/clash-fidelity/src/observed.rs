@@ -262,11 +262,51 @@ fn one(
     let mut missed = Vec::new();
     // Death time per attacker (index into attacker_order), for the unit summary.
     let mut deaths: Vec<Option<f64>> = Vec::new();
+    // Unjittered rows: once a second, each living attacking hero's health,
+    // position, target and the defenses aiming at it.
+    let mut hero_trace = Vec::new();
+    let mut next_trace = 0.0;
     while !battle.ended && battle.t < battle.max_time {
         deaths.resize(battle.attacker_order.len(), None);
         for (index, unit) in battle.attacker_order.iter().enumerate() {
             if deaths[index].is_none() && !battle.unit(*unit).alive {
                 deaths[index] = Some(battle.t);
+            }
+        }
+        if jitter == 0.0 && battle.t + 1e-9 >= next_trace {
+            next_trace += 1.0;
+            for reference in &battle.attacker_order {
+                let unit = battle.unit(*reference);
+                if !unit.is_hero || !unit.alive {
+                    continue;
+                }
+                let shooters: Vec<Json> = battle
+                    .buildings
+                    .iter()
+                    .filter(|b| {
+                        b.alive
+                            && b.weapon
+                                .as_ref()
+                                .is_some_and(|w| w.target == Some(*reference))
+                    })
+                    .map(|b| string(&b.key))
+                    .collect();
+                let target = match unit.target {
+                    Some(clash_engine::state::EntityRef::Building(id)) => {
+                        string(&battle.buildings[id.0].key)
+                    }
+                    Some(clash_engine::state::EntityRef::Unit(u)) => string(&battle.unit(u).name),
+                    _ => Json::Null,
+                };
+                hero_trace.push(arr([
+                    num((battle.t * 10.0).round() / 10.0),
+                    string(&unit.name),
+                    num((unit.hp / unit.max_hp.max(1e-9) * 100.0).round() / 100.0),
+                    num(((unit.x - catalog.margin) * 10.0).round() / 10.0),
+                    num(((unit.y - catalog.margin) * 10.0).round() / 10.0),
+                    target,
+                    arr(shooters),
+                ]));
             }
         }
         // Match ObservedPlan.on_tick: deployments first, then scheduled actions,
@@ -462,6 +502,14 @@ fn one(
         ("units_left", num(result.units_left as f64)),
         ("units", units),
         ("standing", standing),
+        (
+            "hero_trace",
+            if jitter == 0.0 {
+                arr(hero_trace)
+            } else {
+                Json::Null
+            },
+        ),
     ]))
 }
 

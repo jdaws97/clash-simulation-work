@@ -286,6 +286,37 @@ Finding them needs the hero-card lives (knock-out, then the bar returns) plus
 the Revive card count; the observed-replay controller can then cast Revive at
 the hero's death position.
 
+### Hero lives: the Warden (2026-10-27)
+
+`clash-vision hero-lives` (all 18 attacks, `local/vision/deploys/WRFPgMQfRmI-hero-lives.json`),
+with blinking merged (gaps under 3 s) and each life's starting fill:
+- The Dragon Duke comes back at 0.66-0.70 fill after a knock-out in 9 attacks
+  (2, 4, 5, 6, 7, 9, 10, 11, 17), matching the Revive's 70% heal; where the card
+  reader did catch the Revive tap (11, 17) the Duke returns about a second
+  later. `export-replay --hero-lives` now adds these as hero-targeted Revive
+  casts (6 attacks); results moved under 1 point (the Revives come at
+  117-156 s, when the sim is already far behind).
+- First-life length, real vs simulated (seed row; `fidelity observed` now
+  lists every attacker's spawn, death and end position):
+
+| Hero | Real median | Sim median | Sim shorter by >5 s |
+|---|---|---|---|
+| Grand Warden | 131 s | 31 s | 15 of 18 |
+| Dragon Duke | 39 s | 30 s | 12 of 18 |
+| Archer Queen | 34 s | 21 s | 8 of 14 |
+| Barbarian King | 18 s | 28 s | 3 of 16 |
+
+The Warden is the outlier: deployed at 2-18 s, he survives almost the whole
+real attack (attack 6: 13-152 s, lowest fill 0.11). The new `hero_trace` in
+the observed output shows the simulated one (attack 6): with Healers behind
+him he stays at full health while walking inward attacking buildings himself
+(Gold Mine, Air Defense, Gold Storage, Town Hall, Inferno), then a
+Firespitter, Inferno and Super Wizard Tower take him from 95% to 24% within a
+second at 44 s; no Warden ability is scheduled in that replay. Open questions
+for the engine: the ground Warden's targeting and pathing with only
+Healers/air troops to follow, his ability use (Eternal Tome) and the burst
+damage he takes in the core.
+
 ### Video-extraction research (2026-10-27)
 
 Six web-enabled Codex reports, `local/research/video-extraction/*.md`
@@ -308,8 +339,42 @@ base reconstruction, new approaches, ground truth. Common recommendations
 - Owner-recorded friendly challenges with the in-game village export would
   give exact truth packets for benchmarking.
 
-Not yet checked: Clan Castle troops (never deployed in these replays), the
-Revive casts, and the engine's balance itself. The next real-data step is
-when each building falls in the video (a building replaced by rubble between
-stitched frames), which would show where the simulated attack first falls
-behind the real one.
+Not yet checked: Clan Castle troops (never deployed in these replays) and the
+engine's balance itself.
+
+### Building falls, real vs simulated (2026-10-27)
+
+`clash-vision falls` (`local/vision/deploys/falls-all.json`): every 1 s frame
+is aligned to the stitched base; a building in view (outside the HUD) is
+detected or not; its fall time is the midpoint between its last detection and
+the first of at least 2 missing views, with at most 1 in 5 re-detections after.
+107-166 frames aligned per attack; 1439 buildings, 1250 with a fall time.
+Noise check: hero banners (63, not destroyable, the sim never removes them)
+"fell" 8 times, so roughly 1 in 8 real falls may be a detection dropout; on
+attack 6 the fallen fraction tracked the damage counter within about 5 points
+but led it by about 3 in the first 10 s. Compared with the seed row of
+`fidelity observed` (`all_falls`), `local/scratch-vs/vfallagg.ps1`:
+
+| Real fall time | Buildings | Sim also destroyed | Median sim delay |
+|---|---|---|---|
+| 0-30 s | 301 | 64% | 18 s |
+| 30-60 s | 199 | 66% | 23 s |
+| 60-90 s | 298 | 57% | 8 s |
+| 90-120 s | 281 | 36% | 1 s |
+| 120-200 s | 171 | 31% | -35 s |
+
+Per type (real fell / sim fell, of n): outer and resource buildings mostly
+fall in both (Elixir Collector 101/78, Gold Mine 94/77, Army Camp 52/48,
+Pet House 9/9), with the sim 0-4 s behind. Core defenses do not: Inferno
+39/7 of 41, Firespitter 32/6, Monolith 17/3, Revenge Tower 14/2, Town Hall
+15/3, Scattershot 27/9, Sweeper 30/9, Spell Tower 31/10, Multi-Archer 45/13,
+X-Bow 60/26; where both fell the sim is 20-100 s later.
+
+So the simulated attack keeps pace for the first 30 s (two thirds of what
+really fell is also down, 18 s late) and then fails to break the core: what
+really fell after 90 s is mostly still standing in the sim. That matches the
+heroes (the Warden dead at a median 31 s instead of 131 s) and attack 6's map
+(untouched bottom-left core). The next engine step is to find why the core
+holds: first the Warden's path, targeting and Eternal Tome use against the
+real attack-6 frames, then the burst from Firespitter, Inferno and Super
+Wizard Tower on the hero group.
