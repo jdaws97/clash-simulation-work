@@ -42,6 +42,7 @@ fn evaluator(threads: usize) -> Evaluator<'static> {
             ..Budget::default()
         },
         cache: BTreeMap::new(),
+        scout: clash_scoring::scouting::ScoutPolicy::Visible,
     }
 }
 
@@ -266,6 +267,7 @@ fn exact_checkpoint_waves_and_thread_counts() {
             threads: workers,
             budget,
             cache,
+            scout: clash_scoring::scouting::ScoutPolicy::Visible,
         };
         let next_screen = Manifest {
             id: "screen-wave-1".to_owned(),
@@ -321,6 +323,7 @@ fn exact_checkpoint_waves_and_thread_counts() {
                     ..Budget::default()
                 },
                 cache: BTreeMap::new(),
+                scout: clash_scoring::scouting::ScoutPolicy::Visible,
             };
             for wave_screen in [&screen, &next_screen] {
                 search::wave(

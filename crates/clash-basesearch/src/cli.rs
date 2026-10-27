@@ -639,6 +639,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 ..Budget::default()
             },
             cache: BTreeMap::new(),
+            scout: clash_scoring::scouting::ScoutPolicy::Visible,
         };
         for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let layout = crate::layout::Layout::load(Path::new(path))
@@ -713,6 +714,12 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             battle_seed,
             &options,
             out,
+            clash_scoring::scouting::ScoutPolicy::parse(
+                config
+                    .get("scout_policy")
+                    .and_then(Json::opt_str)
+                    .unwrap_or("visible"),
+            )?,
         );
     }
     let screen = manifests(
@@ -852,6 +859,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         threads,
         budget,
         cache,
+        scout: clash_scoring::scouting::ScoutPolicy::Visible,
     };
     write(&out.join("run-manifest.json"), &object([
         ("identity", string(&identity)), ("config", config.clone()), ("settings", settings.to_json()),
@@ -978,6 +986,7 @@ fn score(
     battle_seed: i64,
     options: &BTreeMap<&str, PathBuf>,
     out: &Path,
+    scout: clash_scoring::scouting::ScoutPolicy,
 ) -> Result<(), String> {
     for (genome, weight) in population {
         println!(
@@ -1009,6 +1018,7 @@ fn score(
             ..Budget::default()
         },
         cache: BTreeMap::new(),
+        scout,
     };
     let policy = AdmissionPolicy::default();
     let mut first: Option<Vec<f64>> = None;
@@ -1075,6 +1085,23 @@ fn score(
             entry.0 += usize::from(row.outcome.stars == 3);
             entry.1 += 1;
         }
+        // Star outcomes and TH survival: ranked pays 25 for a 95% one-star but
+        // 9 for a 95% two-star, so keeping the TH is worth the most.
+        let mut stars = [0usize; 4];
+        let mut th_alive = 0;
+        for row in &rows {
+            stars[row.outcome.stars.clamp(0, 3) as usize] += 1;
+            th_alive += usize::from(!row.outcome.th_destroyed);
+        }
+        let n = rows.len().max(1) as f64;
+        println!(
+            "  stars 0/1/2/3: {:.0}% {:.0}% {:.0}% {:.0}%  TH survives {:.0}%",
+            100.0 * stars[0] as f64 / n,
+            100.0 * stars[1] as f64 / n,
+            100.0 * stars[2] as f64 / n,
+            100.0 * stars[3] as f64 / n,
+            100.0 * th_alive as f64 / n
+        );
         println!(
             "  3-star by family: {}",
             families

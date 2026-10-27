@@ -294,6 +294,10 @@ pub struct Evaluator<'a> {
     pub threads: usize,
     pub budget: Budget,
     pub cache: BTreeMap<String, Row>,
+    /// Visible: the attacker picks a side by simulating on randomised hidden
+    /// objects. Oracle: both candidates are played and the better kept (an
+    /// upper bound standing in for a stronger human attacker).
+    pub scout: ScoutPolicy,
 }
 
 impl Evaluator<'_> {
@@ -314,7 +318,13 @@ impl Evaluator<'_> {
             ("account", string(base.account_identity())),
             ("archive_version", num(archive_version)),
             ("group", group.to_json()),
-            ("knowledge", string("visible-three-priors-v1")),
+            (
+                "knowledge",
+                string(match self.scout {
+                    ScoutPolicy::Oracle => "oracle-two-candidates-v1",
+                    _ => "visible-three-priors-v1",
+                }),
+            ),
         ]));
         if let Some(row) = self.cache.get(&key) {
             self.budget.logical_groups += 1;
@@ -338,10 +348,17 @@ impl Evaluator<'_> {
             self.context.catalog.clone(),
             0,
             self.threads,
-            ScoutPolicy::Visible,
+            self.scout,
             Some(2),
         )?;
-        if run.outcomes.len() != 1 || run.planning_battles != 6 || run.evaluation_battles != 1 {
+        let (planning, evaluation) = match self.scout {
+            ScoutPolicy::Oracle => (0, 2),
+            _ => (6, 1),
+        };
+        if run.outcomes.len() != 1
+            || run.planning_battles != planning
+            || run.evaluation_battles != evaluation
+        {
             return Err("scorer violated the complete two-candidate group contract".to_owned());
         }
         let row = Row {
