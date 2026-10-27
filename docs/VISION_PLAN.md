@@ -108,3 +108,48 @@ Known gaps: overlay masks come from pixels that stay static across a video's
 attacks, so panels whose contents change (another army in the bar) are only
 partly masked, and about 10 of 49 videos get almost no mask; frames zoomed out
 below ~12 px per tile are not handled.
+
+## Deploys and first video replays (2026-10-27)
+
+One Patman session (WRFPgMQfRmI, 1280x576, attacks 1, 6 and 18; the video is
+deleted after extraction) now runs end to end: `clash-vision deploys` ->
+`clash-vision export-replay` -> `clash fidelity observed`.
+
+- Tap points: the game draws a pale disc where a troop, spell or hero is
+  released (from about 0.1 s before the troop count drops, gone 0.45 s
+  later). `deploy::locate` finds it by raised whiteness against its
+  surroundings, then checks shape (round), colour (pale, unsaturated) and
+  life (new against the frame before, gone in the frame after). On the 7
+  hand-placed VA2 points it is within 6 px on 4; the misses are two hero
+  points whose times are not tap times and a double tap where it picked the
+  second balloon. Troops and heroes must land on deployable ground (outside
+  buildings plus a 1-tile border, and walls); when no candidate does, the
+  strongest is snapped to the nearest deployable tile.
+- Heroes: the card reader's hero states flicker, so `heroes` finds each hero
+  card in the scrolling bar by portrait and reads the thin health bar a
+  deployed card shows. Attack 18: Warden 3179.8 s (tap disc 3178.1 s), Duke
+  3234.8 s, Queen 3237 s, King 3261 s.
+- Grids: each tap frame's own layout is matched to a base stitched from
+  frames every 2 s (buildings decide the whole-tile shift because walls
+  repeat; 12+ buildings and a margin of 5 to stitch, three sightings per new
+  object). Frames that do not align take the nearest aligned moment plus
+  tracked camera motion (tracking alone drifts over a whole attack).
+- Replays: armies come from the explicit inventory (no share code), defender
+  levels from the layout (TH18 caps), and the real curve from the damage
+  counter. Declared assumptions: no traps, empty Clan Castle, four defending
+  heroes, fallback hero loadouts; Clan Castle troop releases are not
+  extracted.
+
+Simulator against the real attacks (all three were 3-star 100%), curve mean
+absolute error in percentage points:
+
+| Stage | Attack 1 | Attack 6 | Attack 18 |
+|---|---|---|---|
+| troops and spells only | - | - | 37.6 |
+| + hero deploys | 28.4 | 16.5 | 29.1 |
+| + deployable-ground rule | 28.0 | 17.6 | 22.8 |
+
+The simulator still under-predicts every attack (final 33-71% vs 100%). Known
+gaps, largest first by judgement: about a quarter of base buildings missing
+from the stitched layout, about half of late-battle taps unconfirmed by eye,
+defender levels/traps/Clan Castle assumed, hero equipment unknown.

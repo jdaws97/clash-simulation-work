@@ -1142,17 +1142,21 @@ fn run(args: &[String]) -> Result<(), String> {
                     });
                     // Troops land only on deployable ground; spells anywhere.
                     let spell = card.ends_with("Spell");
+                    // With no candidate on legal ground the strongest one stands;
+                    // its tile is snapped to the nearest deployable one later.
                     let pick = |exclude: &[(f64, f64)]| {
-                        deploy::locate_all(
+                        let all = deploy::locate_all(
                             &before,
                             &after,
                             &radii,
                             Some(&mask),
                             exclude,
                             Some(&gone),
-                        )
-                        .into_iter()
-                        .find(|c| spell || deployable(aligned, c.0, c.1))
+                        );
+                        all.iter()
+                            .find(|c| spell || deployable(aligned, c.0, c.1))
+                            .or(all.first())
+                            .copied()
                     };
                     let any = pick(&[]);
                     let away = pick(&exclude);
@@ -1322,8 +1326,35 @@ fn run(args: &[String]) -> Result<(), String> {
                             )
                         }
                     };
+                    // Troops and heroes on blocked ground (a misread disc or a
+                    // tile off) move to the nearest deployable tile centre.
+                    let (mut u, mut v) = grid.unproject(tap.point.0, tap.point.1);
+                    let cell = |u: f64, v: f64| (u.floor() as i64, v.floor() as i64);
+                    let mut source = source;
+                    if !tap.card.ends_with("Spell") && forbidden.contains(&cell(u, v)) {
+                        let (cu, cv) = cell(u, v);
+                        if let Some((du, dv)) = (1..=8i64)
+                            .flat_map(|r| {
+                                (-r..=r)
+                                    .flat_map(move |i| (-r..=r).map(move |j| (i, j)))
+                                    .filter(move |(i, j)| i.abs().max(j.abs()) == r)
+                            })
+                            .filter(|(i, j)| !forbidden.contains(&(cu + i, cv + j)))
+                            .min_by(|a, b| {
+                                let d = |p: &(i64, i64)| {
+                                    ((cu + p.0) as f64 + 0.5 - u).powi(2)
+                                        + ((cv + p.1) as f64 + 0.5 - v).powi(2)
+                                };
+                                d(a).total_cmp(&d(b))
+                            })
+                        {
+                            u = (cu + du) as f64 + 0.5;
+                            v = (cv + dv) as f64 + 0.5;
+                            source += "; snapped off blocked ground";
+                        }
+                    }
+                    let (u, v) = (u + recentre.0 as f64, v + recentre.1 as f64);
                     let grid = shifted(&grid);
-                    let (u, v) = grid.unproject(tap.point.0, tap.point.1);
                     println!(
                         "  {:7.2} {:20} disc ({:4.0}, {:4.0}) r {:4.1} score {:5.1}{} -> tile ({u:5.1}, {v:5.1}) {source}; frame {:.1} px/tile coh {:.2}, tracking predicts {:.1}",
                         tap.start,
