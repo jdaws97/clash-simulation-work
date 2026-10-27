@@ -149,8 +149,9 @@ absolute error in percentage points:
 | + hero deploys | 28.4 | 16.5 | 29.1 |
 | + deployable-ground rule | 28.0 | 17.6 | 22.8 |
 | + strongest blocked tap snapped to legal ground | 26.5 | 16.5 | 19.6 |
+| + Siege Barracks deploy (card health bar), army's own heroes only, same fallback for heroes and siege | 14.3 | 8.9 | 20.1 |
 
-The simulator still under-predicts every attack (final 40-81% vs 100%). Known
+The simulator still under-predicts every attack (final 42-72% vs 100%). Known
 gaps, largest first by judgement: about a quarter of base buildings missing
 from the stitched layout, about half of late-battle taps unconfirmed by eye,
 defender levels/traps/Clan Castle assumed, hero equipment unknown.

@@ -1296,10 +1296,18 @@ fn run(args: &[String]) -> Result<(), String> {
                             hits,
                         ))
                     });
-                    let Some((x, y, r, score)) =
+                    // As for troops: the strongest disc on deployable ground, or
+                    // else the strongest one (snapped to legal ground later).
+                    let found: Vec<_> =
                         deploy::locate_all(&before, &after, &radii, Some(&mask), &[], Some(&gone))
                             .into_iter()
-                            .find(|d| d.3 >= 40.0 && deployable(aligned, d.0, d.1))
+                            .filter(|d| d.3 >= 40.0)
+                            .collect();
+                    let Some((x, y, r, score)) = found
+                        .iter()
+                        .find(|d| deployable(aligned, d.0, d.1))
+                        .or(found.first())
+                        .copied()
                     else {
                         println!("  {deploy_t:7.2} {hero}: hero deployed, no disc");
                         continue;
