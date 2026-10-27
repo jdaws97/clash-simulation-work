@@ -321,7 +321,23 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             params.th_offset = design.get("th_offset").map(Json::f64);
             params.gap = design.get("gap").map_or(0, |v| v.f64() as i32);
             params.pad = design.get("pad").map_or(0, |v| v.f64() as i32);
-            let template = crate::generate::template(&context, th).map_err(|e| format!("{e:?}"))?;
+            // `template_layout` lends its inventory, levels, defending heroes and
+            // CC troops (an account's own base); every position is re-placed.
+            let template = match config.get("template_layout").and_then(Json::opt_str) {
+                Some(path) => {
+                    let layout = crate::layout::Layout::load(Path::new(path)).map_err(|error| {
+                        format!("{path}: {}", crate::util::encode(&error.to_json()))
+                    })?;
+                    crate::layout::admit(
+                        layout,
+                        &context.rules,
+                        context.catalog.clone(),
+                        &AdmissionPolicy::default(),
+                    )
+                    .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?
+                }
+                None => crate::generate::template(&context, th).map_err(|e| format!("{e:?}"))?,
+            };
             let first = integer(&config, "generate_first_seed", 0)?;
             for seed in first..first + seeds {
                 let name = format!("Design-{seed}");
