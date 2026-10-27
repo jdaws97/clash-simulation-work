@@ -422,10 +422,13 @@ attack; hero equipment is still the fallback loadout; the later Headhunter,
 Wall Breaker and Super Minion positions are guesses.
 
 Other frame observations (attack 6):
-- Defending Clan Castle troops are present (a level-12 red winged unit by the
-  Clan Castle at 11 s, beside a level-65 unit); the layout assumes an empty
-  Clan Castle. (Badges reading 80 sit on storage health bars and 89 comes with
-  a teal drop icon: not defending hero levels, as first read.)
+- Defending units carry level badges: 80 and 80 beside red hero banners, 65,
+  and 12 on a red winged unit by the Clan Castle at 11 s (most likely a level-12
+  Dragon Duke; a defending hero, not a Clan Castle troop as first read). These
+  fit four under-levelled defending heroes, against the layout's TH18 caps
+  (110, 110, 85, 55). Hero identities are not yet confirmed. (The 89 beside a
+  teal drop icon is probably the October event resource, not a unit; Codex
+  report `local/research/parallel/defender-badges.md`, a lead.)
 - The falls extractor's earliest times are occlusion errors near fights: the
   Clan Castle "fell" at 7.5 s but its label is visible at 25 s.
 - A Siege Barracks card turns teal with a release arrow after deploying; that
@@ -501,3 +504,20 @@ Fix along the way: `fidelity observed` recorded unit deaths by index into
 deaths are now keyed by unit, with every death listed and `alive_at_end`.
 The Warden numbers above were unaffected (he enters before any reorder); some
 Queen and pet lives changed.
+
+### Parallel research (Codex, 2026-10-27)
+
+`local/research/parallel/`: two web-enabled read-only reports.
+- `engine-stats.md`: the registry matches current game data for Earthquake 5-7,
+  Ice Block 1-3, Invisibility 4, Revive 3, Rocket Balloon 11, Super Minion 12,
+  Healer 9, Druid 4, Furnace 3, Headhunter 3, Grand Warden 69-70 and Eternal
+  Tome / Rage Gem / Fireball / Life Gem / Healing Tome. Its flagged risks
+  checked in the engine code: Ice Block 7 s at 86/88/90%, Invisibility 4.25 s,
+  bear after 30 s, Earthquake 1/(2n-1) on buildings plus the wall bonus. All
+  correct, so the unit stats are not the gap.
+- `defender-badges.md` (leads, unverified): up to four defending heroes chosen
+  freely at their own levels; TH18 Guardians (Smasher, Longshot, Logger;
+  levels 1-5; one defends, starting on the Town Hall); Electro leagues carry no
+  difficulty modifiers since April 2026 (Legend III/II/I: defenses and
+  defending heroes +10/15/20%, attacking heroes -5/10/20%); the moving teal
+  counter is probably October's event resource.
