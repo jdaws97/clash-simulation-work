@@ -156,3 +156,91 @@ The simulator still under-predicts every attack (final 42-72% vs 87-100%). Known
 gaps, largest first by judgement: about a quarter of base buildings missing
 from the stitched layout, about half of late-battle taps unconfirmed by eye,
 defender levels/traps/Clan Castle assumed, hero equipment unknown.
+
+### All 18 attacks of the session (2026-10-27)
+
+Every attack of WRFPgMQfRmI through the same chain (`local/scratch-vs/vall.sh`,
+replays in `local/vision/replays-all`, `clash fidelity observed --levels
+engine`, 6 seeds). Only attacks 1, 6 and 18 have hand-checked VA2 drafts; the
+other 15 reuse attack 18's inventory (ASSUMED: the session opens every attack
+with the same roster). The real curve and result come from the card reader's
+damage counter.
+
+| Attack | Real final % | Sim final % (mean) | Curve MAE | Curve bias |
+|---|---|---|---|---|
+| 1 | 100 | 52 | 15.6 | -12.7 |
+| 2 | 100 | 47 | 19.9 | -18.7 |
+| 3 | 100 | 50 | 18.4 | -17.7 |
+| 4 | 98 | 35 | 26.9 | -26.9 |
+| 5 | 100 | 62 | 11.7 | -11.7 |
+| 6 | 100 | 68 | 11.0 | -11.0 |
+| 7 | 98 | 56 | 21.1 | -21.1 |
+| 8 | 100 | 43 | 19.1 | -18.5 |
+| 9 | 100 | 31 | 29.8 | -29.8 |
+| 10 | 100 | 32 | 24.6 | -24.6 |
+| 11 | 97 | 47 | 22.2 | -21.4 |
+| 12 | 100 | 53 | 15.4 | -13.3 |
+| 13 | 100 | 71 | 5.6 | -1.7 |
+| 14 | 100 | 51 | 16.8 | -15.9 |
+| 15 | 98 | 35 | 21.3 | -21.2 |
+| 16 | 100 | 53 | 12.3 | -10.6 |
+| 17 | 96 | 55 | 16.7 | -16.7 |
+| 18 | 87 | 50 | 20.7 | -20.7 |
+
+- Curve MAE mean 18.3 (median 18.8); the three hand-checked attacks 15.8, the 15
+  with an assumed army 18.8. Bias is negative on all 18 (mean -17.5). (Table
+  from the first run; after the spell-count fix below every attack is within
+  1.1 points of it.)
+- Final destruction: real mean 98.6%, simulated mean 49.5%. Every simulated run
+  ends with the offense exhausted. The curve MAE hides this: both curves are
+  low early, so the gap at the end is far larger than the average gap.
+- Attacks 1, 6 and 18 scored 15.6 / 11.0 / 20.7 here against 14.3 / 8.9 / 20.1
+  the run before, with identical taps. The stitched bases differed by a few
+  buildings (attack 1: Town Hall at 32,19 vs 33,20; a Ricochet Cannon vs a
+  Builder's Hut at 16,12): where two stitched objects overlapped, the exporter
+  kept whichever came first in hash order. Fixed: the most-sighted object now
+  comes first. The run-to-run spread above (1-2 points) is that noise.
+- Attacks 6 and 12 stitched only 78 and 25 wall tiles (others 250-320): their
+  wall detections did not survive stitching, so those bases are wall-light.
+
+A systematic ~50-point shortfall in final destruction across 18 attacks by one
+player points at something common to all of them rather than tap noise.
+Checks so far, one at a time:
+
+- Spell counts: a tap whose count dropped by 2-3 (quick repeated Earthquakes
+  on one spot) was exported as one spell (19 of 37 Earthquake casts lost).
+  Fixed in `export.rs`; effect under 1 point on every attack.
+- Missing troops: the replays carry about three quarters of the inventory's
+  troop housing (typically 2 Rocket Balloons, 1-2 Super Minions, Headhunters
+  and some Wall Breakers short). DIAGNOSTIC ONLY (`local/scratch-vs/vaugment.ps1`,
+  `local/vision/replays-aug`): adding every missing troop at its type's last
+  tap raises the simulated final by 3-5 points and the mean MAE from 18.2 to
+  17.1. Real, but not the main gap.
+- Where the attack stalls (attack 6, `vmap.ps1`): the simulated attack clears
+  the top and right of the base and stops; the bottom-left quarter (X-Bow,
+  Monolith, sweepers, Scattershot) stands untouched at the end. The real attack
+  took it all.
+- Defender Town Hall: sprite inference on each keyframe says TH18 for 16 of 18
+  attacks (attacks 1 and 6 read TH17 on weak or borderline evidence). The TH18
+  cap assumption is not the gap.
+- Hero equipment: the compiler's fallback loadout matches what the card shows
+  where checked (Warden: Rage Gem, a blue pet consistent with the Electro Owl;
+  ground mode, boot icon).
+- Hero lives: the card reader's grey-card times are not deaths (attack 18's
+  Warden card went grey 2 s after deploy, ability, and kept its health bar).
+  The health bar is the ground truth: new `clash-vision hero-lives` reads it
+  every 0.25 s (fill from the slot's left end, red and yellow included). On
+  attack 18 the sim's Queen and King outlive the real ones and its Duke and
+  Warden die earlier: no one-sided hero error. The real Warden sat near 5%
+  for about 25 s and then refilled to full within 4 s (healers or a Revive;
+  the engine models Revive, but the replays almost never contain the cast).
+  The reader still breaks lives into pieces where the bar blinks (about 1 s
+  on, 1 s off); gaps under 3 s need merging before its numbers are used.
+- Stitching determinism: two runs on the same video gave different layouts
+  (fixed above); attack 1 now gives byte-identical deploys output twice.
+
+Not yet checked: Clan Castle troops (never deployed in these replays), the
+Revive casts, and the engine's balance itself. The next real-data step is
+when each building falls in the video (a building replaced by rubble between
+stitched frames), which would show where the simulated attack first falls
+behind the real one.

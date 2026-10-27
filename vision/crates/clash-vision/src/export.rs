@@ -139,9 +139,13 @@ pub fn run(
                 tap["disc_score"], tap["grid_source"]
             );
             if card.ends_with("Spell") {
-                spells.push(json!({"spell": card, "t": t, "x": x, "y": y,
-                    "origin": if cc_only(card) { "clan castle" } else { "brewed" },
-                    "pos_quality": quality}));
+                // One entry per cast: a tap whose count dropped by 2-3 (quick
+                // repeated taps on one spot) is that many spells there.
+                for _ in 0..tap["count"].as_u64().unwrap_or(1).max(1) {
+                    spells.push(json!({"spell": card, "t": t, "x": x, "y": y,
+                        "origin": if cc_only(card) { "clan castle" } else { "brewed" },
+                        "pos_quality": quality}));
+                }
             } else {
                 deployments.push(json!({"unit": card, "count": tap["count"], "t": t, "x": x,
                     "y": y, "pos_quality": quality}));

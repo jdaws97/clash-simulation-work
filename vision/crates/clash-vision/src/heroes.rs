@@ -42,10 +42,10 @@ impl Template {
 }
 
 /// One sample: per hero, the matched card (x, top y in the band, score) and
-/// whether a health bar shows along its top.
+/// the fill of the health bar along its top (None: no bar).
 pub struct Sample {
     pub t: f64,
-    pub cards: Vec<(String, u32, u32, f64, bool)>,
+    pub cards: Vec<(String, u32, u32, f64, Option<f64>)>,
 }
 
 /// Decode the band from `bar_top - 22` down, at `fps`, between `start` and `end`.
@@ -153,45 +153,137 @@ fn locate(gray: &[f32], t: &Template) -> (u32, u32, f64) {
     best
 }
 
-/// A health bar near the card's top edge: a thin band (at most 7 rows, with
-/// clear rows within 8 px above and below it) whose rows have saturated green,
-/// yellow or red pixels across at least 60% of the card's inner width. Where
-/// the card sits depends on its state, so the band is searched for within
-/// 14 px of the matched template top; thinness rules out grass behind it.
-fn health_bar(frame: &[u8], x: u32, y: u32) -> bool {
+/// The health bar near the card's top edge, as its fill (0..1), or None when
+/// the card shows none. The bar fills from the left of a dark slot, green
+/// when healthy and yellow to red when hurt (a hero at 5% shows a short red
+/// stub), so a row qualifies when a bar-coloured run starts at the slot's
+/// left end and the rest of the row is dark slot. The band must be thin (clear
+/// rows within 8 px above and below), which rules out grass behind a raised
+/// card. Where the card sits depends on its state, so the band is searched
+/// for within 14 px of the matched template top.
+fn health_bar(frame: &[u8], x: u32, y: u32) -> Option<f64> {
     let (left, right) = (x + 8, (x + 64).min(1280));
-    let fraction = |row: u32| {
-        let hits = (left..right)
-            .filter(|&col| {
-                let at = ((row * 1280 + col) * 3) as usize;
-                let (r, g, b) = (frame[at] as i32, frame[at + 1] as i32, frame[at + 2] as i32);
-                let green = g > 140 && g > r + 30 && g > b + 60;
-                let warm = r > 170 && b < 80 && g > 60;
-                green || warm
+    let width = (right - left) as usize;
+    let pixel = |row: u32, col: u32| {
+        let at = ((row * 1280 + col) * 3) as usize;
+        (frame[at] as i32, frame[at + 1] as i32, frame[at + 2] as i32)
+    };
+    let coloured = |(r, g, b): (i32, i32, i32)| {
+        let green = g > 140 && g > r + 30 && g > b + 60;
+        let warm = r > 170 && b < 90 && r > b + 100;
+        green || warm
+    };
+    let dark = |(r, g, b): (i32, i32, i32)| r.max(g).max(b) < 110;
+    let rows: Vec<Vec<bool>> = (0..BAND)
+        .map(|row| (left..right).map(|col| coloured(pixel(row, col))).collect())
+        .collect();
+    let fraction = |row: usize| rows[row].iter().filter(|&&c| c).count() as f64 / width as f64;
+    let clear = |r: i64| r < 0 || r >= BAND as i64 || fraction(r as usize) <= 0.1;
+    // Fill: the coloured run from the slot's left end (one-pixel gaps allowed).
+    let fill = |row: u32| -> Option<f64> {
+        let cells = &rows[row as usize];
+        let start = cells.iter().take(6).position(|&c| c)?;
+        let mut end = start;
+        while end + 1 < width && (cells[end + 1] || end + 2 < width && cells[end + 2]) {
+            end += 1;
+        }
+        let run = end + 1 - start;
+        if run < 3 {
+            return None;
+        }
+        let rest: Vec<u32> = (left + end as u32 + 1..right).collect();
+        let slot = rest
+            .iter()
+            .filter(|&&col| {
+                let p = pixel(row, col);
+                dark(p) || coloured(p)
             })
             .count();
-        hits as f64 / (right - left) as f64
+        (rest.is_empty() || slot as f64 >= 0.7 * rest.len() as f64)
+            .then_some((end + 1) as f64 / width as f64)
     };
-    let rows: Vec<f64> = (0..BAND).map(fraction).collect();
-    let clear = |r: i64| r < 0 || r >= BAND as i64 || rows[r as usize] <= 0.1;
-    (y.saturating_sub(14)..(y + 15).min(BAND)).any(|row| {
-        if rows[row as usize] < 0.6 {
-            return false;
+    (y.saturating_sub(14)..(y + 15).min(BAND))
+        .filter(|&row| {
+            let r = row as i64;
+            (1..=8).any(|d| clear(r - d)) && (1..=8).any(|d| clear(r + d))
+        })
+        .filter_map(fill)
+        .max_by(f64::total_cmp)
+}
+
+/// A deployed hero's (or siege machine's) life from its card: the intervals
+/// its health bar shows, with the lowest fill seen in each. An ability greys
+/// the card but keeps the bar; a death removes it, and a revive brings it
+/// back, starting a new interval. A gap needs two consecutive well-matched
+/// samples without a bar; samples where the card is not found (scrolled out
+/// of view) are skipped.
+pub struct Life {
+    pub hero: String,
+    pub deployed: f64,
+    /// (first, last sample with a bar, lowest fill)
+    pub alive: Vec<(f64, f64, f64)>,
+    /// A well-matched sample without a bar after the last interval.
+    pub dead_at_end: bool,
+}
+
+pub fn lives(samples: &[Sample], deploys: &[(String, f64)]) -> Vec<Life> {
+    let mut out = Vec::new();
+    let Some(first) = samples.first() else {
+        return out;
+    };
+    for (hero, deploy_t) in deploys {
+        let Some(h) = first.cards.iter().position(|c| &c.0 == hero) else {
+            continue;
+        };
+        let seen: Vec<(f64, Option<f64>)> = samples
+            .iter()
+            .filter(|s| s.t >= *deploy_t && s.cards[h].3 > 0.5)
+            .map(|s| (s.t, s.cards[h].4))
+            .collect();
+        let mut alive: Vec<(f64, f64, f64)> = Vec::new();
+        let mut open = false;
+        for (i, &(t, fill)) in seen.iter().enumerate() {
+            match fill {
+                Some(f) if open => {
+                    let last = alive.last_mut().expect("open interval");
+                    last.1 = t;
+                    last.2 = last.2.min(f);
+                }
+                Some(f) if seen.get(i + 1).is_some_and(|s| s.1.is_some()) => {
+                    alive.push((t, t, f));
+                    open = true;
+                }
+                Some(_) => {}
+                None => {
+                    if open && seen.get(i + 1).is_some_and(|s| s.1.is_none()) {
+                        open = false;
+                    }
+                }
+            }
         }
-        let r = row as i64;
-        (1..=8).any(|d| clear(r - d)) && (1..=8).any(|d| clear(r + d))
-    })
+        let dead_at_end = seen
+            .last()
+            .is_some_and(|s| s.1.is_none() && alive.last().is_none_or(|a| a.1 < s.0));
+        out.push(Life {
+            hero: hero.clone(),
+            deployed: *deploy_t,
+            alive,
+            dead_at_end,
+        });
+    }
+    out
 }
 
 /// When each hero was deployed: the first sample (after `from`) that shows a
-/// bar on a well-matched card and the next one does too.
+/// full bar (a fresh hero is at full health) on a well-matched card and the
+/// next one does too.
 pub fn deploy_times(samples: &[Sample], from: f64) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     let Some(first) = samples.first() else {
         return out;
     };
     for (h, (hero, ..)) in first.cards.iter().enumerate() {
-        let shown = |s: &Sample| s.cards[h].3 > 0.5 && s.cards[h].4;
+        let shown = |s: &Sample| s.cards[h].3 > 0.5 && s.cards[h].4.is_some_and(|f| f >= 0.9);
         if let Some(i) = (0..samples.len().saturating_sub(1))
             .find(|&i| samples[i].t >= from && shown(&samples[i]) && shown(&samples[i + 1]))
         {

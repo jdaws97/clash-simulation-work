@@ -255,7 +255,15 @@ fn one(
     let mut falls = obj([] as [(&str, Json); 0]);
     let mut stars = falls.clone();
     let mut missed = Vec::new();
+    // Death time per attacker (index into attacker_order), for the unit summary.
+    let mut deaths: Vec<Option<f64>> = Vec::new();
     while !battle.ended && battle.t < battle.max_time {
+        deaths.resize(battle.attacker_order.len(), None);
+        for (index, unit) in battle.attacker_order.iter().enumerate() {
+            if deaths[index].is_none() && !battle.unit(*unit).alive {
+                deaths[index] = Some(battle.t);
+            }
+        }
         // Match ObservedPlan.on_tick: deployments first, then scheduled actions,
         // then track, then the engine's normal combat tick.
         while battle.next_deploy < battle.deployments.len()
@@ -329,7 +337,68 @@ fn one(
         }
     }
     track(&battle, &mut curve, &mut falls, &mut stars, true);
+    deaths.resize(battle.attacker_order.len(), None);
+    for (index, unit) in battle.attacker_order.iter().enumerate() {
+        if deaths[index].is_none() && !battle.unit(*unit).alive {
+            deaths[index] = Some(battle.t);
+        }
+    }
     let reason = replay::end_reason(&battle);
+    // Unjittered rows list every attacker: when it spawned and died, its
+    // stats and the damage it dealt (to compare lifetimes with the video).
+    let units = if jitter == 0.0 {
+        arr(battle
+            .attacker_order
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| {
+                let unit = battle.unit(*unit);
+                obj([
+                    ("name", string(&unit.name)),
+                    (
+                        "level",
+                        unit.level
+                            .as_ref()
+                            .map_or(Json::Null, |level| string(level.to_string())),
+                    ),
+                    ("hero", Json::Bool(unit.is_hero)),
+                    ("max_hp", num(unit.max_hp.round())),
+                    (
+                        "dps",
+                        num((unit.dmg / unit.interval.max(1e-9) * 10.0).round() / 10.0),
+                    ),
+                    ("spawned", num(unit.spawned_at)),
+                    (
+                        "died",
+                        deaths.get(index).copied().flatten().map_or(Json::Null, num),
+                    ),
+                    ("damage", num(unit.damage_dealt.round())),
+                ])
+            }))
+    } else {
+        Json::Null
+    };
+    // Counted buildings still standing at the end (unjittered rows), in
+    // layout tiles (the engine's coordinates minus the catalog margin).
+    let standing = if jitter == 0.0 {
+        arr(battle
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.counted)
+            .map(|b| {
+                obj([
+                    ("key", string(&b.key)),
+                    ("x", num(((b.x - catalog.margin) * 10.0).round() / 10.0)),
+                    ("y", num(((b.y - catalog.margin) * 10.0).round() / 10.0)),
+                    (
+                        "hp",
+                        num((b.hp / b.max_hp.max(1e-9) * 100.0).round() / 100.0),
+                    ),
+                ])
+            }))
+    } else {
+        Json::Null
+    };
     let result = battle.result();
     Ok(obj([
         ("seed", num(seed as f64)),
@@ -345,6 +414,8 @@ fn one(
         ("stars_t", stars),
         ("missed", arr(missed)),
         ("units_left", num(result.units_left as f64)),
+        ("units", units),
+        ("standing", standing),
     ]))
 }
 

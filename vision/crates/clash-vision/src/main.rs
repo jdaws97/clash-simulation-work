@@ -1062,10 +1062,16 @@ fn run(args: &[String]) -> Result<(), String> {
                         ..*g
                     }
                 };
+                // Most-sighted first: where two stitched objects overlap, the
+                // exporter keeps the first, so this keeps the better-supported
+                // one (and the output no longer depends on hash order).
                 let stitched_json = {
                     let mut buildings = Vec::new();
                     let mut walls = Vec::new();
-                    for (k, x, y) in &stitched {
+                    let mut ordered: Vec<&(String, i64, i64)> = stitched.iter().collect();
+                    ordered
+                        .sort_by(|a, b| votes.get(*b).cmp(&votes.get(*a)).then_with(|| a.cmp(b)));
+                    for (k, x, y) in ordered {
                         let (x, y) = (x + recentre.0, y + recentre.1);
                         if k == "wall" {
                             walls.push(serde_json::json!([x, y]));
@@ -1529,6 +1535,100 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("hero-lives") => {
+            // Real hero (and siege machine) deploy and death times from the
+            // army-bar health bars, every attack: --video V --actions A
+            // --keyframes DIR --drafts DIR --out FILE [--attacks 1,2].
+            let video = flag(args, "--video")?;
+            let actions = overlay::read_json(&flag(args, "--actions")?)?;
+            let keyframes = flag(args, "--keyframes")?;
+            let drafts = flag(args, "--drafts")?;
+            let mut report = Vec::new();
+            for attack in actions["attacks"]
+                .as_array()
+                .ok_or("actions without attacks")?
+            {
+                let n = attack["attack"].as_i64().ok_or("attack without number")?;
+                if optional(args, "--attacks")
+                    .is_some_and(|list| !list.split(',').any(|a| a == n.to_string()))
+                {
+                    continue;
+                }
+                let cards = overlay::read_json(&keyframes.join(format!("attack-{n:02}.json")))?;
+                let bar_top = cards["army_cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["box"][1].as_u64())
+                    .min()
+                    .ok_or("no card boxes")? as u32;
+                let key_t = cards["keyframe"]["video_t"]
+                    .as_f64()
+                    .ok_or("keyframe without video_t")?;
+                let origin = attack["origin_video_t"].as_f64().unwrap_or(key_t);
+                let last_t = attack["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["video_interval"][0].as_f64())
+                    .fold(key_t, f64::max)
+                    + 1.0;
+                let inventory =
+                    overlay::read_json(&drafts.join(format!("attack-{n:02}.blocked.json")))?
+                        ["battle"]["inventory"]
+                        .clone();
+                let own_heroes: Option<Vec<String>> = inventory["heroes"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|h| h.as_str().map(str::to_owned))
+                        .collect()
+                });
+                let siege = inventory["siege"]
+                    .as_object()
+                    .and_then(|s| s.keys().next().cloned());
+                let templates =
+                    hero_templates(&cards, &keyframes, own_heroes.as_deref(), siege.as_deref())?;
+                let samples = heroes::read(
+                    &video,
+                    origin - 3.0,
+                    last_t + 60.0,
+                    4.0,
+                    bar_top,
+                    &templates,
+                )?;
+                let lives = heroes::lives(&samples, &heroes::deploy_times(&samples, origin - 3.0));
+                println!("attack {n}:");
+                let mut out = Vec::new();
+                let rel = |t: f64| ((t - origin) * 100.0).round() / 100.0;
+                for life in lives {
+                    let spans: Vec<String> = life
+                        .alive
+                        .iter()
+                        .map(|a| format!("{:.2}-{:.2} (min {:.2})", rel(a.0), rel(a.1), a.2))
+                        .collect();
+                    println!(
+                        "  {:16} deployed {:7.2}  bar {}{}",
+                        life.hero,
+                        rel(life.deployed),
+                        spans.join(", "),
+                        if life.dead_at_end {
+                            ", dead at end"
+                        } else {
+                            ""
+                        }
+                    );
+                    out.push(serde_json::json!({"hero": life.hero, "deployed": rel(life.deployed),
+                        "alive": life.alive.iter().map(|a| serde_json::json!(
+                            {"from": rel(a.0), "to": rel(a.1), "min_fill": (a.2 * 100.0).round() / 100.0}))
+                            .collect::<Vec<_>>(),
+                        "dead_at_end": life.dead_at_end}));
+                }
+                report.push(serde_json::json!({"attack": n, "origin_video_t": origin,
+                    "times": "seconds from origin", "heroes": out}));
+            }
+            let out = flag(args, "--out")?;
+            std::fs::write(&out, serde_json::json!({"attacks": report}).to_string())
+                .map_err(|e| format!("{}: {e}", out.display()))
+        }
         Some("hero-check") => {
             // Hero health-bar timeline for one attack: --video V --cards attack-NN.json
             // --start S --end E.
@@ -1567,7 +1667,7 @@ fn run(args: &[String]) -> Result<(), String> {
                             "{}:{:.2}{}@{},{}",
                             &c.0[..4],
                             c.3,
-                            if c.4 { "+" } else { "-" },
+                            c.4.map_or("-".to_owned(), |f| format!("+{:.2}", f)),
                             c.1,
                             c.2
                         )
