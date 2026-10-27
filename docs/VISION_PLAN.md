@@ -140,7 +140,8 @@ deleted after extraction) now runs end to end: `clash-vision deploys` ->
   heroes, fallback hero loadouts; Clan Castle troop releases are not
   extracted.
 
-Simulator against the real attacks (all three were 3-star 100%), curve mean
+Simulator against the real attacks (attacks 1 and 6: 3 stars, 100%; attack 18: 2
+stars, 87%), curve mean
 absolute error in percentage points:
 
 | Stage | Attack 1 | Attack 6 | Attack 18 |
@@ -151,7 +152,7 @@ absolute error in percentage points:
 | + strongest blocked tap snapped to legal ground | 26.5 | 16.5 | 19.6 |
 | + Siege Barracks deploy (card health bar), army's own heroes only, same fallback for heroes and siege | 14.3 | 8.9 | 20.1 |
 
-The simulator still under-predicts every attack (final 42-72% vs 100%). Known
+The simulator still under-predicts every attack (final 42-72% vs 87-100%). Known
 gaps, largest first by judgement: about a quarter of base buildings missing
 from the stitched layout, about half of late-battle taps unconfirmed by eye,
 defender levels/traps/Clan Castle assumed, hero equipment unknown.
