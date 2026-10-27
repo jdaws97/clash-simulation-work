@@ -53,7 +53,7 @@ pub(crate) fn default_operators() -> Vec<(crate::operators::Operator, usize)> {
 /// No personal profile or memory-derived inventory is used for smoke/proofs.
 pub fn synthetic_account(catalog: &crate::catalog::Catalog, th: i64) -> Json {
     let levels = [
-        ("gm", "Town Hall"),
+        ("th", "Town Hall"),
         ("camp", "Army Camp"),
         ("sf", "Spell Factory"),
         ("dsf", "Dark Spell Factory"),
@@ -70,7 +70,7 @@ pub fn synthetic_account(catalog: &crate::catalog::Catalog, th: i64) -> Json {
     .map(|(key, name)| {
         (
             (*key).to_owned(),
-            Json::Num(if *key == "gm" {
+            Json::Num(if *key == "th" {
                 th
             } else {
                 catalog.stats.max_level(name, th).unwrap_or(1)
@@ -220,7 +220,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         let flag = args[cursor].to_str().ok_or("non-UTF8 option")?;
         if !matches!(
             flag,
-            "--config" | "--out" | "--threads" | "--resume" | "--root" | "--layouts"
+            "--config" | "--out" | "--threads" | "--resume" | "--root" | "--layouts" | "--refs"
         ) {
             return Err(format!("unknown basesearch option {flag}"));
         }
@@ -240,7 +240,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         println!("{}", crate::util::encode(&receipt));
         return Ok(());
     }
-    if !matches!(command, "run" | "smoke" | "score" | "mutate") {
+    if !matches!(command, "run" | "smoke" | "score" | "mutate" | "novelty") {
         return Err(USAGE.to_owned());
     }
     let config = if command == "smoke" {
@@ -295,9 +295,14 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         catalog: catalog.clone(),
     };
     let th = integer(&config, "town_hall", 16)? as i64;
+    if command == "novelty" {
+        return novelty(&context, &options);
+    }
     let mut compiler = Compiler::load(&root, &catalog.stats)?;
+    // Ranked matches a base against higher-TH attackers; war needs equal THs.
+    let attacker_th = integer(&config, "attacker_town_hall", th as usize)? as i64;
     compiler.library.user = if config.get("synthetic_account") == Some(&Json::Bool(true)) {
-        synthetic_account(&catalog, th)
+        synthetic_account(&catalog, attacker_th)
     } else {
         let path = config
             .get("account")
@@ -472,6 +477,40 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                     }
                 }
                 println!("seed {k} {}: {made} mutations", operator.name());
+            }
+        }
+        // Spatial crossovers of every ordered seed pair: x-A-B-I.json.
+        let crossovers = integer(&config, "crossovers_per_pair", 0)?;
+        for (a, first) in settings.seed_layouts.iter().enumerate() {
+            for (b, second) in settings.seed_layouts.iter().enumerate() {
+                if a == b || crossovers == 0 {
+                    continue;
+                }
+                let mut made = 0;
+                let mut last = String::new();
+                for attempt in 0..crossovers * 8 {
+                    if made == crossovers {
+                        break;
+                    }
+                    let seed = (a * 1_000_003 + b * 10_007 + attempt * 7919) as u64;
+                    match crate::crossover::crossover(
+                        &context,
+                        first,
+                        second,
+                        seed,
+                        crate::repair::RepairLimits::default(),
+                    ) {
+                        Ok(proposal) => {
+                            write(
+                                &out.join(format!("x-{a}-{b}-{made}.json")),
+                                &proposal.candidate.engine_json(),
+                            )?;
+                            made += 1;
+                        }
+                        Err(error) => last = format!("{error:?}"),
+                    }
+                }
+                println!("crossover {a}x{b}: {made} children {last}");
             }
         }
         return Ok(());
@@ -867,6 +906,45 @@ fn score(
     )
 }
 
+/// Distance of each `--layouts` file to its nearest `--refs` file (building
+/// displacement in tiles, wall mismatch fraction), best of 8 symmetries.
+fn novelty(context: &Context, options: &BTreeMap<&str, PathBuf>) -> Result<(), String> {
+    let load = |key: &str| -> Result<Vec<(String, crate::novelty::Shape)>, String> {
+        let list = options
+            .get(key)
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| format!("novelty requires {key} A.json,B.json,..."))?;
+        list.split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|path| {
+                let layout = crate::layout::Layout::load(Path::new(path)).map_err(|error| {
+                    format!("{path}: {}", crate::util::encode(&error.to_json()))
+                })?;
+                let shape = crate::novelty::Shape::of(context, &layout)
+                    .map_err(|error| format!("{path}: {error:?}"))?;
+                Ok((path.to_owned(), shape))
+            })
+            .collect()
+    };
+    let (layouts, refs) = (load("--layouts")?, load("--refs")?);
+    for (path, shape) in &layouts {
+        let mut rows: Vec<_> = refs
+            .iter()
+            .filter(|(r, _)| r != path)
+            .map(|(r, other)| (r, crate::novelty::distance(shape, other)))
+            .collect();
+        rows.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+        if let Some((nearest, (moved, walls))) = rows.first() {
+            println!(
+                "{path}: nearest {nearest}  buildings moved {moved:.2} tiles  walls differ {:.0}%",
+                walls * 100.0
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Human seed layouts (`seed_layouts`: paths). A transcription often misses a
 /// few walls; the missing ones go on free tiles of the map's border rows, where
 /// the generator also parks spare walls, so the seed admits under the search's
@@ -945,6 +1023,13 @@ fn seed_layouts(
             for (key, field) in fields.iter_mut() {
                 if key == "walls" {
                     *field = Json::Arr(walls.clone());
+                }
+                // IDs follow list order; sorting by key gives seeds with the
+                // same inventory the same owned IDs, so crossover can mix them.
+                if key == "buildings" || key == "traps" {
+                    if let Json::Arr(items) = field {
+                        items.sort_by(|a, b| a.at("key").str().cmp(b.at("key").str()));
+                    }
                 }
             }
         }

@@ -159,3 +159,43 @@ seed). A good human base is a local optimum for every single move the search
 has, which explains why the seeded search returned rb02 unchanged. Improving
 on human bases needs multi-move or structural proposals and more battles per
 comparison, not longer runs of the current loop.
+
+## 2026-10-27 — attacker Town Hall bug; first real calibration match
+
+`synthetic_account` wrote the Town Hall level under `gm` (the Gold Mine key),
+so every synthetic attacker account defaulted to TH16; TH16 results above are
+unaffected, but no TH17/TH18 synthetic attacker ever existed. Fixed (`th`), and
+`attacker_town_hall` (default `town_hall`) now sets the attacker separately:
+ranked matches the user's TH16 base against TH17/TH18 attackers.
+
+The user's ranked defenses in the battle log (23): TH17 attackers 3-starred
+10 of 17, TH16 5 of 5, TH15 1 of 1 — 70% overall. Against TH16 attackers the
+sim gave 35%; against max TH18 attackers (150 groups, per-family population):
+
+| Layout | 3★ | Destruction | Objective vs user's base |
+|---|---|---|---|
+| user's base | 71.5% | 94.7% | — |
+| rb02 | 60.6% | 92.2% | +1.39 [−0.27, +3.04] |
+| rb06 | 62.3% | 92.1% | +1.95 [+0.44, +3.45] |
+| rb10 | 70.7% | 94.8% | −0.21 [−1.55, +1.12] |
+
+With the right attacker TH the sim reproduces the user's real three-star rate
+on their own base (one base, n=23 real defenses: a single calibration point,
+not a validation of cross-base ranking). The ranking matches the TH16-attacker
+one. Ranked base scoring should use `attacker_town_hall: 18` (or 17).
+
+## 2026-10-27 — novelty measure
+
+Goal (user): a TH16 base nobody has seen that scores as well as the best human
+bases. `basesearch novelty --layouts ... --refs ...` reports, for each layout,
+its nearest reference: mean building displacement (greedy per-type matching
+of centres, best of the board's 8 symmetries) and the fraction of walls not
+shared. Traps are ignored (invisible to attackers).
+
+- Distinct human TH16 bases (user's + rb01-rb10): nearest neighbour
+  11.4-15.2 tiles, 72-85% of walls differ.
+- rb02 single-operator mutations: 0-3.8 tiles, 0% walls; the seeded search
+  winner: 0.0 / 0%.
+- Crossovers of public bases (seeds sorted by key so IDs align; the user's
+  base does not cross with them because its levels differ): 0.4-9.2 tiles,
+  5-49% walls — between parents, not yet new.

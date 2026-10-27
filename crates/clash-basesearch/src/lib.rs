@@ -9,6 +9,7 @@ pub mod crossover;
 pub mod diagnostics;
 pub mod eval;
 pub mod generate;
+pub mod novelty;
 pub mod operators;
 pub mod oracle;
 pub mod proof;
