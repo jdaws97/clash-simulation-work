@@ -36,6 +36,11 @@ pub struct Settings {
     pub crossover_every: usize,
     /// Human layouts that replace generated immigrants (empty: generator only).
     pub seed_layouts: Vec<AdmittedLayout>,
+    /// Account layout whose inventory, levels, heroes and CC generated
+    /// immigrants use (None: the synthetic max-level template).
+    pub template: Option<AdmittedLayout>,
+    /// Generator styles fresh immigrants are drawn from.
+    pub immigrant_styles: Vec<Style>,
 }
 
 impl Settings {
@@ -59,6 +64,21 @@ impl Settings {
             ("racing", Json::Bool(self.racing)),
             ("immigrant_every", num(self.immigrant_every)),
             ("crossover_every", num(self.crossover_every)),
+            (
+                "template",
+                self.template
+                    .as_ref()
+                    .map_or(Json::Null, |base| string(base.physical_identity())),
+            ),
+            (
+                "immigrant_styles",
+                Json::Arr(
+                    self.immigrant_styles
+                        .iter()
+                        .map(|style| string(format!("{style:?}")))
+                        .collect(),
+                ),
+            ),
             (
                 "seed_layouts",
                 Json::Arr(
@@ -94,6 +114,7 @@ impl Settings {
             || self.immigrant_every == 0
             || self.crossover_every == 0
             || self.operator_weights.is_empty()
+            || self.immigrant_styles.is_empty()
             || self.operator_weights.iter().any(|(_, weight)| *weight == 0)
             || !(0.0..1.0).contains(&self.alpha)
             || self.alpha == 0.0
@@ -246,9 +267,14 @@ fn proposals(
                 }
             }
         } else if fresh {
-            let style = Style::ALL[state.rng.index(Style::ALL.len())];
+            let style = settings.immigrant_styles[state.rng.index(settings.immigrant_styles.len())];
             let zone = TownHallZone::ALL[state.rng.index(3)];
-            match crate::generate::preset(context, settings.town_hall, style, zone, seed) {
+            let generated = match &settings.template {
+                Some(template) => crate::generate::generate(context, template, style, zone, seed)
+                    .map(|proposal| proposal.candidate),
+                None => crate::generate::preset(context, settings.town_hall, style, zone, seed),
+            };
+            match generated {
                 Ok(base) => (
                     base,
                     object([

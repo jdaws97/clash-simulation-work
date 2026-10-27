@@ -84,6 +84,8 @@ fn settings() -> Settings {
         immigrant_every: 5,
         crossover_every: 7,
         seed_layouts: Vec::new(),
+        template: None,
+        immigrant_styles: Style::ALL.to_vec(),
     }
 }
 

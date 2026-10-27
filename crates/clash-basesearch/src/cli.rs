@@ -324,18 +324,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             // `template_layout` lends its inventory, levels, defending heroes and
             // CC troops (an account's own base); every position is re-placed.
             let template = match config.get("template_layout").and_then(Json::opt_str) {
-                Some(path) => {
-                    let layout = crate::layout::Layout::load(Path::new(path)).map_err(|error| {
-                        format!("{path}: {}", crate::util::encode(&error.to_json()))
-                    })?;
-                    crate::layout::admit(
-                        layout,
-                        &context.rules,
-                        context.catalog.clone(),
-                        &AdmissionPolicy::default(),
-                    )
-                    .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?
-                }
+                Some(path) => seed_layout(&context, th, path)?,
                 None => crate::generate::template(&context, th).map_err(|e| format!("{e:?}"))?,
             };
             let first = integer(&config, "generate_first_seed", 0)?;
@@ -521,6 +510,24 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         immigrant_every: integer(&config, "immigrant_every", 5)?,
         crossover_every: integer(&config, "crossover_every", 7)?,
         seed_layouts: seed_layouts(&context, th, &config)?,
+        template: config
+            .get("template_layout")
+            .and_then(Json::opt_str)
+            .map(|path| seed_layout(&context, th, path))
+            .transpose()?,
+        immigrant_styles: match config.get("immigrant_styles") {
+            Some(names) => names
+                .arr()
+                .iter()
+                .map(|name| {
+                    Style::ALL
+                        .into_iter()
+                        .find(|style| format!("{style:?}") == name.str())
+                        .ok_or_else(|| format!("unknown generator style {}", name.str()))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            None => Style::ALL.to_vec(),
+        },
     };
     settings.validate()?;
     if settings.mode == "war" && account.town_hall != th {
@@ -1166,6 +1173,20 @@ fn seed_layouts(
     let Some(paths) = config.get("seed_layouts") else {
         return Ok(Vec::new());
     };
+    paths
+        .arr()
+        .iter()
+        .map(|path| seed_layout(context, th, path.str()))
+        .collect()
+}
+
+/// One layout admitted under the search's all-walls policy, missing walls
+/// completed on the map's border rows (also used for `template_layout`).
+fn seed_layout(
+    context: &Context,
+    th: i64,
+    path: &str,
+) -> Result<crate::layout::AdmittedLayout, String> {
     let want = context
         .rules
         .town_halls
@@ -1176,9 +1197,7 @@ fn seed_layouts(
         require_all_walls: true,
         ..AdmissionPolicy::default()
     };
-    let mut out = Vec::new();
-    for path in paths.arr() {
-        let path = path.str();
+    {
         let mut value = read(Path::new(path))?;
         let mut taken = std::collections::BTreeSet::new();
         for b in value.at("buildings").arr() {
@@ -1250,7 +1269,6 @@ fn seed_layouts(
         let base = crate::layout::admit(layout, &context.rules, context.catalog.clone(), &policy)
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
         println!("seed layout {path}: {added} border walls added");
-        out.push(base);
+        Ok(base)
     }
-    Ok(out)
 }
