@@ -1063,6 +1063,25 @@ fn run(args: &[String]) -> Result<(), String> {
                     motions.len()
                 );
                 let base_grid = geometry::Grid::from_json(&base["grid"])?;
+                // Ground no troop or hero can be dropped on (stitched-base tiles):
+                // every building and its 1-tile border, and every wall.
+                let mut forbidden: std::collections::HashSet<(i64, i64)> = Default::default();
+                for (k, x, y) in &stitched {
+                    let (s, border) = if k == "wall" { (1, 0) } else { (size_of(k), 1) };
+                    for i in -border..s + border {
+                        for j in -border..s + border {
+                            forbidden.insert((x + i, y + j));
+                        }
+                    }
+                }
+                let deployable =
+                    |aligned: Option<(geometry::Grid, usize)>, x: f64, y: f64| match aligned {
+                        Some((grid, hits)) if hits >= 8 => {
+                            let (u, v) = grid.unproject(x, y);
+                            !forbidden.contains(&(u.floor() as i64, v.floor() as i64))
+                        }
+                        _ => true,
+                    };
                 // Pass 1: the tap point of every action and, where the frame's
                 // own layout matches the base, that frame's grid in base tile
                 // coordinates.
@@ -1104,27 +1123,6 @@ fn run(args: &[String]) -> Result<(), String> {
                         .collect();
                     recent.retain(|r| start - r.0 < 0.5);
                     let exclude: Vec<(f64, f64)> = recent.iter().map(|r| (r.1, r.2)).collect();
-                    let any =
-                        deploy::locate(&before, &after, &radii, Some(&mask), &[], Some(&gone));
-                    let away =
-                        deploy::locate(&before, &after, &radii, Some(&mask), &exclude, Some(&gone));
-                    // A tap repeated on the previous spot shows no new disc
-                    // elsewhere: when the best disc away from earlier taps is
-                    // much weaker than the best overall, the tap repeats it.
-                    let (x, y, r, score, repeat) = match (any, away, recent.last()) {
-                        (Some(a), Some(b), Some(last)) if b.3 < 0.6 * a.3 => {
-                            (last.1, last.2, a.2, a.3, true)
-                        }
-                        (Some(a), None, Some(last)) if !exclude.is_empty() => {
-                            (last.1, last.2, a.2, a.3, true)
-                        }
-                        (_, Some(b), _) if b.3 >= 40.0 => (b.0, b.1, b.2, b.3, false),
-                        _ => {
-                            println!("  {start:7.2} {card}: no disc");
-                            continue;
-                        }
-                    };
-                    recent.push((start, x, y));
                     let aligned = frame_layout.as_ref().and_then(|fl| {
                         let grid = geometry::Grid::from_json(&fl["grid"]).ok()?;
                         let (dx, dy, hits, second) =
@@ -1142,6 +1140,39 @@ fn run(args: &[String]) -> Result<(), String> {
                             hits,
                         ))
                     });
+                    // Troops land only on deployable ground; spells anywhere.
+                    let spell = card.ends_with("Spell");
+                    let pick = |exclude: &[(f64, f64)]| {
+                        deploy::locate_all(
+                            &before,
+                            &after,
+                            &radii,
+                            Some(&mask),
+                            exclude,
+                            Some(&gone),
+                        )
+                        .into_iter()
+                        .find(|c| spell || deployable(aligned, c.0, c.1))
+                    };
+                    let any = pick(&[]);
+                    let away = pick(&exclude);
+                    // A tap repeated on the previous spot shows no new disc
+                    // elsewhere: when the best disc away from earlier taps is
+                    // much weaker than the best overall, the tap repeats it.
+                    let (x, y, r, score, repeat) = match (any, away, recent.last()) {
+                        (Some(a), Some(b), Some(last)) if b.3 < 0.6 * a.3 => {
+                            (last.1, last.2, a.2, a.3, true)
+                        }
+                        (Some(a), None, Some(last)) if !exclude.is_empty() => {
+                            (last.1, last.2, a.2, a.3, true)
+                        }
+                        (_, Some(b), _) if b.3 >= 40.0 => (b.0, b.1, b.2, b.3, false),
+                        _ => {
+                            println!("  {start:7.2} {card}: no disc");
+                            continue;
+                        }
+                    };
+                    recent.push((start, x, y));
                     taps.push(Tap {
                         card: card.to_owned(),
                         start,
@@ -1207,13 +1238,6 @@ fn run(args: &[String]) -> Result<(), String> {
                         .iter()
                         .map(|f| f * frame_tile)
                         .collect();
-                    let Some((x, y, r, score)) =
-                        deploy::locate(&before, &after, &radii, Some(&mask), &[], Some(&gone))
-                            .filter(|d| d.3 >= 40.0)
-                    else {
-                        println!("  {deploy_t:7.2} {hero}: hero deployed, no disc");
-                        continue;
-                    };
                     let aligned = frame_layout.as_ref().and_then(|fl| {
                         let grid = geometry::Grid::from_json(&fl["grid"]).ok()?;
                         let (dx, dy, hits, second) =
@@ -1229,6 +1253,14 @@ fn run(args: &[String]) -> Result<(), String> {
                             hits,
                         ))
                     });
+                    let Some((x, y, r, score)) =
+                        deploy::locate_all(&before, &after, &radii, Some(&mask), &[], Some(&gone))
+                            .into_iter()
+                            .find(|d| d.3 >= 40.0 && deployable(aligned, d.0, d.1))
+                    else {
+                        println!("  {deploy_t:7.2} {hero}: hero deployed, no disc");
+                        continue;
+                    };
                     taps.push(Tap {
                         card: hero,
                         start: deploy_t,

@@ -180,6 +180,20 @@ pub fn locate(
     exclude: &[(f64, f64)],
     gone: Option<&RgbImage>,
 ) -> Option<(f64, f64, f64, f64)> {
+    locate_all(before, after, radii, mask, exclude, gone)
+        .into_iter()
+        .next()
+}
+
+/// Every candidate disc that passes the checks, strongest first (see `locate`).
+pub fn locate_all(
+    before: &RgbImage,
+    after: &[RgbImage],
+    radii: &[f64],
+    mask: Option<&GrayImage>,
+    exclude: &[(f64, f64)],
+    gone: Option<&RgbImage>,
+) -> Vec<(f64, f64, f64, f64)> {
     let (width, height) = (before.width() as usize, before.height() as usize);
     let step = 2;
     let (gw, gh) = (width.div_ceil(step), height.div_ceil(step));
@@ -254,12 +268,13 @@ pub fn locate(
         strongest < 0.5 * c.3
     };
     top.into_iter()
-        .find(|c| {
+        .filter(|c| {
             round_disc(&whites[c.4], width, height, c.0, c.1, c.2)
                 && pale(&after[c.4], c.0, c.1, c.2)
                 && vanished(c)
         })
         .map(|c| (c.0, c.1, c.2, c.3))
+        .collect()
 }
 
 /// The disc is a translucent grey-white: inside it the colour channels stay
