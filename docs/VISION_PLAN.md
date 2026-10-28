@@ -610,3 +610,25 @@ shows defending heroes at levels 20, 76, 100 and 110, not the assumed maxed
 four); (2) whether the Life Aura applies to the Warden himself (the engine
 excludes him, `heroes.rs` moving_auras); (3) Healer and Invisibility placement
 relative to him.
+
+Who shoots the simulated Warden (the hero trace's aiming defenses, seed rows,
+all 18 attacks): X-Bow 331 Warden-seconds, Firespitter 127, Mortar 94,
+Scattershot 87, Ricochet 68, Archer Tower 42, others below 35. The video layouts
+carry no building modes, so X-Bows run in the engine's default ground mode
+(longest range). All X-Bows on `both` (`local/vision/replays-xbow-both`): mean
+final 69.6 (baseline 68.8), MAE 13.2, median Warden life 55 s (44 s). Real
+X-Bow modes should be read from the layout, but they are not the main gap
+either.
+
+**Badge tracker** (`clash-vision hero-track`, `badges.rs`). Attacking units
+show a fixed-size health bar (about 59x6 px at 1280x576) with a level badge
+(22x14 px) to its left; `badges::find` finds bars by colour runs and keeps a
+greyscale patch of the badge, and `hero-track` matches it against an example
+badge of each hero whose level no other hero shares (`--examples
+"VIDEO_T:BX,BY=LEVEL"`), aligns the frame to the stitched base as `locate`
+does and reports the hero's tile and bar fill. The Warden's own badge scores
+0.88-1.00 against the example; other bars score at most 0.31. But the bar is
+shown only briefly after a hero is hit: one-second frames with the Warden's
+badge were 2 in attack 3 (both too zoomed in to align) and none in attacks 6
+and 18. That fits a real Warden who is rarely hit, and it means his path needs
+a unit-sprite detector (V3), not badges.

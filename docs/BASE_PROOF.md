@@ -426,3 +426,63 @@ snipe ADs / Earthquake + Giant Arrow + Rocket Backpack through compartments.
 The playbook attacker does not exploit a base's weak side, so generated
 layouts are not penalised for having one. Generation is paused pending an
 adaptive (red-team) attacker.
+
+## 2026-10-28 — red-team side sweep and the first pipeline bases
+
+**Side sweep** (`attackers.sides: "sweep"`, ad84733): every army instance plays
+all four opposite-side pairs (same armies, seeds, skills) and the attacker keeps
+the pair worst for the defender, so a weak side is punished as a scouting human
+would punish it. Real TH17 armies, oracle, seed 7777, 170 groups: user's base
+74% 3★, rb06 61%, Design-116 58% (its 3-7 pair concedes twice the 0-4 pair:
+44% vs 22%), Design-116 + CC E + Rage/Poison 45%. Generation resumes under it.
+
+**Candidates.** 640 Design layouts from the user's 2026-10-21 base (8 families
+x 80 seeds: `u3` inside 0.7 / TH offset 12, default, `keep` 2, `pillars` 20,
+`wide`, and `mix` variants that deal the outer ring round-robin by type);
+307 with at most 15 hole tiles. Ranked screen (real TH17 armies, oracle, drawn
+sides, seed 4242, 85 groups): `u3` and `u3mix` take 26 of the top 30.
+
+**Ranked pipeline** (`clash basesearch design`, `local/night/final/ranked.json`):
+top 24 re-screened on 170 groups (seed 4243), 8 finalists swept (170 groups,
+seed 7777), setup of the best 2 (119 groups, seed 5151), confirmation of
+everything on a fresh seed with the sweep (255 groups, seed 9001):
+
+| Layout | vs user's base | 3★ (worst pair) | Stars | Destruction |
+|---|---|---|---|---|
+| user's base | — | 74% | 2.71 | 97.0 |
+| rb06 | +2.59 [+1.74, +3.44] | 61% | 2.56 | 92.0 |
+| Design-226 (u3mix) | +2.20 [+1.48, +2.91] | 57% | 2.57 | 93.2 |
+| Design-259 (u3mix) | +1.54 [+0.70, +2.37] | 64% | 2.63 | 94.0 |
+| **Design-226 + setup** | **+3.73 [+2.98, +4.48]** | **50%** | 2.49 | 90.6 |
+| Design-259 + setup | +2.61 [+1.78, +3.44] | 58% | 2.55 | 92.8 |
+
+Design-226's sweep pairs were even (36-39% 3★ each), no weak side. Its setup
+kept CC E (2 Ice Golem, Furnace, 2 Archer) and Spell Towers Rage +
+Invisibility; Infernos stay single, and planned traps lost (-1.11
+[-2.17, -0.05]), so the generator's trap positions stay. Build guide:
+`local/night/final/ranked/guides/Design-226-setup/guide.html`. Caveats: one
+engine whose attacks undershoot real top-player attacks (VISION_PLAN), 17
+logged armies, TH17 only; TH survival stays near 0-3% for every base.
+
+**War pipeline** (`local/night/final/war.json`, war objective, real TH16
+armies): top 24 war candidates re-screened (220 groups, seed 4243), 8
+finalists swept (220 groups, seed 7777), setup of the best 2 (150 groups,
+seed 5151), confirmation with the sweep on a fresh seed (300 groups, seed 9001):
+
+| Layout | vs user's base | 3★ (worst pair) | Stars | Destruction |
+|---|---|---|---|---|
+| user's base | — | 68% | 2.66 | 94.9 |
+| rb06 | +15.86 [+10.03, +21.69] | 54% | 2.53 | 90.5 |
+| Design-248 (defmix) | +14.27 [+8.85, +19.69] | 55% | 2.55 | 92.2 |
+| Design-206 (u3mix) | +12.72 [+6.70, +18.73] | 56% | 2.56 | 93.3 |
+| Design-248 + setup | +23.94 [+18.19, +29.69] | 46% | 2.46 | 88.8 |
+| **Design-206 + setup** | **+28.34 [+22.66, +34.02]** | **42%** | 2.42 | 89.5 |
+
+Design-206 + setup's four pairs are even (23-28% three-star rate per pair);
+Design-248 + setup keeps a weaker 0-4 pair (33% vs 19%). Design-206's setup kept
+CC A (Inferno Dragon, Furnace, Ice Golem), Spell Towers Rage + Poison (+10.7,
+the biggest single gain), single Infernos, and planned traps (+2.07, not
+significant on its own). Build guide:
+`local/night/final/war/guides/Design-206-setup/guide.html`. The same caveats
+apply; war values are on the war objective (units of 3★ rate, stars and
+destruction), not trophies.

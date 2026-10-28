@@ -1,6 +1,7 @@
 //! clash-vision: trained detectors for attack-video frames (see docs/VISION_PLAN.md).
 
 mod assist;
+mod badges;
 mod bar;
 mod candidates;
 mod dataset;
@@ -132,6 +133,44 @@ fn optional<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|arg| arg == name)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
+}
+
+/// A frame's grid and its whole-tile shift onto the stitched base: the
+/// detector at zooms 14-34 px per tile, the guess whose layout lands the most
+/// base objects kept when it clearly beats the next shift (6+ hits, 3 ahead).
+fn align_frame(
+    model: &model::Detector,
+    classes: &[String],
+    sizes: &[(String, f64)],
+    rgb: &image::RgbImage,
+    options: &layout::Options<'_>,
+    base_tiles: &std::collections::HashSet<(String, i64, i64)>,
+) -> Result<Option<(geometry::Grid, i64, i64)>, String> {
+    let mut best: Option<(usize, usize, f64, serde_json::Value)> = None;
+    for guess in (14..=34).step_by(2) {
+        let image = dataset::Image {
+            name: "frame".to_owned(),
+            width: rgb.width() as usize,
+            height: rgb.height() as usize,
+            tile_px: guess as f64,
+            village: [0.0, 0.0, rgb.width() as f64, rgb.height() as f64],
+            grid: None,
+            pixels: rgb.clone().into_raw(),
+            instances: Vec::new(),
+        };
+        if let Ok(l) = layout::build(model, classes, sizes, &image, options) {
+            let (_, _, hits, second) = deploy::align(&deploy::layout_tiles(&l), base_tiles);
+            let c = l["coherence"].as_f64().unwrap_or(0.0);
+            if best.as_ref().is_none_or(|b| (hits, c) > (b.0, b.2)) {
+                best = Some((hits, second, c, l));
+            }
+        }
+    }
+    let Some((_, _, _, l)) = best.filter(|b| b.0 >= 6 && b.0 >= b.1 + 3) else {
+        return Ok(None);
+    };
+    let (dx, dy, _, _) = deploy::align(&deploy::layout_tiles(&l), base_tiles);
+    Ok(Some((geometry::Grid::from_json(&l["grid"])?, dx, dy)))
 }
 
 /// Evaluate the held-out images at three zoom levels; print a summary and save JSON.
@@ -1825,6 +1864,217 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("badges") => {
+            // Debug: attacking-unit bars and their badge glyphs in one image:
+            // --image PNG [--bottom Y].
+            let image = image::open(flag(args, "--image")?)
+                .map_err(|e| e.to_string())?
+                .to_rgb8();
+            let bottom = optional(args, "--bottom")
+                .map_or(Ok(460), str::parse)
+                .map_err(|e| format!("--bottom: {e}"))?;
+            for badge in badges::find(&image, bottom) {
+                println!(
+                    "bar at ({}, {}) {} fill {:.2} ({} of {} px), {} glyphs",
+                    badge.bar_x,
+                    badge.bar_y,
+                    badge.colour,
+                    badge.fill(),
+                    badge.filled,
+                    badge.slot,
+                    badge.glyphs.len()
+                );
+                for glyph in &badge.glyphs {
+                    println!(
+                        "{}
+",
+                        badges::glyph_string(glyph)
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("hero-track") => {
+            // Attacking heroes' paths from their level badges: every --every
+            // seconds (default 2), green bars whose badge reads the level of
+            // exactly one hero of the army are that hero; the frame is aligned
+            // to the attack's stitched base (as `locate`) and the hero's feet,
+            // about 28 px below the bar, become a base tile.
+            // --video V --actions A --keyframes DIR --drafts DIR --deploys D
+            // --weights W --rules R --examples "VIDEO_T:BX,BY=LEVEL;..."
+            // --out FILE [--attacks 1,2] [--every S].
+            let video = flag(args, "--video")?;
+            let actions = overlay::read_json(&flag(args, "--actions")?)?;
+            let keyframes = flag(args, "--keyframes")?;
+            let drafts = flag(args, "--drafts")?;
+            let deploys = overlay::read_json(&flag(args, "--deploys")?)?;
+            let (model, classes) = train::load(&flag(args, "--weights")?)?;
+            let sizes = overlay::sizes(&flag(args, "--rules")?)?;
+            let every: f64 = optional(args, "--every")
+                .map_or(Ok(2.0), str::parse)
+                .map_err(|e| format!("--every: {e}"))?;
+            let parse = |s: &str| s.trim().parse::<f64>().map_err(|e| format!("{s}: {e}"));
+            // Digit templates from known badges.
+            let mut examples = Vec::new();
+            for example in optional(args, "--examples").ok_or("--examples")?.split(';') {
+                let (at, level) = example.split_once('=').ok_or("example is T:BX,BY=LEVEL")?;
+                let (t, xy) = at.split_once(':').ok_or("example is T:BX,BY=LEVEL")?;
+                let (bx, by) = xy.split_once(',').ok_or("example is T:BX,BY=LEVEL")?;
+                let (t, bx, by) = (parse(t)?, parse(bx)?, parse(by)?);
+                let rgb = video::frame_at(&video, t, 1280, 576)?;
+                let badge = badges::find(&rgb, 460)
+                    .into_iter()
+                    .min_by_key(|b| {
+                        (b.bar_x as i64 - bx as i64).abs() + (b.bar_y as i64 - by as i64).abs()
+                    })
+                    .ok_or_else(|| format!("no badge in the frame at {t}"))?;
+                examples.push((badge, level.trim().to_owned()));
+            }
+            let min_similarity: f64 = optional(args, "--min-similarity")
+                .map_or(Ok(0.8), str::parse)
+                .map_err(|e| format!("--min-similarity: {e}"))?;
+            let mut mask = hud::load_for(&keyframes.join("x"))
+                .unwrap_or_else(|| image::GrayImage::new(1280, 576));
+            for y in 460..576 {
+                for x in 0..1280 {
+                    mask.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+            let options = layout::Options {
+                threshold: 0.3,
+                mask: Some(&mask),
+                bank: None,
+                caps_dir: None,
+            };
+            let mut report = Vec::new();
+            for attack in actions["attacks"]
+                .as_array()
+                .ok_or("actions without attacks")?
+            {
+                let n = attack["attack"].as_i64().ok_or("attack without number")?;
+                if optional(args, "--attacks")
+                    .is_some_and(|list| !list.split(',').any(|a| a == n.to_string()))
+                {
+                    continue;
+                }
+                let Some(stitched) = deploys["attacks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a["attack"].as_i64() == Some(n))
+                else {
+                    continue;
+                };
+                let base_tiles = deploy::layout_tiles(&stitched["base"]);
+                let inventory =
+                    overlay::read_json(&drafts.join(format!("attack-{n:02}.blocked.json")))?
+                        ["battle"]["inventory"]
+                        .clone();
+                // Heroes whose level no other hero of the army shares.
+                let levels: Vec<(String, String)> = inventory["heroes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| h.as_str())
+                    .filter_map(|h| {
+                        inventory["read_levels"][h]
+                            .as_i64()
+                            .map(|l| (h.to_owned(), l.to_string()))
+                    })
+                    .collect();
+                let unique: Vec<(String, String)> = levels
+                    .iter()
+                    .filter(|(_, l)| levels.iter().filter(|(_, m)| m == l).count() == 1)
+                    .cloned()
+                    .collect();
+                let origin = attack["origin_video_t"].as_f64().unwrap_or(0.0);
+                let end = attack["video_t_end"].as_f64().unwrap_or(origin + 180.0);
+                println!(
+                    "attack {n}: tracking {}",
+                    unique
+                        .iter()
+                        .map(|(h, l)| format!("{h} ({l})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let mut tracks: Vec<(String, Vec<serde_json::Value>)> = unique
+                    .iter()
+                    .map(|(h, _)| (h.clone(), Vec::new()))
+                    .collect();
+                let mut t = origin;
+                while t <= end {
+                    let rgb = video::frame_at(&video, t, 1280, 576)?;
+                    if std::env::var_os("TRACK_DEBUG").is_some() {
+                        for b in badges::find(&rgb, 460) {
+                            eprintln!(
+                                "{t:.1} bar ({}, {}) {} masked {} read {:?}",
+                                b.bar_x,
+                                b.bar_y,
+                                b.colour,
+                                mask.get_pixel(b.bar_x, b.bar_y).0[0],
+                                examples
+                                    .iter()
+                                    .map(|(e, level)| format!(
+                                        "{level}:{:.2}",
+                                        badges::similarity(e, &b)
+                                    ))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                    let seen: Vec<(String, badges::Badge)> = badges::find(&rgb, 460)
+                        .into_iter()
+                        .filter(|b| b.colour != 'r' || b.fill() < 0.35)
+                        .filter(|b| mask.get_pixel(b.bar_x, b.bar_y).0[0] == 0)
+                        .filter_map(|b| {
+                            // The example badge it matches best, if that level is
+                            // one hero's alone and the match is close.
+                            let (level, score) = examples
+                                .iter()
+                                .map(|(e, level)| (level, badges::similarity(e, &b)))
+                                .max_by(|a, c| a.1.total_cmp(&c.1))?;
+                            let hero = unique.iter().find(|(_, l)| l == level)?;
+                            (score >= min_similarity).then(|| (hero.0.clone(), b))
+                        })
+                        .collect();
+                    if !seen.is_empty() {
+                        if let Some((grid, dx, dy)) =
+                            align_frame(&model, &classes, &sizes, &rgb, &options, &base_tiles)?
+                        {
+                            for (hero, badge) in seen {
+                                let px = badge.bar_x as f64 + badge.slot as f64 / 2.0;
+                                let py = badge.bar_y as f64 + 28.0;
+                                let (gx, gy) = grid.unproject(px, py);
+                                let rel = ((t - origin) * 100.0).round() / 100.0;
+                                if let Some((_, track)) =
+                                    tracks.iter_mut().find(|(h, _)| *h == hero)
+                                {
+                                    track.push(serde_json::json!([
+                                        rel,
+                                        ((gx + dx as f64) * 10.0).round() / 10.0,
+                                        ((gy + dy as f64) * 10.0).round() / 10.0,
+                                        (badge.fill() * 100.0).round() / 100.0
+                                    ]));
+                                }
+                            }
+                        }
+                    }
+                    t += every;
+                }
+                for (hero, track) in &tracks {
+                    println!("  {hero}: {} positions", track.len());
+                }
+                report.push(serde_json::json!({"attack": n, "origin_video_t": origin,
+                    "times": "seconds from origin; [t, tile x, tile y, bar fill]",
+                    "heroes": tracks.iter().map(|(h, track)| serde_json::json!({"hero": h, "track": track})).collect::<Vec<_>>()}));
+            }
+            std::fs::write(
+                flag(args, "--out")?,
+                serde_json::to_string_pretty(&serde_json::json!({"attacks": report}))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        }
         Some("locate") => {
             // Base tile under screen points, for hand-checked ledgers:
             // --video V --keyframes DIR --deploys D --weights W --rules R
@@ -1864,34 +2114,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 let (px, py) = xy.split_once(',').ok_or("point is T:PX,PY")?;
                 let (t, px, py) = (parse(t)?, parse(px)?, parse(py)?);
                 let rgb = video::frame_at(&video, t, 1280, 576)?;
-                let mut best: Option<(usize, usize, f64, serde_json::Value)> = None;
-                for guess in (14..=34).step_by(2) {
-                    let image = dataset::Image {
-                        name: format!("{n}@{t}"),
-                        width: 1280,
-                        height: 576,
-                        tile_px: guess as f64,
-                        village: [0.0, 0.0, 1280.0, 576.0],
-                        grid: None,
-                        pixels: rgb.clone().into_raw(),
-                        instances: Vec::new(),
-                    };
-                    if let Ok(l) = layout::build(&model, &classes, &sizes, &image, &options) {
-                        let (_, _, hits, second) =
-                            deploy::align(&deploy::layout_tiles(&l), &base_tiles);
-                        let c = l["coherence"].as_f64().unwrap_or(0.0);
-                        if best.as_ref().is_none_or(|b| (hits, c) > (b.0, b.2)) {
-                            best = Some((hits, second, c, l));
-                        }
-                    }
-                }
-                match best.filter(|b| b.0 >= 6 && b.0 >= b.1 + 3) {
-                    Some((hits, second, _, l)) => {
-                        let (dx, dy, _, _) = deploy::align(&deploy::layout_tiles(&l), &base_tiles);
-                        let grid = geometry::Grid::from_json(&l["grid"])?;
+                match align_frame(&model, &classes, &sizes, &rgb, &options, &base_tiles)? {
+                    Some((grid, dx, dy)) => {
                         let (gx, gy) = grid.unproject(px, py);
                         println!(
-                            "{t} ({px},{py}) -> base tile ({:.1}, {:.1})  [{hits} hits vs {second}]",
+                            "{t} ({px},{py}) -> base tile ({:.1}, {:.1})",
                             gx + dx as f64,
                             gy + dy as f64
                         );
