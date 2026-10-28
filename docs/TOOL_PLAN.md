@@ -47,8 +47,8 @@ library); each becomes a base-reading feature and a decision in the plan:
 
 | Step | Work | Gate |
 |---|---|---|
-| B0 Elicit | Record the user's attack decisions per army (what they look for, what forces a compromise); add cited sources | decision list reviewed by the user |
-| B1 Base reading | Visible-base features: threat map (DPS by tile, air/ground), defense value, charge-path value, Fireball value, safe siege tiles, snipe targets, funnel edges | known-answer checks on hand-labelled bases |
+| B0 Elicit | Record the user's attack decisions per army (what they look for, what forces a compromise); label the decisions in the 18 reconstructed top-player (Patman) attacks (`local/vision/replays-*`: base layout + his drops): entry side, charge path and target, Fireball / Earthquake / freeze targets, siege drop, what he cleared first; add more videos of the armies the user faces (Root Rider, Thrower, E-Drag, Dragon, Super Bowler) | decision list reviewed by the user; every labelled attack has its base and choices recorded in the tool's data |
+| B1 Base reading | Visible-base features: threat map (DPS by tile, air/ground), defense value, charge-path value, Fireball value, safe siege tiles, snipe targets, funnel edges | on the labelled attacks the features rank the human's chosen side and targets near the top (held-out attacks, not fitted on) |
 | B2 Human controller (M2) | attention, input pacing, reaction delay, placement error, one controller for plans and rescues | existing M2 gate |
 | B3 Vocabulary (M3) | objectives, cohorts, funnel predicates, payloads, conditional steps ("if no charge value, then …") | compiled-plan agreement, golden traces |
 | B4 Plan choice (M4-M5) | candidate plans built from moves by the base-reading features; chosen by human-limited evaluation on the visible base (no traps/Teslas known) | beats playbook recipes on held-out bases at equal budgets, without exceeding human outcomes |
