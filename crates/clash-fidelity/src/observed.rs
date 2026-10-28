@@ -347,22 +347,27 @@ fn one(
             } else {
                 "brewed"
             };
-            // A Revive can be cast onto a downed hero's icon (since the August
-            // 2026 update): such a cast names the hero instead of a tile and
-            // lands where that hero fell.
+            // A cast may name a hero. A Revive can be cast onto a downed hero's
+            // icon (since the August 2026 update) and lands where that hero
+            // fell; any other spell lands on the living hero's current
+            // position. A cast whose hero is unavailable falls back to its
+            // tile when it has one.
             let hero = text(cast, "hero", "");
+            let revive = name == "Revive Spell";
+            let tile = (
+                number(cast, "x", 0.0) + catalog.margin,
+                number(cast, "y", 0.0) + catalog.margin,
+            );
             let target = if hero.is_empty() {
-                Some((
-                    number(cast, "x", 0.0) + catalog.margin,
-                    number(cast, "y", 0.0) + catalog.margin,
-                ))
+                Some(tile)
             } else {
                 battle
                     .attacker_order
                     .iter()
                     .map(|unit| battle.unit(*unit))
-                    .find(|unit| unit.is_hero && unit.name == hero && !unit.alive)
+                    .find(|unit| unit.is_hero && unit.name == hero && unit.alive != revive)
                     .map(|unit| (unit.x, unit.y))
+                    .or(cast.get("x").map(|_| tile))
             };
             let stocked = controller
                 .stock
@@ -372,8 +377,9 @@ fn one(
                 controller.cast_spell(&mut battle, name, x, y, None, Some(origin));
             } else if stocked {
                 missed.push(string(format!(
-                    "{name} on {hero} at {}: hero not down",
-                    number(cast, "t", 0.0)
+                    "{name} on {hero} at {}: hero {}",
+                    number(cast, "t", 0.0),
+                    if revive { "not down" } else { "not alive" }
                 )));
             } else {
                 missed.push(string(format!(

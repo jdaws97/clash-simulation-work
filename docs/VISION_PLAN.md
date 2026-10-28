@@ -545,3 +545,37 @@ All on the bar replays with bar hero times and `--auto-abilities`, TH18 caps:
   attack-6 hand ledger, with Ice Block and Rage on the Warden, reached 89).
 - Impossible drop positions (inside the red zone while the base is intact)
   are a cheap, general check on tap localization worth adding to the exporter.
+
+### V1 checks after the plan reorder (2026-10-27)
+
+[TOOL_PLAN.md](TOOL_PLAN.md) V1: replayed drops must reproduce the real result.
+Baseline (`local/vision/replays-hero`, bar hero times, `--auto-abilities`, TH18
+caps, `--levels engine --strength raw`, 6 seeds): mean MAE 13.4, mean final
+68.8 (real 98.6), median simulated Warden life 44 s (real 131 s).
+
+- Building levels. Sprite levels read on the 18 keyframes (`clash-vision
+  layout`, det-v3, sprite bank, TH caps; `local/vision/layouts/WRFPgMQfRmI-attack-NN`):
+  TH18 for 16, TH17 for attacks 1 and 6, as before. Read defenses sit mostly at
+  the TH18 cap (mean level/cap 0.73-1.00 per attack); X-Bow, Archer Tower,
+  Sweeper, Bomb Tower, Air Defense, Multi-Archer and Ricochet read at or
+  within one level of cap. The low reads (Inferno and Air Defense at level 1)
+  look like misreads. Defense levels are not the gap.
+- Spell positions. 89 of 200 casts take an ASSUMED position from another tap
+  (Earthquake 51/90, Rage 9/18, Ice Block 6/17, Poison 14/14, Invisibility
+  9/52). Upper bound: `fidelity observed` now accepts `hero` on any spell (a
+  Revive lands where the hero fell, any other spell on the living hero, with
+  the tile as fallback). DIAGNOSTIC set `local/vision/replays-warden` names the
+  Grand Warden on every Invisibility, Ice Block and Rage cast after he deploys
+  (2-5 per attack). Same binary and flags: mean final 68.8 → 69.9, MAE 13.4 →
+  13.2, median Warden life 44 s → 44 s; 6 attacks move by more than 1 point.
+  Spell placement is not the gap.
+- How the simulated Warden dies (baseline seed row): to core defenses
+  (Multi-Archer 4, X-Bow 4, Inferno 4, Monolith, Firespitter, Ricochet,
+  Revenge, Builder's Hut, defending King), in 11 of 18 attacks with at most one
+  of five Healers dead. He falls with his Healers alive, matching attack 11's
+  real Warden walking the edge while the simulated one turns inward.
+
+The binding gap is the Warden's survival and path, which no extractor measures
+yet. Next: a hero tracker that follows each attacking hero by its level badge
+(this army: King 95, Queen 95, Warden 69, Duke 15) to compare real and
+simulated Warden paths and targets.
