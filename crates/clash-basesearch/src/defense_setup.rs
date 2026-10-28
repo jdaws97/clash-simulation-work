@@ -13,6 +13,7 @@ pub struct SetupOptions {
     pub cc_packages: Vec<(String, Vec<String>)>,
     pub spell_tower_modes: Vec<Vec<Mode>>,
     pub inferno_multi: Vec<usize>,
+    pub sweeper_facings: Vec<Mode>,
 }
 
 impl SetupOptions {
@@ -49,10 +50,17 @@ impl SetupOptions {
             .iter()
             .map(Json::usize)
             .collect();
+        let sweeper_facings = document
+            .at("sweeper_facings")
+            .arr()
+            .iter()
+            .map(|m| Mode::parse(m.str()).ok_or_else(|| format!("unknown facing {}", m.str())))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             cc_packages,
             spell_tower_modes,
             inferno_multi,
+            sweeper_facings,
         })
     }
 }
@@ -132,7 +140,27 @@ pub fn with_multi_infernos(
     admitted(context, layout)
 }
 
-/// The variants of one stage (0: Clan Castle, 1: Spell Towers, 2: Infernos).
+/// The layout with the `index`-th Air Sweeper (layout order) given `facing`.
+pub fn with_sweeper_facing(
+    context: &Context,
+    base: &AdmittedLayout,
+    index: usize,
+    facing: Mode,
+) -> Result<AdmittedLayout, String> {
+    let mut layout = base.layout().clone();
+    if let Some(building) = layout
+        .buildings
+        .iter_mut()
+        .filter(|b| b.key == "sweeper")
+        .nth(index)
+    {
+        building.mode = Some(facing);
+    }
+    admitted(context, layout)
+}
+
+/// The variants of one stage (0: Clan Castle, 1: Spell Towers, 2: Infernos,
+/// 3: one Air Sweeper turned to another facing).
 pub fn stage(
     context: &Context,
     options: &SetupOptions,
@@ -158,12 +186,36 @@ pub fn stage(
                 });
             }
         }
-        _ => {
+        2 => {
             for &multi in &options.inferno_multi {
                 out.push(Variant {
                     name: format!("infernos {multi} multi"),
                     base: with_multi_infernos(context, base, multi)?,
                 });
+            }
+        }
+        _ => {
+            let sweepers = base
+                .layout()
+                .buildings
+                .iter()
+                .filter(|b| b.key == "sweeper")
+                .count();
+            for index in 0..sweepers {
+                let current = base
+                    .layout()
+                    .buildings
+                    .iter()
+                    .filter(|b| b.key == "sweeper")
+                    .nth(index)
+                    .and_then(|b| b.mode)
+                    .unwrap_or(Mode::E);
+                for &facing in options.sweeper_facings.iter().filter(|&&f| f != current) {
+                    out.push(Variant {
+                        name: format!("sweeper {} {}", index + 1, facing.as_str()),
+                        base: with_sweeper_facing(context, base, index, facing)?,
+                    });
+                }
             }
         }
     }

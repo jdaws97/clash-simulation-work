@@ -1,6 +1,6 @@
 {
   "description": "Defense setup options tried by `clash basesearch setup`: Clan Castle packages from the public TH16 reference bases (rb01-rb10, 2026-10-24), Spell Tower mode pairs and the number of Infernos on multi-target. Options, not recommendations: setup picks among them by paired scoring.",
-  "source": "Clan Castle packages A-F as screened in docs/BASE_PROOF.md (2026-10-27, setup layer); Spell Tower and Inferno modes are the game's selectable modes.",
+  "source": "Clan Castle packages A-F as screened in docs/BASE_PROOF.md (2026-10-27, setup layer); Spell Tower and Inferno modes and the eight Air Sweeper facings are the game's selectable modes.",
   "cc_packages": {
     "A": ["Inferno Dragon", "Furnace", "Ice Golem"],
     "B": ["Headhunter", "Headhunter", "Rocket Balloon", "Ice Golem", "Ice Golem"],
@@ -17,5 +17,6 @@
     ["poison", "invis"],
     ["invis", "invis"]
   ],
-  "inferno_multi": [0, 1, 2, 3]
+  "inferno_multi": [0, 1, 2, 3],
+  "sweeper_facings": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 }

@@ -1,0 +1,685 @@
+<title>Base Build Guide</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@500&display=swap">
+<style>
+/* Layout: the base fills a pannable editor view; a build panel beside it (below it on phones). */
+:root {
+  --bg: #eef0ea; --panel: #ffffff; --ink: #1c211b; --muted: #5f6a5c; --line: #d6dbd1;
+  --accent: #2f6fd0; --accent-ink: #ffffff; --soft: #e4e9df; --good: #2f8a46;
+  --display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --body: "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121612; --panel: #1b201b; --ink: #e6ebe2; --muted: #9aa597; --line: #2c342b;
+    --accent: #6ea2ff; --accent-ink: #0b1220; --soft: #232a22; --good: #5cc278; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121612; --panel: #1b201b; --ink: #e6ebe2; --muted: #9aa597; --line: #2c342b;
+  --accent: #6ea2ff; --accent-ink: #0b1220; --soft: #232a22; --good: #5cc278; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--body); }
+.page {
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 16px 32px; max-width: 1500px; margin: 0 auto;
+  display: grid; gap: 16px;
+}
+header { display: grid; gap: 4px; }
+h1 { font: 800 clamp(24px, 3.2vw, 34px)/1.1 var(--display); margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h2 { font: 700 13px/1.2 var(--body); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 8px; }
+.sub { color: var(--muted); margin: 0; max-width: 75ch; }
+.note { margin: 4px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--soft); max-width: 90ch; }
+.work { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
+@media (max-width: 980px) { .work { grid-template-columns: minmax(0, 1fr); } }
+.stage { position: relative; border-radius: 12px; overflow: hidden; background: #3f6f2a; height: min(82vh, 900px); min-height: 420px; touch-action: none; }
+@media (max-width: 980px) { .stage { height: 68vh; } }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+canvas.dragging { cursor: grabbing; }
+.toolbar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
+.toolbar > * { pointer-events: auto; }
+.chip { font: 700 13px/1 var(--body); border: 0; border-radius: 999px; padding: 8px 12px; background: rgba(15, 25, 12, 0.72); color: #f2f6ee; cursor: pointer; }
+.chip[aria-pressed="false"] { background: rgba(15, 25, 12, 0.38); color: rgba(242, 246, 238, 0.7); }
+.chip:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.zoom { position: absolute; right: 10px; bottom: 10px; display: grid; gap: 6px; }
+.zoom .chip { width: 40px; height: 40px; padding: 0; font-size: 18px; }
+.info {
+  position: absolute; left: 10px; bottom: 10px; max-width: min(360px, calc(100% - 70px));
+  background: rgba(12, 20, 10, 0.86); color: #f2f6ee; border-radius: 10px; padding: 10px 12px; font-size: 14px;
+}
+.info b { font-family: var(--display); font-size: 17px; font-weight: 800; }
+.info .pos { font-family: var(--mono); font-size: 13px; color: #cfe7b8; }
+.panel { display: grid; gap: 12px; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-width: 0; }
+.steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.steps button {
+  font: 700 13px/1 var(--body); border: 1px solid var(--line); background: var(--soft); color: var(--ink);
+  border-radius: 999px; padding: 7px 10px; cursor: pointer;
+}
+.steps button[aria-current="step"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.steps button.done { border-color: var(--good); }
+.stepnav { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.stepnav button { font: 700 14px/1 var(--body); border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 9px 12px; cursor: pointer; }
+.stepnav strong { font-family: var(--display); font-size: 18px; }
+.hint { color: var(--muted); font-size: 14px; margin: 0 0 8px; }
+.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; max-height: 360px; overflow-y: auto; }
+.list li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 6px; border-radius: 6px; cursor: pointer; }
+.list li:hover, .list li.sel { background: var(--soft); }
+.list li.checked .nm { text-decoration: line-through; color: var(--muted); }
+.list input { width: 18px; height: 18px; margin: 0; }
+.coord { font: 500 13px/1 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; margin-right: 6px; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; }
+.heroes { display: grid; gap: 6px; }
+.hero { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px; border-radius: 8px; cursor: pointer; }
+.hero:hover { background: var(--soft); }
+.badge { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; font: 800 13px/1 var(--display); color: #fff; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); }
+.foot { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+
+<div class="page">
+  <header>
+    <h1 id="title">Base build guide</h1>
+    <p class="sub" id="sub"></p>
+    <p class="note" id="note" hidden></p>
+  </header>
+  <div class="work">
+    <div class="stage" id="stage">
+      <canvas id="map" aria-label="Base in the layout editor's view"></canvas>
+      <div class="toolbar">
+        <button class="chip" id="t-walls" aria-pressed="true">Walls</button>
+        <button class="chip" id="t-traps" aria-pressed="true">Traps</button>
+        <button class="chip" id="t-labels" aria-pressed="true">Labels</button>
+        <button class="chip" id="t-ranges" aria-pressed="false">Sweeper arcs</button>
+        <button class="chip" id="t-numbers" aria-pressed="true">Edge numbers</button>
+      </div>
+      <div class="zoom">
+        <button class="chip" id="z-in" aria-label="Zoom in">+</button>
+        <button class="chip" id="z-out" aria-label="Zoom out">−</button>
+        <button class="chip" id="z-fit" aria-label="Fit the base" style="font-size:12px">Fit</button>
+      </div>
+      <div class="info" id="info">Tap any building, wall or trap to see what it is and where it goes.</div>
+    </div>
+    <div class="panel">
+      <section class="card" aria-labelledby="build-h">
+        <h2 id="build-h">Build it step by step</h2>
+        <div class="steps" id="steps"></div>
+        <div class="stepnav">
+          <button id="prev">Back</button>
+          <strong id="step-name"></strong>
+          <button id="next">Next</button>
+        </div>
+        <p class="hint" id="step-hint"></p>
+        <ul class="list" id="step-list"></ul>
+      </section>
+      <section class="card" aria-labelledby="heroes-h">
+        <h2 id="heroes-h">Heroes on banners</h2>
+        <div class="heroes" id="heroes"></div>
+      </section>
+      <section class="card" aria-labelledby="setup-h">
+        <h2 id="setup-h">Settings</h2>
+        <dl id="setup"></dl>
+      </section>
+      <section class="card" aria-labelledby="legend-h">
+        <h2 id="legend-h">Colours</h2>
+        <div class="legend" id="legend"></div>
+      </section>
+    </div>
+  </div>
+  <p class="foot" id="foot"></p>
+</div>
+
+<script>
+const DATA = /*GUIDE_DATA*/null;
+
+// ---- Reference tables -------------------------------------------------------
+const SHORT = {
+  th: "TH", cc: "CC", crafting: "CS", ad: "AD", at: "AT", bt: "BT", cannon: "CN", eagle: "EA",
+  inferno: "INF", mono: "MON", mortar: "MOR", scatter: "SS", st: "ST", wt: "WT", xbow: "XB",
+  sweeper: "SW", mat: "MAT", ric: "RIC", tesla: "HT", bh: "BH", firespitter: "FS",
+  gm: "GM", ec: "EC", dd: "DED", gs: "GS", es: "ES", ds: "DES", camp: "CAMP", barracks: "BAR",
+  dbarracks: "DB", lab: "LAB", sf: "SF", dsf: "DSF", smith: "BS", workshop: "WS", pethouse: "PET",
+  herohall: "HH", helper: "HLP", bob: "BOB", banner: "",
+};
+const TRAP_SHORT = { bomb: "B", giant: "GB", airbomb: "AB", seeking: "SAM", spring: "SP", skeleton: "SK", tornado: "TOR" };
+// Fill colours per group; the map keeps the same colours in light and dark themes.
+const GROUPS = [
+  { id: "core", label: "Town Hall, Clan Castle, Crafting Station", color: "#e3b33b", keys: ["th", "cc", "crafting"] },
+  { id: "key", label: "Key defenses", color: "#d4483a", keys: ["inferno", "xbow", "eagle", "scatter", "mono", "st", "ad", "sweeper", "tesla", "mat", "ric", "firespitter"] },
+  { id: "point", label: "Other defenses", color: "#e88a3a", keys: ["at", "cannon", "wt", "mortar", "bt", "bh"] },
+  { id: "army", label: "Army and upgrade buildings", color: "#4f7fc9", keys: [] },
+  { id: "gold", label: "Gold", color: "#e7cf52", keys: ["gm", "gs"] },
+  { id: "elixir", label: "Elixir", color: "#c66ac0", keys: ["ec", "es"] },
+  { id: "dark", label: "Dark Elixir", color: "#5e4b78", keys: ["dd", "ds"] },
+];
+const WALL_COLOR = "#c9ccd1";
+const TRAP_COLOR = "#b98cf0";
+const HERO_COLORS = {
+  "Barbarian King": "#c9452f", "Archer Queen": "#8f3fb8", "Grand Warden": "#2f8f7a",
+  "Royal Champion": "#2f62c9", "Minion Prince": "#4b3fa8", "Dragon Duke": "#c26a1e",
+};
+const HERO_SHORT = {
+  "Barbarian King": "BK", "Archer Queen": "AQ", "Grand Warden": "GW",
+  "Royal Champion": "RC", "Minion Prince": "MP", "Dragon Duke": "DD",
+};
+const FACING = { N: -90, NE: -45, E: 0, SE: 45, S: 90, SW: 135, W: 180, NW: -135 };
+
+function group(piece) {
+  if (piece.kind === "trap") return { id: "trap", color: TRAP_COLOR };
+  return GROUPS.find(g => g.keys.includes(piece.key)) || GROUPS[3];
+}
+
+// ---- Data -------------------------------------------------------------------
+const pieces = DATA.pieces.map((p, i) => ({ ...p, id: i }));
+const buildings = pieces.filter(p => p.kind === "building");
+const traps = pieces.filter(p => p.kind === "trap");
+const wallSet = new Set(DATA.walls.map(([x, y]) => x + "," + y));
+const walls = DATA.walls.map(([x, y], i) => ({ id: "w" + i, kind: "wall", key: "wall", name: "Wall", x, y, size: 1, level: DATA.wall_level }));
+
+const STEPS = [
+  { name: "Core", hint: "Town Hall, Clan Castle and Crafting Station first: everything else is placed around them.", filter: p => group(p).id === "core" },
+  { name: "Walls", hint: "Lay every wall. Turn Traps and Labels off if the map gets busy.", filter: p => p.kind === "wall" },
+  { name: "Key defenses", hint: "Infernos, X-Bows, Eagle, Scattershots, Monolith, Spell Towers, Air Defenses, Sweepers, Teslas, Multi-Archer and Ricochet.", filter: p => group(p).id === "key" },
+  { name: "Other defenses", hint: "Archer Towers, Cannons, Wizard Towers, Mortars, Bomb Towers and Builder's Huts.", filter: p => group(p).id === "point" },
+  { name: "Hero banners", hint: "Each banner's hero is set in the hero settings; colours match the Heroes card.", filter: p => p.key === "banner" },
+  { name: "Army", hint: "Camps, barracks, lab, factories and other upgrade buildings.", filter: p => group(p).id === "army" && p.key !== "banner" && p.kind === "building" },
+  { name: "Resources", hint: "Collectors, mines, drills and storages.", filter: p => ["gold", "elixir", "dark"].includes(group(p).id) },
+  { name: "Traps", hint: "Traps last. Tap one on the map to see its type.", filter: p => p.kind === "trap" },
+];
+const everything = [...buildings, ...walls, ...traps];
+STEPS.forEach(step => {
+  step.items = everything.filter(step.filter).sort((a, b) => (a.name > b.name) - (a.name < b.name) || a.y - b.y || a.x - b.x);
+});
+
+// ---- Per-viewer progress (best effort) ---------------------------------------
+const storeKey = "guide-progress:" + DATA.title;
+let checked = new Set();
+try { checked = new Set(JSON.parse(localStorage.getItem(storeKey) || "[]")); } catch (e) { checked = new Set(); }
+function saveChecked() { try { localStorage.setItem(storeKey, JSON.stringify([...checked])); } catch (e) { /* storage unavailable */ } }
+
+// ---- View state ----------------------------------------------------------------
+const view = { walls: true, traps: true, labels: true, ranges: false, numbers: true };
+let step = -1; // -1 shows the whole base
+let selected = null;
+let highlightHero = null;
+
+// ---- Projection: tile (u, v) to screen. (0,0) is the top corner; x runs to the
+// right corner, y to the left corner; tiles are 4:3 like the game's view.
+const canvas = document.getElementById("map");
+const ctx = canvas.getContext("2d");
+let scale = 16, ox = 0, oy = 0; // half tile width in px, origin of tile (0,0)
+const RATIO = 0.75;
+function project(u, v, h = 0) { return [ox + (u - v) * scale, oy + (u + v) * scale * RATIO - h * scale]; }
+function unproject(sx, sy) {
+  const a = (sx - ox) / scale, b = (sy - oy) / (scale * RATIO);
+  return [(a + b) / 2, (b - a) / 2];
+}
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+function fit() {
+  const r = canvas.getBoundingClientRect();
+  const span = 50; // 44 tiles plus the border on both sides
+  scale = Math.min(r.width / (span * 2) * 0.98, (r.height - 40) / (span * 2 * RATIO) * 0.98);
+  ox = r.width / 2;
+  oy = (r.height - span * 2 * RATIO * scale) / 2 + 3 * 2 * RATIO * scale + 20;
+  draw();
+}
+
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.round(((n >> 16) & 255) * f));
+  const g = Math.min(255, Math.round(((n >> 8) & 255) * f));
+  const b = Math.min(255, Math.round((n & 255) * f));
+  return `rgb(${r},${g},${b})`;
+}
+function poly(points, fill, stroke) {
+  ctx.beginPath();
+  points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+// An extruded box over [u0,u1] x [v0,v1], height h tiles. Returns its outline.
+function box(u0, v0, u1, v1, h, color, alpha = 1) {
+  const top = [project(u0, v0, h), project(u1, v0, h), project(u1, v1, h), project(u0, v1, h)];
+  const left = [project(u0, v1), project(u1, v1), project(u1, v1, h), project(u0, v1, h)];
+  const right = [project(u1, v0), project(u1, v1), project(u1, v1, h), project(u1, v0, h)];
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = Math.max(0.6, scale * 0.05);
+  poly(left, shade(color, 0.72), "rgba(0,0,0,0.25)");
+  poly(right, shade(color, 0.56), "rgba(0,0,0,0.25)");
+  poly(top, color, "rgba(0,0,0,0.3)");
+  ctx.globalAlpha = 1;
+  return [project(u0, v0, h), project(u1, v0, h), project(u1, v0), project(u1, v1), project(u0, v1), project(u0, v1, h)];
+}
+
+function height(p) {
+  if (p.kind === "wall") return 0.55;
+  if (p.kind === "trap") return 0.08;
+  const g = group(p).id;
+  if (p.key === "th") return 2.6;
+  if (p.key === "banner") return 0.15;
+  if (g === "key") return 0.8 + p.size * 0.35;
+  if (g === "point") return 0.6 + p.size * 0.3;
+  return 0.4 + p.size * 0.22;
+}
+
+// Visibility and emphasis for the current step.
+function state(p) {
+  if (step < 0) return "normal";
+  const index = STEPS.findIndex(s => s.filter(p));
+  if (index === step) return "current";
+  if (index < step) return "placed";
+  return "hidden";
+}
+
+let outlines = [];
+function drawGround() {
+  const r = canvas.getBoundingClientRect();
+  ctx.fillStyle = "#3f6f2a";
+  ctx.fillRect(0, 0, r.width, r.height);
+  // Border grass where troops are deployed.
+  poly([project(-3, -3), project(47, -3), project(47, 47), project(-3, 47)], "#5a9334");
+  // Buildable area, chequered per tile like the editor.
+  for (let u = 0; u < 44; u++) {
+    for (let v = 0; v < 44; v++) {
+      const light = (u + v) % 2 === 0;
+      poly([project(u, v), project(u + 1, v), project(u + 1, v + 1), project(u, v + 1)], light ? "#78b445" : "#71ad40");
+    }
+  }
+  ctx.lineWidth = 1;
+  // Every fifth line, faintly, to help counting.
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  for (let i = 0; i <= 44; i += 5) {
+    ctx.beginPath(); ctx.moveTo(...project(i, 0)); ctx.lineTo(...project(i, 44)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(...project(0, i)); ctx.lineTo(...project(44, i)); ctx.stroke();
+  }
+  poly([project(0, 0), project(44, 0), project(44, 44), project(0, 44)], null, "rgba(20,40,10,0.55)");
+  if (view.numbers) {
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = `700 ${Math.max(9, scale * 0.62)}px system-ui, sans-serif`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    for (let i = 0; i < 44; i += 5) {
+      // x along the top-right edge, y along the top-left edge.
+      const [ax, ay] = project(i + 0.5, -1.6); ctx.fillText(String(i), ax, ay);
+      const [bx, by] = project(-1.6, i + 0.5); ctx.fillText(String(i), bx, by);
+    }
+    ctx.font = `800 ${Math.max(10, scale * 0.7)}px system-ui, sans-serif`;
+    const [xx, xy] = project(30, -2.8); ctx.fillText("x →", xx, xy);
+    const [yx, yy] = project(-2.8, 30); ctx.fillText("← y", yx, yy);
+  }
+}
+
+function wallPieces() {
+  // Pillars on wall tiles, joined by lower bars to wall neighbours.
+  const out = [];
+  for (const w of walls) {
+    out.push({ ref: w, u0: w.x + 0.14, v0: w.y + 0.14, u1: w.x + 0.86, v1: w.y + 0.86, h: 0.75 });
+    if (wallSet.has((w.x + 1) + "," + w.y)) out.push({ ref: w, u0: w.x + 0.5, v0: w.y + 0.24, u1: w.x + 1.5, v1: w.y + 0.76, h: 0.62 });
+    if (wallSet.has(w.x + "," + (w.y + 1))) out.push({ ref: w, u0: w.x + 0.24, v0: w.y + 0.5, u1: w.x + 0.76, v1: w.y + 1.5, h: 0.62 });
+  }
+  return out;
+}
+
+function drawLabel(p, h) {
+  const label = p.kind === "trap" ? (TRAP_SHORT[p.key] || p.key.slice(0, 2).toUpperCase()) : SHORT[p.key] ?? p.name.split(" ").map(w => w[0]).join("").slice(0, 3);
+  if (!label) return;
+  const [cx, cy] = project(p.x + p.size / 2, p.y + p.size / 2, h);
+  const size = p.kind === "trap" ? Math.max(7, scale * 0.42) : Math.max(7, scale * (p.size >= 3 ? 0.8 : 0.66));
+  ctx.font = `800 ${size}px system-ui, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.lineWidth = Math.max(2, size * 0.28); ctx.strokeStyle = "rgba(0,0,0,0.65)";
+  ctx.strokeText(label, cx, cy); ctx.fillStyle = "#fff"; ctx.fillText(label, cx, cy);
+  if (p.level && p.kind === "building" && p.size >= 2 && scale > 11) {
+    ctx.font = `700 ${size * 0.62}px system-ui, sans-serif`;
+    ctx.lineWidth = Math.max(1.5, size * 0.18);
+    ctx.strokeText(String(p.level), cx, cy + size * 0.85); ctx.fillStyle = "#ffe9a8"; ctx.fillText(String(p.level), cx, cy + size * 0.85);
+  }
+}
+
+function drawBanner(p, alpha) {
+  const hero = p.hero;
+  const color = HERO_COLORS[hero] || "#888";
+  const [bx, by] = project(p.x + 1, p.y + 1);
+  ctx.globalAlpha = alpha;
+  poly([project(p.x + 0.1, p.y + 0.1), project(p.x + 1.9, p.y + 0.1), project(p.x + 1.9, p.y + 1.9), project(p.x + 0.1, p.y + 1.9)], "rgba(255,255,255,0.25)", "rgba(0,0,0,0.3)");
+  const pole = scale * 2.6;
+  ctx.strokeStyle = "#3b2a1a"; ctx.lineWidth = Math.max(1.5, scale * 0.14);
+  ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx, by - pole); ctx.stroke();
+  const fw = scale * 2.1, fh = scale * 1.2;
+  ctx.beginPath(); ctx.moveTo(bx, by - pole); ctx.lineTo(bx + fw, by - pole + fh * 0.15); ctx.lineTo(bx + fw * 0.82, by - pole + fh * 0.55); ctx.lineTo(bx + fw, by - pole + fh); ctx.lineTo(bx, by - pole + fh); ctx.closePath();
+  ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "rgba(0,0,0,0.4)"; ctx.lineWidth = 1; ctx.stroke();
+  const size = Math.max(8, scale * 0.66);
+  ctx.font = `800 ${size}px system-ui, sans-serif`; ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(HERO_SHORT[hero] || "?", bx + fw * 0.42, by - pole + fh * 0.55);
+  if (highlightHero === hero) {
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(bx, by, scale * 2.2, scale * 2.2 * RATIO, 0, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  return [[bx - scale * 1.8, by], [bx, by - pole - 4], [bx + fw, by - pole], [bx + fw, by], [bx, by + scale * RATIO * 1.8]];
+}
+
+function facingVector(p) {
+  const deg = FACING[p.facing || "E"] ?? 0;
+  const a = deg * Math.PI / 180;
+  return [Math.cos(a), Math.sin(a)];
+}
+function drawSweeper(p, h) {
+  const [du, dv] = facingVector(p);
+  const cu = p.x + p.size / 2, cv = p.y + p.size / 2;
+  if (view.ranges) {
+    ctx.beginPath();
+    ctx.moveTo(...project(cu, cv));
+    const base = Math.atan2(dv, du);
+    for (let k = -52.5; k <= 52.5; k += 7.5) {
+      const a = base + k * Math.PI / 180;
+      ctx.lineTo(...project(cu + Math.cos(a) * 15, cv + Math.sin(a) * 15));
+    }
+    ctx.closePath();
+    ctx.fillStyle = "rgba(160,220,255,0.16)"; ctx.fill();
+    ctx.strokeStyle = "rgba(200,235,255,0.55)"; ctx.lineWidth = 1; ctx.stroke();
+  }
+  // Arrow on top of the sweeper.
+  const [sx, sy] = project(cu, cv, h);
+  const [ex, ey] = project(cu + du * 2.4, cv + dv * 2.4, h);
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(2, scale * 0.22); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
+  const ang = Math.atan2(ey - sy, ex - sx), head = Math.max(6, scale * 0.7);
+  ctx.beginPath();
+  ctx.moveTo(ex + Math.cos(ang) * head * 0.4, ey + Math.sin(ang) * head * 0.4);
+  ctx.lineTo(ex - Math.cos(ang - 0.6) * head, ey - Math.sin(ang - 0.6) * head);
+  ctx.lineTo(ex - Math.cos(ang + 0.6) * head, ey - Math.sin(ang + 0.6) * head);
+  ctx.closePath(); ctx.fillStyle = "#ffffff"; ctx.fill();
+  ctx.lineCap = "butt";
+}
+
+// Screen direction of a facing, in words, as seen in the editor.
+function facingWords(p) {
+  const [du, dv] = facingVector(p);
+  const sx = du - dv, sy = (du + dv) * RATIO;
+  const a = Math.atan2(sy, sx) * 180 / Math.PI;
+  const names = ["right", "down-right", "down", "down-left", "left", "up-left", "up", "up-right"];
+  const index = ((Math.round(a / 45) % 8) + 8) % 8;
+  return names[index];
+}
+
+function drawSelection() {
+  if (!selected) return;
+  const p = selected;
+  // Guide lines from the piece's top corner to both top edges, with counts.
+  ctx.setLineDash([6, 5]); ctx.lineWidth = 2; ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.beginPath(); ctx.moveTo(...project(p.x, p.y)); ctx.lineTo(...project(p.x, 0)); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(...project(p.x, p.y)); ctx.lineTo(...project(0, p.y)); ctx.stroke();
+  ctx.setLineDash([]);
+  const tag = (u, v, text) => {
+    const [x, y] = project(u, v);
+    ctx.font = `800 ${Math.max(11, scale * 0.8)}px system-ui, sans-serif`;
+    const w = ctx.measureText(text).width + 12, hgt = Math.max(18, scale * 1.2);
+    ctx.fillStyle = "rgba(10,20,8,0.85)"; ctx.fillRect(x - w / 2, y - hgt / 2, w, hgt);
+    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y);
+  };
+  tag(p.x + 0.5, -0.9, "x " + p.x);
+  tag(-0.9, p.y + 0.5, "y " + p.y);
+  ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff";
+  poly([project(p.x, p.y), project(p.x + p.size, p.y), project(p.x + p.size, p.y + p.size), project(p.x, p.y + p.size)], null, "#ffffff");
+}
+
+function draw() {
+  drawGround();
+  outlines = [];
+  const items = [];
+  for (const b of buildings) items.push({ ref: b, depth: b.x + b.y + b.size });
+  if (view.walls) for (const w of wallPieces()) items.push({ ref: w.ref, wall: w, depth: (w.u0 + w.u1 + w.v0 + w.v1) / 2 });
+  if (view.traps) for (const t of traps) items.push({ ref: t, depth: t.x + t.y + 0.5 });
+  items.sort((a, b) => a.depth - b.depth);
+  const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 260);
+  for (const item of items) {
+    const p = item.ref;
+    const st = state(p);
+    if (st === "hidden") continue;
+    const alpha = st === "placed" ? 0.45 : 1;
+    let color = p.kind === "wall" ? WALL_COLOR : group(p).color;
+    if (st === "current") color = p.kind === "wall" ? "#8fe8ff" : shade(color.length === 7 ? color : "#888888", 1.15);
+    if (item.wall) {
+      const w = item.wall;
+      const outline = box(w.u0, w.v0, w.u1, w.v1, w.h, color.startsWith("#") ? color : WALL_COLOR, alpha);
+      outlines.push({ ref: p, outline });
+      continue;
+    }
+    if (p.key === "banner") {
+      outlines.push({ ref: p, outline: drawBanner(p, alpha) });
+      continue;
+    }
+    if (p.kind === "trap") {
+      const [cx, cy] = project(p.x + 0.5, p.y + 0.5);
+      ctx.globalAlpha = alpha;
+      ctx.beginPath(); ctx.ellipse(cx, cy, scale * 0.42, scale * 0.42 * RATIO, 0, 0, Math.PI * 2);
+      ctx.fillStyle = TRAP_COLOR; ctx.fill(); ctx.strokeStyle = "#3a2357"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (view.labels && scale > 12) drawLabel(p, 0.2);
+      outlines.push({ ref: p, outline: [project(p.x, p.y), project(p.x + 1, p.y), project(p.x + 1, p.y + 1), project(p.x, p.y + 1)] });
+      continue;
+    }
+    const h = height(p);
+    const inset = p.size === 1 ? 0.12 : 0.18;
+    const outline = box(p.x + inset, p.y + inset, p.x + p.size - inset, p.y + p.size - inset, h, color.startsWith("#") ? color : group(p).color, alpha);
+    if (st === "current") {
+      ctx.globalAlpha = pulse; ctx.lineWidth = 3; poly(outline, null, "#ffffff"); ctx.globalAlpha = 1;
+    }
+    if (p.key === "sweeper") drawSweeper(p, h);
+    if (view.labels && scale >= 6) { ctx.globalAlpha = alpha; drawLabel(p, h); ctx.globalAlpha = 1; }
+    outlines.push({ ref: p, outline });
+  }
+  drawSelection();
+}
+
+// ---- Interaction ---------------------------------------------------------------
+function inside(pt, polygon) {
+  let hit = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [xi, yi] = polygon[i], [xj, yj] = polygon[j];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) hit = !hit;
+  }
+  return hit;
+}
+function pick(sx, sy) {
+  for (let i = outlines.length - 1; i >= 0; i--) if (inside([sx, sy], outlines[i].outline)) return outlines[i].ref;
+  return null;
+}
+const info = document.getElementById("info");
+function describe(p) {
+  if (!p) { info.textContent = "Tap any building, wall or trap to see what it is and where it goes."; return; }
+  const parts = [`<b>${p.name}</b>`];
+  const meta = [];
+  if (p.level) meta.push("level " + p.level);
+  if (p.size > 1) meta.push(p.size + "×" + p.size);
+  if (p.mode && p.key !== "sweeper") meta.push(p.mode_label || p.mode);
+  if (p.key === "sweeper") meta.push(`faces ${facingWords(p)} (${p.facing})`);
+  if (p.key === "banner") meta.push(p.hero);
+  if (meta.length) parts.push(" · " + meta.join(" · "));
+  parts.push(`<div class="pos">x ${p.x}, y ${p.y}: ${p.x} tiles in from the top-left edge, ${p.y} from the top-right edge (its top corner)</div>`);
+  info.innerHTML = parts.join("");
+}
+function select(p) { selected = p; describe(p); draw(); renderList(); }
+
+let drag = null, moved = false, userMoved = false;
+const pointers = new Map();
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
+  drag = { x: e.offsetX, y: e.offsetY, ox, oy }; moved = false;
+  canvas.classList.add("dragging");
+});
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId);
+  pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const other = [...pointers.entries()].find(([id]) => id !== e.pointerId)[1];
+    const before = Math.hypot(prev[0] - other[0], prev[1] - other[1]);
+    const after = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (before > 0) zoomAt((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, after / before);
+    moved = true; return;
+  }
+  if (!drag) return;
+  const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
+  if (Math.abs(dx) + Math.abs(dy) > 4) moved = true;
+  ox = drag.ox + dx; oy = drag.oy + dy; userMoved = true; draw();
+});
+function release(e) {
+  pointers.delete(e.pointerId);
+  canvas.classList.remove("dragging");
+  if (drag && !moved && pointers.size === 0) select(pick(e.offsetX, e.offsetY));
+  if (pointers.size === 0) drag = null;
+}
+canvas.addEventListener("pointerup", release);
+canvas.addEventListener("pointercancel", release);
+function zoomAt(sx, sy, f) {
+  const next = Math.max(5, Math.min(60, scale * f));
+  const k = next / scale;
+  ox = sx - (sx - ox) * k; oy = sy - (sy - oy) * k; scale = next; userMoved = true; draw();
+}
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoomAt(e.offsetX, e.offsetY, e.deltaY < 0 ? 1.12 : 1 / 1.12); }, { passive: false });
+const centre = () => { const r = canvas.getBoundingClientRect(); return [r.width / 2, r.height / 2]; };
+document.getElementById("z-in").onclick = () => zoomAt(...centre(), 1.25);
+document.getElementById("z-out").onclick = () => zoomAt(...centre(), 0.8);
+document.getElementById("z-fit").onclick = () => { userMoved = false; fit(); };
+for (const name of Object.keys(view)) {
+  const button = document.getElementById("t-" + name);
+  button.onclick = () => { view[name] = !view[name]; button.setAttribute("aria-pressed", String(view[name])); draw(); };
+}
+
+// ---- Panel -------------------------------------------------------------------
+const stepsEl = document.getElementById("steps");
+function renderSteps() {
+  stepsEl.innerHTML = "";
+  const all = document.createElement("button");
+  all.textContent = "Whole base";
+  if (step < 0) all.setAttribute("aria-current", "step");
+  all.onclick = () => setStep(-1);
+  stepsEl.append(all);
+  STEPS.forEach((s, i) => {
+    const b = document.createElement("button");
+    b.textContent = `${i + 1}. ${s.name}`;
+    if (i === step) b.setAttribute("aria-current", "step");
+    if (s.items.length && s.items.every(p => checked.has(String(p.id)))) b.classList.add("done");
+    b.onclick = () => setStep(i);
+    stepsEl.append(b);
+  });
+}
+function renderList() {
+  const list = document.getElementById("step-list");
+  const name = document.getElementById("step-name"), hint = document.getElementById("step-hint");
+  list.innerHTML = "";
+  if (step < 0) {
+    name.textContent = "Whole base";
+    hint.textContent = "Press Next to build it in order: each step lights up the pieces to place and fades the ones already placed.";
+    return;
+  }
+  const s = STEPS[step];
+  name.textContent = `${step + 1}. ${s.name} (${s.items.length})`;
+  hint.textContent = s.hint;
+  const rows = s.items.length > 120 ? [] : s.items;
+  if (!rows.length && s.items.length) {
+    const li = document.createElement("li");
+    li.innerHTML = `<span></span><span class="nm">${s.items.length} pieces: follow the white highlights on the map.</span><span></span>`;
+    list.append(li);
+  }
+  for (const p of rows) {
+    const li = document.createElement("li");
+    const id = String(p.id);
+    if (checked.has(id)) li.classList.add("checked");
+    if (selected && selected.id === p.id) li.classList.add("sel");
+    const box = document.createElement("input");
+    box.type = "checkbox"; box.checked = checked.has(id); box.id = "c-" + id;
+    box.setAttribute("aria-label", "Placed " + p.name);
+    box.onclick = e => {
+      e.stopPropagation();
+      if (box.checked) checked.add(id); else checked.delete(id);
+      saveChecked(); renderSteps(); li.classList.toggle("checked", box.checked);
+    };
+    const nm = document.createElement("span");
+    nm.className = "nm";
+    let extra = "";
+    if (p.key === "sweeper") extra = ` · faces ${facingWords(p)}`;
+    else if (p.key === "banner") extra = ` · ${p.hero}`;
+    else if (p.mode_label) extra = ` · ${p.mode_label}`;
+    nm.innerHTML = `<span class="swatch" style="background:${p.key === "banner" ? (HERO_COLORS[p.hero] || "#888") : group(p).color}"></span>${p.name}${p.level ? " " + p.level : ""}${extra}`;
+    const co = document.createElement("span");
+    co.className = "coord"; co.textContent = `x ${p.x}  y ${p.y}`;
+    li.append(box, nm, co);
+    li.onclick = () => select(p);
+    list.append(li);
+  }
+}
+function setStep(i) { step = i; selected = null; describe(null); renderSteps(); renderList(); draw(); }
+document.getElementById("prev").onclick = () => setStep(Math.max(-1, step - 1));
+document.getElementById("next").onclick = () => setStep(Math.min(STEPS.length - 1, step + 1));
+
+function renderPanel() {
+  document.getElementById("title").textContent = DATA.heading || DATA.title;
+  document.getElementById("sub").textContent =
+    `Town Hall ${DATA.town_hall} · ${buildings.length} buildings · ${walls.length} walls · ${traps.length} traps. Shown the way the layout editor shows it: the Town Hall side you see in the editor is the side you see here.`;
+  if (DATA.note) { const n = document.getElementById("note"); n.textContent = DATA.note; n.hidden = false; }
+  const heroes = document.getElementById("heroes");
+  const banners = buildings.filter(b => b.key === "banner");
+  if (!banners.length) heroes.textContent = "No hero banners in this layout.";
+  for (const b of banners) {
+    const row = document.createElement("div");
+    row.className = "hero"; row.tabIndex = 0;
+    const level = DATA.hero_levels && DATA.hero_levels[b.hero];
+    row.innerHTML = `<span class="badge" style="background:${HERO_COLORS[b.hero] || "#888"}">${HERO_SHORT[b.hero] || "?"}</span><span>${b.hero}${level ? " · level " + level : ""}</span><span class="coord">x ${b.x}  y ${b.y}</span>`;
+    const show = () => { highlightHero = b.hero; select(b); };
+    row.onclick = show; row.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(); } };
+    heroes.append(row);
+  }
+  const setup = document.getElementById("setup");
+  const add = (term, text) => { const dt = document.createElement("dt"); dt.textContent = term; const dd = document.createElement("dd"); dd.textContent = text; setup.append(dt, dd); };
+  const counts = list => { const m = new Map(); list.forEach(n => m.set(n, (m.get(n) || 0) + 1)); return [...m].map(([n, c]) => (c > 1 ? c + " × " : "") + n).join(", "); };
+  add("Clan Castle", DATA.cc_troops.length ? counts(DATA.cc_troops) : "none");
+  add("Guardian", DATA.guardian || "none");
+  const byKey = key => buildings.filter(b => b.key === key);
+  const modes = (key, label) => { const list = byKey(key); if (list.length) add(label, list.map(b => `${b.mode_label || "default"} (x ${b.x}, y ${b.y})`).join("; ")); };
+  modes("st", "Spell Towers");
+  modes("inferno", "Infernos");
+  modes("xbow", "X-Bows");
+  const sweepers = byKey("sweeper");
+  if (sweepers.length) add("Air Sweepers", sweepers.map(b => `faces ${facingWords(b)} (x ${b.x}, y ${b.y})`).join("; "));
+  modes("crafting", "Crafting Station");
+  const legend = document.getElementById("legend");
+  for (const g of GROUPS) legend.insertAdjacentHTML("beforeend", `<span><span class="swatch" style="background:${g.color}"></span>${g.label}</span>`);
+  legend.insertAdjacentHTML("beforeend", `<span><span class="swatch" style="background:${WALL_COLOR}"></span>Walls</span><span><span class="swatch" style="background:${TRAP_COLOR}"></span>Traps</span>`);
+  document.getElementById("foot").textContent = DATA.source ? "Generated by clash basesearch guide from " + DATA.source + "." : "";
+}
+
+renderPanel();
+renderSteps();
+renderList();
+// Size the canvas once the stage has its real size, and again on every change.
+// Until the viewer pans or zooms, keep the whole base in view.
+new ResizeObserver(() => {
+  resize();
+  if (!userMoved) fit(); else draw();
+}).observe(document.getElementById("stage"));
+// Keep the current step's highlight gently pulsing.
+(function tick() {
+  if (step >= 0 && !matchMedia("(prefers-reduced-motion: reduce)").matches) draw();
+  setTimeout(() => requestAnimationFrame(tick), 120);
+})();
+</script>

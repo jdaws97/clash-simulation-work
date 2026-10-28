@@ -232,6 +232,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 | "--layouts"
                 | "--refs"
                 | "--layout"
+                | "--note"
         ) {
             return Err(format!("unknown basesearch option {flag}"));
         }
@@ -252,13 +253,19 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         return Ok(());
     }
     if command == "guide" {
-        // Build guide for one layout: --layout L --out DIR [--root R].
+        // Build guide for one layout: --layout L --out DIR [--root R] [--note TEXT].
         let layout = options.get("--layout").ok_or("guide requires --layout")?;
         let root = options
             .get("--root")
             .cloned()
             .unwrap_or_else(|| PathBuf::from("."));
-        crate::guide::write_guide(layout, &root.join("data/generated/base_rules.json"), out)?;
+        let note = options.get("--note").and_then(|value| value.to_str());
+        crate::guide::write_guide(
+            layout,
+            &root.join("data/generated/base_rules.json"),
+            out,
+            note,
+        )?;
         println!("{}", out.join("guide.html").display());
         return Ok(());
     }
@@ -1547,7 +1554,33 @@ fn design_pipeline(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("layout");
-        crate::guide::write_guide(Path::new(path), &rules, &out.join("guides").join(stem))?;
+        // The confirmation result, against the first reference.
+        let note = confirmed.iter().find(|s| &s.name == path).map(|s| {
+            let mut note = format!(
+                "Engine confirmation: 3-star {:.0}% (worst side pair), {:.2} stars, {:.1}% destruction",
+                s.three_star * 100.0,
+                s.stars,
+                s.destruction
+            );
+            if let Some((mean, half)) = s.paired {
+                note.push_str(&format!(
+                    "; {mean:+.2} [{:+.2}, {:+.2}] against {}",
+                    mean - half,
+                    mean + half,
+                    references
+                        .first()
+                        .map_or("the first reference", |(name, _)| name.as_str())
+                ));
+            }
+            note.push('.');
+            note
+        });
+        crate::guide::write_guide(
+            Path::new(path),
+            &rules,
+            &out.join("guides").join(stem),
+            note.as_deref(),
+        )?;
     }
     let best = confirmed
         .iter()
@@ -1615,8 +1648,9 @@ fn plan_traps(
     Ok(proposal.candidate)
 }
 
-/// Defense setup for one layout: Clan Castle troops, Spell Tower modes and
-/// multi-target Infernos from `options`, then planned traps. Each stage plays
+/// Defense setup for one layout: Clan Castle troops, Spell Tower modes,
+/// multi-target Infernos and Air Sweeper facings from `options`, then planned
+/// traps. Each stage plays
 /// its variants against the current setup on the same manifests and keeps the
 /// best paired gain, if any is positive. Returns the setup and its log lines.
 #[allow(clippy::too_many_arguments)]
@@ -1637,8 +1671,10 @@ fn setup_layout(
     };
     let mut current = base;
     let mut log = Vec::new();
-    for stage in 0..4 {
-        let mut variants = if stage < 3 {
+    // Clan Castle, Spell Towers, Infernos, two rounds of Air Sweeper facings
+    // (one Sweeper may turn per round), then planned traps.
+    for stage in [0, 1, 2, 3, 3, 4] {
+        let mut variants = if stage < 4 {
             crate::defense_setup::stage(context, options, &current, stage)?
         } else {
             vec![crate::defense_setup::Variant {
