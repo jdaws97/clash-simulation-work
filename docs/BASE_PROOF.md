@@ -381,3 +381,21 @@ fidelity replay, `oracle::group_for_build`). The user's 17 TH17 attackers
 This (real armies + oracle) is now the ranked scoring standard
 (`local/proof/real17-oracle.json`). Caveats: 17 armies, TH17 only; sim still
 below the real 3★ rate.
+
+**Real-army screen and confirmation.** 18 new Design bases (`u3` params:
+inside_scale 0.7, th_offset 12; seeds 100-117; user's inventory) on the
+real17-oracle manifest (seed 4242): best Design-116 +1.73 [+0.16, +3.30],
+holes 0. Confirmation on fresh seed 7777 (170 groups):
+
+| Base | vs user's base | 3★ | TH survives |
+|---|---|---|---|
+| user's base | — | 45% | 14% |
+| Design-2, traps from 2026-10-27 mix plan (traps3) | +1.55 [+0.18, +2.92] | 36% | 15% |
+| Design-2, traps re-planned on real armies (traps4) | +0.65 | 40% | 10% |
+| Design-116, generator traps | +1.79 [+0.35, +3.23] | 39% | 18% |
+| **Design-116, traps planned on real armies** | **+2.41 [+0.87, +3.95]** | 34% | 19% |
+| rb06 | +3.02 [+1.51, +4.53] | 39% | 22% |
+
+Design-116 (`local/proof/traps4/Design-116-traps.json`) is the best new base:
+16.2 tiles / 78% walls from the nearest known base (rb06), all 325 walls.
+Its lead over Design-2 is within noise.
