@@ -396,11 +396,8 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     if seeds.is_empty() {
         return Err("no native account-legal attack seeds".to_owned());
     }
-    // Logged armies (when given) replace the population for score/traps/survival.
-    let observed = match config.get("population_battlelog") {
-        Some(log) => battlelog_armies(&root, log)?,
-        None => Vec::new(),
-    };
+    // The attacking side for every command (see attackers.rs).
+    let attackers = crate::attackers::Attackers::from_config(&root, &config)?;
     let population = if let Some(population) = config.get("population") {
         population
             .arr()
@@ -433,7 +430,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         };
         // `family_weights` ({family: weight}) matches the attacks a base really
         // faces; families it leaves out are dropped.
-        let weights = config.get("family_weights");
+        let weights = crate::attackers::family_weights(&config);
         selected
             .into_iter()
             .map(|genome| {
@@ -625,10 +622,9 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             .get("--layouts")
             .and_then(|value| value.to_str())
             .ok_or("traps requires --layouts A.json,B.json,...")?;
-        let manifest = scoring_manifest(
+        let manifest = attackers.manifest(
             &oracle_context,
             &population,
-            &observed,
             "traps",
             integer(&config, "score_groups", 110)?,
             battle_seed,
@@ -647,7 +643,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 ..Budget::default()
             },
             cache: BTreeMap::new(),
-            scout: clash_scoring::scouting::ScoutPolicy::Visible,
+            scout: attackers.scout,
         };
         for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let layout = crate::layout::Layout::load(Path::new(path))
@@ -715,10 +711,9 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             .get("--layouts")
             .and_then(|value| value.to_str())
             .ok_or("survival requires --layouts A.json,B.json,...")?;
-        let manifest = scoring_manifest(
+        let manifest = attackers.manifest(
             &oracle_context,
             &population,
-            &observed,
             "survival",
             integer(&config, "score_groups", 110)?,
             battle_seed,
@@ -737,7 +732,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 ..Budget::default()
             },
             cache: BTreeMap::new(),
-            scout: clash_scoring::scouting::ScoutPolicy::Visible,
+            scout: attackers.scout,
         };
         for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let layout = crate::layout::Layout::load(Path::new(path))
@@ -831,16 +826,10 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             battle_seed,
             &options,
             out,
-            clash_scoring::scouting::ScoutPolicy::parse(
-                config
-                    .get("scout_policy")
-                    .and_then(Json::opt_str)
-                    .unwrap_or("visible"),
-            )?,
-            &observed,
+            &attackers,
         );
     }
-    let screen = manifests(
+    let screen = attackers.manifest(
         &oracle_context,
         &population,
         "screen-development",
@@ -848,7 +837,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         battle_seed,
         settings.modifier.clone(),
     )?;
-    let confirmation = manifests(
+    let confirmation = attackers.manifest(
         &oracle_context,
         &population,
         "confirmation-development",
@@ -856,7 +845,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         battle_seed + (1 << 40),
         settings.modifier.clone(),
     )?;
-    let gate = manifests(
+    let gate = attackers.manifest(
         &oracle_context,
         &population,
         "finalist-gate-development",
@@ -864,7 +853,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         battle_seed + (2 << 40),
         settings.modifier.clone(),
     )?;
-    let final_manifest = manifests(
+    let final_manifest = attackers.manifest(
         &oracle_context,
         &population,
         "final-untouched",
@@ -875,7 +864,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     let waves = integer(&config, "waves", 4)?;
     let wave_screens = (0..waves)
         .map(|wave| {
-            manifests(
+            attackers.manifest(
                 &oracle_context,
                 &population,
                 &format!("screen-development/wave/{wave}"),
@@ -899,6 +888,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     let identity = fingerprint(&object([
         ("schema", num(crate::checkpoint::SCHEMA)),
         ("settings", settings.to_json()),
+        ("attackers", attackers.to_json()),
         (
             "catalog_bytes",
             string(crate::layout::json::identity(
@@ -977,11 +967,12 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         threads,
         budget,
         cache,
-        scout: clash_scoring::scouting::ScoutPolicy::Visible,
+        scout: attackers.scout,
     };
     write(&out.join("run-manifest.json"), &object([
         ("identity", string(&identity)), ("config", config.clone()), ("settings", settings.to_json()),
         ("descriptor_corpus", descriptor_corpus),
+        ("attackers", attackers.to_json()),
         ("account", compiler.library.user.clone()), ("population", Json::Arr(population.iter().map(|(genome, weight)| object([
             ("genome", genome.to_json()), ("weight", Json::Num(*weight)),
         ])).collect())),
@@ -1104,26 +1095,14 @@ fn score(
     battle_seed: i64,
     options: &BTreeMap<&str, PathBuf>,
     out: &Path,
-    scout: clash_scoring::scouting::ScoutPolicy,
-    observed: &[(Json, String)],
+    attackers: &crate::attackers::Attackers,
 ) -> Result<(), String> {
-    if observed.is_empty() {
-        for (genome, weight) in population {
-            println!(
-                "attacker: {} family {} weight {weight}",
-                genome.identity(),
-                genome.plan.family
-            );
-        }
-    } else {
-        for (build, family) in observed {
-            println!("attacker: logged {family} TH{}", build.at("th").f64());
-        }
+    for line in attackers.describe(population) {
+        println!("{line}");
     }
-    let manifest = scoring_manifest(
+    let manifest = attackers.manifest(
         oracle_context,
         population,
-        observed,
         "score",
         groups,
         battle_seed,
@@ -1144,7 +1123,7 @@ fn score(
             ..Budget::default()
         },
         cache: BTreeMap::new(),
-        scout,
+        scout: attackers.scout,
     };
     let policy = AdmissionPolicy::default();
     let mut first: Option<Vec<f64>> = None;
@@ -1429,134 +1408,4 @@ fn seed_layout(
         println!("seed layout {path}: {added} border walls added");
         Ok(base)
     }
-}
-
-/// The armies that actually attacked: ranked defenses in a battle log
-/// (`{"path": "battles.jsonl", "town_halls": [17]}`), each decoded from its
-/// share code into a build at the attacker's Town Hall, with its playbook
-/// family. They are compiled as logged armies, not admitted as search genomes.
-fn battlelog_armies(root: &Path, log: &Json) -> Result<Vec<(Json, String)>, String> {
-    let decoder = clash_data::battlelog::Decoder::load(root)?;
-    let path = log.at("path").str();
-    let town_halls: Vec<i64> = log.get("town_halls").map_or_else(Vec::new, |v| {
-        v.arr().iter().map(|t| t.f64() as i64).collect()
-    });
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let mut armies = Vec::new();
-    for (index, line) in text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .enumerate()
-    {
-        let battle = crate::json::parse(line).map_err(|error| format!("{path}: {error}"))?;
-        let th = battle
-            .get("opponentTownHallLevel")
-            .map_or(0, |v| v.f64() as i64);
-        if battle.get("attack").is_some_and(Json::bool)
-            || battle.get("battleType").and_then(Json::opt_str) != Some("ranked")
-            || (!town_halls.is_empty() && !town_halls.contains(&th))
-        {
-            continue;
-        }
-        let code = battle
-            .get("armyShareCode")
-            .and_then(Json::opt_str)
-            .unwrap_or("");
-        let army = decoder.decode(code)?;
-        let pairs = |key: &str| -> Vec<(String, Json)> {
-            let mut out: Vec<(String, Json)> = Vec::new();
-            for pair in army.get(key).map_or(&[][..], Json::arr) {
-                let (count, name) = (pair.arr()[0].f64(), pair.arr()[1].str().to_owned());
-                match out.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, total)) => *total = Json::Num(total.f64() + count),
-                    None => out.push((name, Json::Num(count))),
-                }
-            }
-            out
-        };
-        let mut cc = pairs("cc_troops");
-        cc.extend(pairs("cc_spells"));
-        let mut heroes = Vec::new();
-        let mut loadouts = Vec::new();
-        for hero in army.get("heroes").map_or(&[][..], Json::arr) {
-            let name = hero.at("hero").str().to_owned();
-            let mut parts: Vec<Json> = hero.get("equipment").map_or(&[][..], Json::arr).to_vec();
-            parts.resize(2, Json::Null);
-            parts.push(hero.get("pet").cloned().unwrap_or(Json::Null));
-            loadouts.push((name.clone(), Json::Arr(parts)));
-            heroes.push(string(&name));
-        }
-        let build = object([
-            ("archetype", string(format!("log-{index}"))),
-            ("build", num(1)),
-            ("th", num(th as usize)),
-            ("share", num(1)),
-            ("three_star", num(0)),
-            ("observed", Json::Bool(true)),
-            ("troops", Json::Obj(pairs("troops"))),
-            ("spells", Json::Obj(pairs("spells"))),
-            ("cc", Json::Obj(cc)),
-            ("heroes", Json::Arr(heroes)),
-            ("loadouts", Json::Obj(loadouts)),
-        ]);
-        let family = clash_plans::armies::family_of(&build)
-            .unwrap_or("generic")
-            .to_owned();
-        armies.push((build, family));
-    }
-    if armies.is_empty() {
-        return Err("no battle-log armies for these Town Halls".to_owned());
-    }
-    Ok(armies)
-}
-
-/// The scoring manifest: logged armies when given, else the genome population.
-#[allow(clippy::too_many_arguments)]
-fn scoring_manifest(
-    context: &OracleContext<'_, '_>,
-    population: &[(ArmyGenome, f64)],
-    observed: &[(Json, String)],
-    namespace: &str,
-    groups: usize,
-    seed: i64,
-    modifier: Option<String>,
-) -> Result<Manifest, String> {
-    if observed.is_empty() {
-        return manifests(context, population, namespace, groups, seed, modifier);
-    }
-    if groups / 5 < observed.len() {
-        return Err(format!(
-            "group budget must cover all five skill bins for every logged army ({} armies)",
-            observed.len()
-        ));
-    }
-    let stream = crate::eval::manifest_seed(namespace, seed);
-    let mut rows = Vec::new();
-    for index in 0..groups {
-        let (build, family) = &observed[index % observed.len()];
-        let mut group = oracle::group_for_build(
-            context,
-            build,
-            family,
-            namespace,
-            (stream + index as i64).rem_euclid(1 << 48),
-            1.0,
-            modifier.clone(),
-        )?;
-        let skill_bin = (seed.rem_euclid(5) + (index / observed.len()) as i64) % 5;
-        for plan in &mut group.plans {
-            clash_plans::armies::put(
-                plan,
-                "strength",
-                Json::Num(clash_scoring::scoring::skill(skill_bin)),
-            );
-        }
-        rows.push(group);
-    }
-    let manifest = Manifest {
-        id: namespace.to_owned(),
-        groups: rows,
-    };
-    manifest.validate()?;
-    Ok(manifest)
 }

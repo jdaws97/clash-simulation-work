@@ -2,6 +2,7 @@
 //! belongs to a logical proposal, never to a worker or battle simulation.
 pub mod anneal;
 pub mod archive;
+pub mod attackers;
 pub mod checkpoint;
 pub mod cli;
 pub mod completion_proof;

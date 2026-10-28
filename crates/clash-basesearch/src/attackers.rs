@@ -1,0 +1,260 @@
+//! The attacking side, one spec for every command (score, traps, survival,
+//! search): which armies attack, how they are weighted, and how an attacker
+//! picks its side.
+//!
+//! ```json
+//! "attackers": {
+//!   "battlelog": {"path": "private/live/battles.jsonl", "town_halls": [17]},
+//!   "families": {"electro-dragon": 0.25, "dragon": 0.25},
+//!   "side_policy": "oracle"
+//! }
+//! ```
+//!
+//! With `battlelog`, the real ranked armies that attacked attack again (each
+//! decoded from its share code, at its own Town Hall's levels); without it, the
+//! playbook genome population of the run config does. `families` weights each
+//! family (families left out are dropped). `side_policy` is `visible` (sides
+//! judged on a trap-randomised copy) or `oracle` (the better of the two sides
+//! played, the setting that matched the user's real 3-star rate). The legacy
+//! keys `population_battlelog`, `family_weights` and `scout_policy` still work.
+use std::path::Path;
+
+use clash_armysearch::genome::ArmyGenome;
+use clash_scoring::scouting::ScoutPolicy;
+
+use crate::eval::Manifest;
+use crate::json::Json;
+use crate::oracle::{self, OracleContext};
+use crate::util::{num, object, string};
+
+/// One real army from a battle log.
+pub struct Observed {
+    pub build: Json,
+    pub family: String,
+    pub weight: f64,
+}
+
+pub struct Attackers {
+    pub observed: Vec<Observed>,
+    pub scout: ScoutPolicy,
+}
+
+/// The family weights, from `attackers.families` or the legacy `family_weights`.
+pub fn family_weights(config: &Json) -> Option<&Json> {
+    config
+        .get("attackers")
+        .and_then(|a| a.get("families"))
+        .or_else(|| config.get("family_weights"))
+}
+
+impl Attackers {
+    pub fn from_config(root: &Path, config: &Json) -> Result<Self, String> {
+        let block = config.get("attackers");
+        let log = block
+            .and_then(|a| a.get("battlelog"))
+            .or_else(|| config.get("population_battlelog"));
+        let policy = block
+            .and_then(|a| a.get("side_policy"))
+            .or_else(|| config.get("scout_policy"))
+            .and_then(Json::opt_str)
+            .unwrap_or("visible");
+        let weights = family_weights(config);
+        let mut observed = Vec::new();
+        if let Some(log) = log {
+            for (build, family) in battlelog_armies(root, log)? {
+                let weight = weights.map_or(1.0, |w| w.get(&family).map_or(0.0, Json::f64));
+                if weight > 0.0 {
+                    observed.push(Observed {
+                        build,
+                        family,
+                        weight,
+                    });
+                }
+            }
+            if observed.is_empty() {
+                return Err("no battle-log armies left after family weights".to_owned());
+            }
+        }
+        Ok(Self {
+            observed,
+            scout: ScoutPolicy::parse(policy)?,
+        })
+    }
+
+    /// A manifest of `groups` complete groups: logged armies when given, else
+    /// the genome population; every army crosses all five skill bins.
+    pub fn manifest(
+        &self,
+        context: &OracleContext<'_, '_>,
+        population: &[(ArmyGenome, f64)],
+        namespace: &str,
+        groups: usize,
+        seed: i64,
+        modifier: Option<String>,
+    ) -> Result<Manifest, String> {
+        if self.observed.is_empty() {
+            return crate::cli::manifests(context, population, namespace, groups, seed, modifier);
+        }
+        let count = self.observed.len();
+        if groups / 5 < count {
+            return Err(format!(
+                "group budget must cover all five skill bins for every logged army ({count} armies)"
+            ));
+        }
+        let stream = crate::eval::manifest_seed(namespace, seed);
+        let mut rows = Vec::new();
+        for index in 0..groups {
+            let army = &self.observed[index % count];
+            let mut group = oracle::group_for_build(
+                context,
+                &army.build,
+                &army.family,
+                namespace,
+                (stream + index as i64).rem_euclid(1 << 48),
+                army.weight,
+                modifier.clone(),
+            )?;
+            let skill_bin = (seed.rem_euclid(5) + (index / count) as i64) % 5;
+            for plan in &mut group.plans {
+                clash_plans::armies::put(
+                    plan,
+                    "strength",
+                    Json::Num(clash_scoring::scoring::skill(skill_bin)),
+                );
+            }
+            rows.push(group);
+        }
+        let manifest = Manifest {
+            id: namespace.to_owned(),
+            groups: rows,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// One line per attacking army, for run logs.
+    pub fn describe(&self, population: &[(ArmyGenome, f64)]) -> Vec<String> {
+        if self.observed.is_empty() {
+            population
+                .iter()
+                .map(|(genome, weight)| {
+                    format!(
+                        "attacker: {} family {} weight {weight}",
+                        genome.identity(),
+                        genome.plan.family
+                    )
+                })
+                .collect()
+        } else {
+            self.observed
+                .iter()
+                .map(|army| {
+                    format!(
+                        "attacker: logged {} TH{} weight {}",
+                        army.family,
+                        army.build.at("th").f64(),
+                        army.weight
+                    )
+                })
+                .collect()
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        object([
+            ("side_policy", string(self.scout.name())),
+            (
+                "observed",
+                Json::Arr(
+                    self.observed
+                        .iter()
+                        .map(|army| {
+                            object([
+                                ("family", string(&army.family)),
+                                ("weight", Json::Num(army.weight)),
+                                ("build", army.build.clone()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+}
+
+/// The ranked defenses of a battle log (`{"path", "town_halls"}`), each
+/// decoded into a build at the attacker's Town Hall with its playbook family.
+fn battlelog_armies(root: &Path, log: &Json) -> Result<Vec<(Json, String)>, String> {
+    let decoder = clash_data::battlelog::Decoder::load(root)?;
+    let path = log.at("path").str();
+    let town_halls: Vec<i64> = log.get("town_halls").map_or_else(Vec::new, |v| {
+        v.arr().iter().map(|t| t.f64() as i64).collect()
+    });
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let mut armies = Vec::new();
+    for (index, line) in text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        let battle = crate::json::parse(line).map_err(|error| format!("{path}: {error}"))?;
+        let th = battle
+            .get("opponentTownHallLevel")
+            .map_or(0, |v| v.f64() as i64);
+        if battle.get("attack").is_some_and(Json::bool)
+            || battle.get("battleType").and_then(Json::opt_str) != Some("ranked")
+            || (!town_halls.is_empty() && !town_halls.contains(&th))
+        {
+            continue;
+        }
+        let code = battle
+            .get("armyShareCode")
+            .and_then(Json::opt_str)
+            .unwrap_or("");
+        let army = decoder.decode(code)?;
+        let pairs = |key: &str| -> Vec<(String, Json)> {
+            let mut out: Vec<(String, Json)> = Vec::new();
+            for pair in army.get(key).map_or(&[][..], Json::arr) {
+                let (count, name) = (pair.arr()[0].f64(), pair.arr()[1].str().to_owned());
+                match out.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, total)) => *total = Json::Num(total.f64() + count),
+                    None => out.push((name, Json::Num(count))),
+                }
+            }
+            out
+        };
+        let mut cc = pairs("cc_troops");
+        cc.extend(pairs("cc_spells"));
+        let mut heroes = Vec::new();
+        let mut loadouts = Vec::new();
+        for hero in army.get("heroes").map_or(&[][..], Json::arr) {
+            let name = hero.at("hero").str().to_owned();
+            let mut parts: Vec<Json> = hero.get("equipment").map_or(&[][..], Json::arr).to_vec();
+            parts.resize(2, Json::Null);
+            parts.push(hero.get("pet").cloned().unwrap_or(Json::Null));
+            loadouts.push((name.clone(), Json::Arr(parts)));
+            heroes.push(string(&name));
+        }
+        let build = object([
+            ("archetype", string(format!("log-{index}"))),
+            ("build", num(1)),
+            ("th", num(th as usize)),
+            ("share", num(1)),
+            ("three_star", num(0)),
+            ("observed", Json::Bool(true)),
+            ("troops", Json::Obj(pairs("troops"))),
+            ("spells", Json::Obj(pairs("spells"))),
+            ("cc", Json::Obj(cc)),
+            ("heroes", Json::Arr(heroes)),
+            ("loadouts", Json::Obj(loadouts)),
+        ]);
+        let family = clash_plans::armies::family_of(&build)
+            .unwrap_or("generic")
+            .to_owned();
+        armies.push((build, family));
+    }
+    if armies.is_empty() {
+        return Err("no battle-log armies for these Town Halls".to_owned());
+    }
+    Ok(armies)
+}
