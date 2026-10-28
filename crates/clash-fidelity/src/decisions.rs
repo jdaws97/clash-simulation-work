@@ -76,7 +76,7 @@ fn side(centre: (f64, f64), x: f64, y: f64) -> usize {
     ((angle / (std::f64::consts::TAU / 8.0)).round() as usize) % 8
 }
 
-fn nearest<'a>(buildings: &'a [Building], x: f64, y: f64, defense: bool) -> Option<&'a Building> {
+fn nearest(buildings: &[Building], x: f64, y: f64, defense: bool) -> Option<&Building> {
     buildings
         .iter()
         .filter(|b| !defense || is_defense(&b.key))
