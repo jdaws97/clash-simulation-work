@@ -2,7 +2,8 @@
 //! Healers and armies actually walk and fly (successful attacks weigh more).
 //! Each trap goes where the most traffic of its targets passes within its
 //! trigger radius; covered traffic then counts half, so traps spread over
-//! different routes instead of stacking on one.
+//! different routes instead of stacking on one. Hidden Teslas are placed the
+//! same way first, from hero, Healer and army traffic within their range.
 use std::collections::BTreeMap;
 
 use crate::diagnostics::Diagnosis;
@@ -49,20 +50,77 @@ pub fn plan(
         }
     };
     for b in &draft.buildings {
+        // Hidden Teslas do not block deployment, and are re-placed below.
+        if b.key == "tesla" {
+            continue;
+        }
         let s = size(context, &b.key, false)?;
         board.take(b.position, s);
-        // Hidden Teslas do not block deployment.
-        if b.key != "tesla" {
-            for dy in 0..s {
-                for dx in 0..s {
-                    cover(b.position.0 + dx, b.position.1 + dy);
-                }
+        for dy in 0..s {
+            for dx in 0..s {
+                cover(b.position.0 + dx, b.position.1 + dy);
             }
         }
     }
     for w in &draft.walls {
         board.take(w.position, 1);
         cover(w.position.0, w.position.1);
+    }
+    // Hidden Teslas: each 2x2 goes inside the base where the most hero, Healer
+    // and army traffic passes within its 7-tile range (reveal at 6); covered
+    // traffic then counts half, as for traps.
+    let mut tesla_heat = vec![0.0; 1936];
+    for (class, weight) in [
+        ("hero_ground", 1.0),
+        ("hero_air", 1.0),
+        ("healer", 1.0),
+        ("ground_mass", 0.5),
+        ("air_mass", 0.5),
+    ] {
+        if let Some(tiles) = diagnosis.traffic.get(class) {
+            let total = tiles.values().sum::<f64>().max(1.0);
+            for (&(x, y), value) in tiles {
+                tesla_heat[(y * 44 + x) as usize] += weight * value / total;
+            }
+        }
+    }
+    let teslas: Vec<usize> = (0..draft.buildings.len())
+        .filter(|&i| draft.buildings[i].key == "tesla")
+        .collect();
+    for i in teslas {
+        let s = size(context, "tesla", false)?;
+        let mut best: Option<(f64, (i32, i32))> = None;
+        for y in 0..=44 - s {
+            for x in 0..=44 - s {
+                if !board.fits((x, y), s)
+                    || !(0..s).all(|d| (0..s).all(|e| inside[((y + d) * 44 + x + e) as usize]))
+                {
+                    continue;
+                }
+                let (cx, cy) = (x as f64 + 1.0, y as f64 + 1.0);
+                let mut value = 0.0;
+                for ty in (cy as i32 - 7).max(0)..=(cy as i32 + 7).min(43) {
+                    for tx in (cx as i32 - 7).max(0)..=(cx as i32 + 7).min(43) {
+                        if (tx as f64 + 0.5 - cx).hypot(ty as f64 + 0.5 - cy) <= 7.0 {
+                            value += tesla_heat[(ty * 44 + tx) as usize];
+                        }
+                    }
+                }
+                if best.is_none_or(|(b, _)| value > b) {
+                    best = Some((value, (x, y)));
+                }
+            }
+        }
+        let (_, p) = best.ok_or(Rejection::RepairBudget)?;
+        board.take(p, s);
+        draft.buildings[i].position = p;
+        let (cx, cy) = (p.0 as f64 + 1.0, p.1 as f64 + 1.0);
+        for (t, heat) in tesla_heat.iter_mut().enumerate() {
+            let (tx, ty) = ((t % 44) as f64 + 0.5, (t / 44) as f64 + 0.5);
+            if (tx - cx).hypot(ty - cy) <= 7.0 {
+                *heat *= 0.5;
+            }
+        }
     }
     // Remaining traffic weight per domain after earlier traps.
     let mut ground = vec![1.0; 1936];

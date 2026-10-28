@@ -399,3 +399,30 @@ holes 0. Confirmation on fresh seed 7777 (170 groups):
 Design-116 (`local/proof/traps4/Design-116-traps.json`) is the best new base:
 16.2 tiles / 78% walls from the nearest known base (rb06), all 325 walls.
 Its lead over Design-2 is within noise.
+
+## 2026-10-27 — setup layer: CC packages and building modes (real armies)
+
+The CC in the user's base file (2 Dragon, Headhunter, 4 Archer) was never
+verified and the user has never used it. Design-116 (planned traps) with the
+CC packages of the public TH16 bases, real17-oracle seed 7777, paired vs the
+file's CC: E 2 Ice Golem + Furnace + 2 Archer +1.30 [+0.17, +2.43] (3★ 28%, TH
+22%); A Inferno Dragon + Furnace + Ice Golem +0.94; B 2 Headhunter + Rocket
+Balloon + 2 Ice Golem +0.90; C +0.57; D +0.45; F 3 Headhunter + 2 Archer + 2
+Ice Golem +0.25. All beat the file's CC.
+
+Modes on Design-116 + CC E, seed 5151, paired vs both Spell Towers on
+Invisibility and all Infernos single: Spell Towers Rage + Poison **+2.73
+[+1.75, +3.71]** (3★ 21%, TH 23%); Rage + Rage +1.57; Poison + Poison +1.65;
+Rage + Invisibility +1.52; Poison + Invisibility +0.77; Infernos 1/2/3 multi
++0.75/+0.79/+0.85. Spell Tower effect fidelity not yet verified.
+
+`trapplan.rs` now also places Hidden Teslas (2x2, inside the base, by hero /
+Healer / army traffic within 7 tiles, coverage halved after each).
+
+**Design critique (user):** Design-116 looks robotic and clumped; rows of
+same-type defenses (an artifact of dealing sorted defenses around the ring);
+a skilled attacker would RC-charge the Monolith side, then Root Riders, or
+snipe ADs / Earthquake + Giant Arrow + Rocket Backpack through compartments.
+The playbook attacker does not exploit a base's weak side, so generated
+layouts are not penalised for having one. Generation is paused pending an
+adaptive (red-team) attacker.
