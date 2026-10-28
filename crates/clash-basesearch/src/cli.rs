@@ -1201,6 +1201,111 @@ fn design_params(design: &Json) -> crate::design::DesignParams {
     params
 }
 
+/// Freeform choices from a family's `freewall` block (see `FreewallParams`).
+fn freewall_params(block: &Json) -> Result<crate::freewall::FreewallParams, String> {
+    let mut params = crate::freewall::FreewallParams::default();
+    if let Some(anchors) = block.get("anchors") {
+        params.anchors = (
+            anchors.arr()[0].f64() as usize,
+            anchors.arr()[1].f64() as usize,
+        );
+    }
+    if let Some(scale) = block.get("inside_scale") {
+        params.inside_scale = scale.f64();
+    }
+    params.th_offset = block.get("th_offset").map(Json::f64);
+    if let Some(value) = block.get("wiggle") {
+        params.wiggle = value.f64();
+    }
+    if let Some(value) = block.get("stair") {
+        params.stair = value.f64();
+    }
+    if let Some(value) = block.get("lanes") {
+        params.lanes = value.f64();
+    }
+    if let Some(value) = block.get("arrangement") {
+        params.arrangement = crate::freewall::Arrangement::parse(value.str())
+            .ok_or_else(|| format!("unknown arrangement {}", value.str()))?;
+    }
+    params.keep = block.get("keep").map_or(0, |v| v.f64() as usize);
+    params.pillars = block.get("pillars").map_or(0, |v| v.f64() as usize);
+    if let Some(value) = block.get("mix") {
+        params.mix = value.bool();
+    }
+    Ok(params)
+}
+
+/// Wall search on one layout with its buildings fixed: `moves` random wall
+/// moves (see wallsearch.rs), each played against the current walls on the
+/// same manifests and kept when its paired gain, less the hole penalty for
+/// any new hole tiles, is above `threshold` and above `margin` times the
+/// gain's confidence half-width. Returns the result and its log.
+#[allow(clippy::too_many_arguments)]
+fn wall_search(
+    context: &Context,
+    evaluator: &mut Evaluator,
+    settings: &Settings,
+    manifests: &[Manifest],
+    base: crate::layout::AdmittedLayout,
+    moves: usize,
+    threshold: f64,
+    margin: f64,
+    seed: u64,
+) -> Result<(crate::layout::AdmittedLayout, Vec<String>), String> {
+    let utilities = |rows: &[crate::eval::Row]| -> Vec<f64> {
+        rows.iter()
+            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .collect()
+    };
+    let per_hole = settings
+        .hole_penalty
+        .unwrap_or(if settings.mode == "ranked" { 0.25 } else { 0.8 });
+    let mut rng = crate::ProposalRng::new(seed);
+    let mut current = base;
+    let mut reference = utilities(&layout_rows(
+        evaluator, &current, manifests, settings, "walls",
+    )?);
+    let mut log = Vec::new();
+    let mut tried = 0;
+    let mut attempts = 0;
+    while tried < moves && attempts < moves * 20 {
+        attempts += 1;
+        let Ok(Some((name, layout))) =
+            crate::wallsearch::propose(context, current.layout(), &mut rng)
+        else {
+            continue;
+        };
+        let Ok(candidate) = crate::layout::admit(
+            layout,
+            &context.rules,
+            context.catalog.clone(),
+            &AdmissionPolicy::default(),
+        ) else {
+            continue;
+        };
+        tried += 1;
+        let rows = layout_rows(evaluator, &candidate, manifests, settings, &name)?;
+        let values = utilities(&rows);
+        let (mean, half) = paired_difference(&rows, &values, &reference);
+        let holes = candidate.hole_tiles() as f64 - current.hole_tiles() as f64;
+        let gain = mean - per_hole * holes;
+        let kept = gain > threshold && gain > margin * half;
+        let line = format!(
+            "{name}: {mean:+.3} [{:+.3}, {:+.3}] holes {holes:+} gain {gain:+.3}{}",
+            mean - half,
+            mean + half,
+            if kept { " kept" } else { "" }
+        );
+        println!("  {line}");
+        log.push(line);
+        if kept {
+            current = candidate;
+            reference = values;
+        }
+    }
+    Ok((current, log))
+}
+
 /// One scored layout of a pipeline stage.
 struct Scored {
     name: String,
@@ -1374,16 +1479,27 @@ fn design_pipeline(
         for family in pipeline.at("families").arr() {
             let name = family.at("name").str();
             let params = design_params(family.get("design").unwrap_or(&Json::Null));
+            let freewall = match family.get("freewall") {
+                Some(block) => Some(freewall_params(block)?),
+                None => None,
+            };
             let first = family.get("first_seed").map_or(0, |v| v.f64() as u64);
             let seeds = family.get("seeds").map_or(20, |v| v.f64() as u64);
             let mut kept = 0;
+            let mut failed = 0;
+            let mut holes = Vec::new();
             for s in first..first + seeds {
-                let Ok(proposal) = crate::design::design_with(context, &template, s, &params)
-                else {
+                let proposal = match &freewall {
+                    Some(free) => crate::freewall::freewall_with(context, &template, s, free),
+                    None => crate::design::design_with(context, &template, s, &params),
+                };
+                let Ok(proposal) = proposal else {
+                    failed += 1;
                     continue;
                 };
                 let base = proposal.candidate;
                 if base.hole_tiles() > max_holes {
+                    holes.push(base.hole_tiles());
                     continue;
                 }
                 let path = candidates_dir.join(format!("{name}-{s}.json"));
@@ -1391,11 +1507,17 @@ fn design_pipeline(
                 candidates.push((path.display().to_string(), base));
                 kept += 1;
             }
-            println!("candidates: {name} {kept} of {seeds} with at most {max_holes} hole tiles");
+            holes.sort_unstable();
+            println!(
+                "candidates: {name} {kept} of {seeds} with at most {max_holes} hole tiles ({failed} not generated, holes of the rest {holes:?})"
+            );
         }
     }
     if candidates.is_empty() {
         return Err("no candidates".to_owned());
+    }
+    if pipeline.get("generate_only").is_some_and(Json::bool) {
+        return Ok(());
     }
     let with_references = |list: Vec<(String, crate::layout::AdmittedLayout)>| {
         let mut all = references.clone();
@@ -1437,10 +1559,21 @@ fn design_pipeline(
         &screen_manifests,
         settings,
     )?;
-    let finalists = pick(
-        &rank(&screened, references.len(), count("finalists", 10)),
-        &candidates,
-    );
+    // Finalists in screen order, skipping any whose walls overlap an earlier
+    // finalist's by more than `max_wall_overlap` (1 keeps everything).
+    let max_overlap = pipeline.get("max_wall_overlap").map_or(1.0, Json::f64);
+    let mut finalists: Vec<(String, crate::layout::AdmittedLayout)> = Vec::new();
+    for (name, base) in pick(&rank(&screened, references.len(), usize::MAX), &candidates) {
+        if finalists.len() >= count("finalists", 10) {
+            break;
+        }
+        let close = finalists.iter().any(|(_, kept)| {
+            crate::wallsearch::wall_overlap(kept.layout(), base.layout()) > max_overlap
+        });
+        if !close {
+            finalists.push((name, base));
+        }
+    }
     report.push((
         "screen",
         Json::Arr(screened.iter().map(Scored::to_json).collect()),
@@ -1473,6 +1606,59 @@ fn design_pipeline(
         Json::Arr(swept.iter().map(Scored::to_json).collect()),
     ));
 
+    // 3b. Wall search on the setup candidates (`walls_moves` > 0).
+    let walls_moves = count("walls_moves", 0);
+    let mut polished = Vec::new();
+    if walls_moves > 0 {
+        let walls_manifests = side_manifests(
+            attackers,
+            true,
+            oracle_context,
+            population,
+            "design-walls",
+            count("walls_groups", 85),
+            seed("walls_seed", 6161),
+            settings.modifier.clone(),
+        )?;
+        let walls_dir = out.join("walls");
+        std::fs::create_dir_all(&walls_dir).map_err(|e| e.to_string())?;
+        let threshold = pipeline.get("walls_threshold").map_or(0.0, Json::f64);
+        let margin = pipeline.get("walls_margin").map_or(0.5, Json::f64);
+        let mut logs = Vec::new();
+        for (index, (name, base)) in top.iter().enumerate() {
+            println!("walls: {name}");
+            let (searched, log) = wall_search(
+                context,
+                &mut evaluator,
+                settings,
+                &walls_manifests,
+                base.clone(),
+                walls_moves,
+                threshold,
+                margin,
+                seed("walls_seed", 6161) as u64 + index as u64,
+            )?;
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout");
+            let path = walls_dir.join(format!("{stem}-walls.json"));
+            write(&path, &searched.engine_json())?;
+            logs.push(object([
+                ("layout", string(name)),
+                ("walls", string(path.display().to_string())),
+                ("log", Json::Arr(log.into_iter().map(string).collect())),
+            ]));
+            polished.push((path.display().to_string(), searched));
+        }
+        report.push(("walls", Json::Arr(logs)));
+    }
+    let setup_bases = if polished.is_empty() {
+        top.clone()
+    } else {
+        polished.clone()
+    };
+
     // 4. Setup.
     let setup_options =
         crate::defense_setup::SetupOptions::load(&root.join("data/source/setup-options.json"))?;
@@ -1500,7 +1686,7 @@ fn design_pipeline(
     std::fs::create_dir_all(&finals_dir).map_err(|e| e.to_string())?;
     let mut finals = Vec::new();
     let mut setup_logs = Vec::new();
-    for (name, base) in &top {
+    for (name, base) in &setup_bases {
         println!("setup: {name}");
         let (chosen, log) = setup_layout(
             context,
@@ -1540,6 +1726,7 @@ fn design_pipeline(
         settings.modifier.clone(),
     )?;
     let mut confirm_set = with_references(top.clone());
+    confirm_set.extend(polished.iter().cloned());
     confirm_set.extend(finals.iter().cloned());
     let confirmed = score_set(&mut evaluator, &confirm_set, &confirm_manifests, settings)?;
     report.push((
@@ -1584,7 +1771,7 @@ fn design_pipeline(
     }
     let best = confirmed
         .iter()
-        .skip(references.len() + top.len())
+        .skip(references.len() + top.len() + polished.len())
         .max_by(|a, b| a.objective.total_cmp(&b.objective))
         .map(|s| string(&s.name))
         .unwrap_or(Json::Null);

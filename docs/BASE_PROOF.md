@@ -486,3 +486,47 @@ significant on its own). Build guide:
 `local/night/final/war/guides/Design-206-setup/guide.html`. The same caveats
 apply; war values are on the war objective (units of 3★ rate, stars and
 destruction), not trophies.
+
+## 2026-10-28 — walls matter; freeform walls and wall search
+
+**Do walls matter in the engine?** Ranked, real TH17 armies, side sweep, seed
+3131, 85 groups (`local/night/walltest/`): Design-226 + setup 49% 3★ with its
+325 walls, 74% with every second wall removed, 71% with none; the user's base
+76%, 82%, 81%. A broken wall net is as bad as none, and the engine separates
+wall layouts strongly, so searching walls has signal. Most logged armies are
+air (Dragons, Electro Dragons), so wall changes act mainly through the ground
+armies (Root Riders, Witches, P.E.K.K.A, Throwers).
+
+**Freeform generator** (`freewall.rs`): irregular rooms (stepped joins give
+diagonal walls) in eight orientations, arranged snug, in radial arms, as a
+split core, a spiral or a ring; spare walls wall in outer defenses, then go to
+single walls on enclosed drop spots (holes fell from a median of about 30 to
+0; 84 of 96 candidates pass `max_holes` 15 against 19 before). Irregular rooms
+cost walls: freewall layouts wall in 30-39 of the 46 defenses in 21-25
+compartments, Design 43-46 in 25-28.
+
+**Wall search** (`wallsearch.rs`, buildings fixed; remove a segment, add a run,
+open or close a gap, relocate): on the ranked finalists most moves lost
+(removing segments or opening gaps cost 0.2-0.7); 3 of 60 were kept, in-sample
++0.46 and +0.81, which held at -0.2 and +0.3 on the confirmation seed.
+
+**Ranked run** (`local/free/ranked.json`): 119 freewall candidates of ten
+families, drawn screen (85 groups, seed 4244), 8 finalists at most 50% wall
+overlap swept (170, seed 7778), wall search on the top 2 (30 moves, 85 swept
+groups, seed 6161), setup incl. Air Sweeper facings (85, seed 5152),
+confirmation with the sweep (255 groups, seed 9002):
+
+| Layout | vs user's base | 3★ (worst pair) |
+|---|---|---|
+| user's base | — | 74% |
+| rb06 | +2.47 [+1.55, +3.38] | 64% |
+| Design-226 + setup (2026-10-28 ranked) | +3.60 [+2.85, +4.36] | 51% |
+| snug-111 (freewall) | +1.49 [+0.84, +2.14] | 63% |
+| snug-111 + walls | +1.28 [+0.63, +1.93] | 64% |
+| **snug-111 + walls + setup** | **+3.23 [+2.50, +3.96]** | **52%** |
+| u3free-113 + walls + setup | +2.85 [+2.09, +3.61] | 54% |
+
+The freeform base ties Design-226 (within each other's intervals) with a
+different structure: 30 of 46 defenses walled, 21 compartments, an open outer
+band. Its setup kept CC E, Spell Towers Rage + Rage, Sweeper 1 turned NE and
+planned traps. Guide: `local/free/ranked/guides/snug-111-walls-setup/`.

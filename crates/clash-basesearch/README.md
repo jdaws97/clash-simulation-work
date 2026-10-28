@@ -46,13 +46,42 @@ clash basesearch guide    --layout DIR/A-setup.json --out GUIDE_DIR
   defender, as a scouting attacker picks the weak side. `score` prints each
   pair's objective so a weak side shows. It costs four times a drawn manifest.
 - `setup` tries, stage by stage, the Clan Castle packages, Spell Tower mode
-  pairs and multi-target Inferno counts of `data/source/setup-options.json`,
-  then traps planned from the layout's traffic (`trapplan.rs`), keeping a change
-  only on a positive paired gain over the current setup. Choices are made on
-  `battle_seed`; confirm with `score` on a fresh seed.
-- `guide` writes `guide.html`: a numbered tile grid (flat or the game's diamond
-  view), every building, wall and trap with level, position and mode, heroes,
-  banners, Clan Castle, Guardian and a step order.
+  pairs, multi-target Inferno counts and (two rounds) Air Sweeper facings of
+  `data/source/setup-options.json`, then traps planned from the layout's
+  traffic (`trapplan.rs`), keeping a change only on a positive paired gain over
+  the current setup. Choices are made on `battle_seed`; confirm with `score` on
+  a fresh seed.
+- `guide` writes `guide.html` (template `src/guide.html`): the base drawn as
+  the layout editor shows it, a step-by-step build with a checklist, the hero
+  on each banner, Air Sweeper facings, Clan Castle, Guardian and modes, and
+  tile counts to both top edges for a selected piece. `--note TEXT` adds a line
+  under the title.
+
+## Freeform walls and wall search (2026-10-28)
+
+`basesearch design` runs the whole pipeline from one config's `pipeline`
+block: candidates, drawn-side screen, side-sweep finalists, wall search, setup,
+fresh-seed confirmation, guides and `report.json`.
+
+- A family with a `freewall` block uses `freewall.rs` instead of Design: rooms
+  of one or two key defenses plus fillers clustered into irregular shapes
+  (`wiggle` 0-1, `stair` chance of stepped joins that give diagonal walls),
+  turned to one of eight orientations and arranged by `arrangement`: `snug`,
+  `arms2`-`arms6`, `split` (two cores), `spiral` or `ring` (with `keep` key
+  defenses in the Town Hall's room). `lanes` is the chance a room keeps its
+  walls one tile clear of other walls. Spare walls wall in outer defenses two
+  to a room, then go to single walls that take enclosed drop spots (holes) out
+  of play, then `pillars`. Also `anchors`, `inside_scale`, `th_offset`, `mix`.
+- `max_wall_overlap` (0-1) skips a finalist whose wall tiles overlap an earlier
+  finalist's by more than that share, so finalists differ.
+- `walls_moves` > 0 runs `wallsearch.rs` on each setup candidate with its
+  buildings fixed: remove a straight wall segment, add a run across open
+  ground between walls, open or close a one-tile gap. Each move is played on
+  the side sweep (`walls_groups`, `walls_seed`) against the current walls and
+  kept when its paired gain less the hole penalty beats `walls_threshold` and
+  `walls_margin` times its confidence half-width. Setup then starts from the
+  searched walls; confirmation scores both.
+- `generate_only: true` stops after writing the candidates.
 
 Example bounded run configuration:
 

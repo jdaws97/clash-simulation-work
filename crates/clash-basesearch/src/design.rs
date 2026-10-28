@@ -10,7 +10,7 @@ use super::spatial::{distance, size, Board};
 use super::{Context, Proposal, ProposalRng, Rejection};
 
 /// Fraction of each building type walled in across the 11 human TH16 bases.
-fn inside_share(key: &str) -> f64 {
+pub(crate) fn inside_share(key: &str) -> f64 {
     match key {
         "th" | "crafting" | "st" => 1.0,
         "tesla" | "sweeper" => 0.9,
@@ -37,7 +37,7 @@ fn inside_share(key: &str) -> f64 {
 }
 
 /// Defenses a room is built around; everything else walled in is a filler.
-fn anchor(key: &str) -> bool {
+pub(crate) fn anchor(key: &str) -> bool {
     matches!(
         key,
         "inferno"
@@ -60,7 +60,7 @@ fn anchor(key: &str) -> bool {
     )
 }
 
-fn defense(key: &str) -> bool {
+pub(crate) fn defense(key: &str) -> bool {
     anchor(key) || key == "tesla"
 }
 
@@ -217,6 +217,56 @@ fn gaps(occupied: &[bool; 1936]) -> [u8; 1936] {
         }
     }
     gap
+}
+
+/// Enclosed drop spots, as admission counts them: tiles of the map and its
+/// 3-tile margin outside every blocking tile's 1-tile no-deploy margin that
+/// an 8-neighbour walk from the margin's edge cannot reach.
+fn hole_tiles(blocking: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    const LO: i32 = -3;
+    const SPAN: i32 = 50;
+    let cell = |x: i32, y: i32| ((y - LO) * SPAN + (x - LO)) as usize;
+    let inside = |x: i32, y: i32| (LO..LO + SPAN).contains(&x) && (LO..LO + SPAN).contains(&y);
+    let mut blocked = vec![false; (SPAN * SPAN) as usize];
+    for &(x, y) in blocking {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if inside(x + dx, y + dy) {
+                    blocked[cell(x + dx, y + dy)] = true;
+                }
+            }
+        }
+    }
+    let mut seen = vec![false; (SPAN * SPAN) as usize];
+    let mut queue = std::collections::VecDeque::new();
+    for k in LO..LO + SPAN {
+        for (x, y) in [(k, LO), (k, LO + SPAN - 1), (LO, k), (LO + SPAN - 1, k)] {
+            if !blocked[cell(x, y)] && !seen[cell(x, y)] {
+                seen[cell(x, y)] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (nx, ny) = (x + dx, y + dy);
+                if inside(nx, ny) && !blocked[cell(nx, ny)] && !seen[cell(nx, ny)] {
+                    seen[cell(nx, ny)] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for y in LO..LO + SPAN {
+        for x in LO..LO + SPAN {
+            if !blocked[cell(x, y)] && !seen[cell(x, y)] {
+                out.push((x, y));
+            }
+        }
+    }
+    out
 }
 
 /// Design choices under test; the defaults are the original generator.
@@ -447,7 +497,65 @@ pub fn design_with(
             }
         }
     }
+    let outside = Outside {
+        sizes: &sizes,
+        placed: &placed,
+        extra,
+        walls,
+        mix: params.mix,
+        pillars: params.pillars,
+        fill_holes: false,
+    };
+    finish_outside(
+        context,
+        parent,
+        draft,
+        board,
+        outside,
+        &mut rng,
+        "generate/Design",
+        seed,
+    )
+}
 
+/// A walled core already laid out, and what is left to place around it.
+pub(crate) struct Outside<'a> {
+    pub sizes: &'a [i32],
+    /// Buildings already placed (inside walls).
+    pub placed: &'a [bool],
+    /// Buildings for the outer ring.
+    pub extra: Vec<usize>,
+    /// Wall tiles in use; the remaining walls become pillars or are parked.
+    pub walls: Vec<(i32, i32)>,
+    pub mix: bool,
+    pub pillars: usize,
+    /// Spend spare walls on single walls that take enclosed drop spots
+    /// (holes) out of play, before any pillars.
+    pub fill_holes: bool,
+}
+
+/// Places the outer ring, pillars, parked walls and traps around a walled
+/// core, then repairs and admits the layout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_outside(
+    context: &Context,
+    parent: &AdmittedLayout,
+    mut draft: crate::layout::Layout,
+    mut board: Board,
+    outside: Outside<'_>,
+    rng: &mut ProposalRng,
+    label: &str,
+    seed: u64,
+) -> Result<Proposal, Rejection> {
+    let Outside {
+        sizes,
+        placed,
+        extra,
+        walls,
+        mix,
+        pillars: pillar_count,
+        fill_holes,
+    } = outside;
     // Outer ring: defenses spread evenly by angle first, then the rest, each
     // packed against what is already there.
     let mut ring: Vec<usize> = extra.into_iter().filter(|&i| !placed[i]).collect();
@@ -457,8 +565,8 @@ pub fn design_with(
             std::cmp::Reverse(sizes[i]),
         )
     });
-    if params.mix {
-        ring = mixed(&ring, &draft.buildings, &mut rng);
+    if mix {
+        ring = mixed(&ring, &draft.buildings, rng);
     }
     let (cx, cy) = walls
         .iter()
@@ -478,8 +586,8 @@ pub fn design_with(
     for ((b, &s), _) in draft
         .buildings
         .iter()
-        .zip(&sizes)
-        .zip(&placed)
+        .zip(sizes)
+        .zip(placed)
         .filter(|(_, &p)| p)
     {
         for dy in 0..s {
@@ -531,7 +639,51 @@ pub fn design_with(
     // base that takes the most drop tiles out of play. Any still unused go to
     // the map's edge rows; traps go near the core.
     let mut pillars: Vec<(i32, i32)> = Vec::new();
-    while pillars.len() < params.pillars && walls.len() + pillars.len() < draft.walls.len() {
+    if fill_holes {
+        loop {
+            if walls.len() + pillars.len() >= draft.walls.len() {
+                break;
+            }
+            let mut blocking: Vec<(i32, i32)> = walls.iter().chain(&pillars).copied().collect();
+            for (b, &s) in draft.buildings.iter().zip(sizes) {
+                if b.key != "tesla" {
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            blocking.push((b.position.0 + dx, b.position.1 + dy));
+                        }
+                    }
+                }
+            }
+            let holes = hole_tiles(&blocking);
+            if holes.is_empty() {
+                break;
+            }
+            // The free tile whose no-deploy margin covers the most holes.
+            let mut best: Option<(usize, (i32, i32))> = None;
+            for &(hx, hy) in &holes {
+                for (x, y) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (hx + dx, hy + dy))) {
+                    if !(0..44).contains(&x)
+                        || !(0..44).contains(&y)
+                        || occupied[(y * 44 + x) as usize]
+                    {
+                        continue;
+                    }
+                    let covered = holes
+                        .iter()
+                        .filter(|&&(a, b)| (a - x).abs() <= 1 && (b - y).abs() <= 1)
+                        .count();
+                    if best.is_none_or(|(c, _)| covered > c) {
+                        best = Some((covered, (x, y)));
+                    }
+                }
+            }
+            let Some((_, p)) = best else { break };
+            occupied[(p.1 * 44 + p.0) as usize] = true;
+            board.take(p, 1);
+            pillars.push(p);
+        }
+    }
+    while pillars.len() < pillar_count && walls.len() + pillars.len() < draft.walls.len() {
         let gap = gaps(&occupied);
         let mut best: Option<((usize, std::cmp::Reverse<u8>), (i32, i32))> = None;
         for y in 1..43 {
@@ -576,14 +728,7 @@ pub fn design_with(
         );
         t.position = board.near(aim, size(context, &t.key, true)?, &mut budget)?;
     }
-    finish(
-        context,
-        parent,
-        draft,
-        "generate/Design",
-        seed,
-        RepairLimits::default(),
-    )
+    finish(context, parent, draft, label, seed, RepairLimits::default())
 }
 
 #[cfg(test)]
@@ -598,6 +743,23 @@ mod tests {
             position: (0, 0),
             mode: None,
         }
+    }
+
+    #[test]
+    fn holes_are_enclosed_tiles_outside_every_no_deploy_margin() {
+        // A closed 9x9 ring of walls: its 7x7 inside minus the ring's
+        // one-tile margin leaves a 5x5 drop spot.
+        let mut ring = Vec::new();
+        for k in 10..=18 {
+            ring.extend([(k, 10), (k, 18), (10, k), (18, k)]);
+        }
+        assert_eq!(hole_tiles(&ring).len(), 25);
+        // A pillar in the middle covers 9 of them.
+        ring.push((14, 14));
+        assert_eq!(hole_tiles(&ring).len(), 16);
+        // An opening in the ring lets the outside in.
+        ring.retain(|&t| t != (14, 10) && t != (13, 10) && t != (15, 10));
+        assert!(hole_tiles(&ring).is_empty());
     }
 
     #[test]

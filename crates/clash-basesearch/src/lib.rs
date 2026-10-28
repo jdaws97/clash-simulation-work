@@ -11,6 +11,7 @@ pub mod defense_setup;
 pub mod design;
 pub mod diagnostics;
 pub mod eval;
+pub mod freewall;
 pub mod generate;
 pub mod guide;
 pub mod novelty;
@@ -25,6 +26,7 @@ pub mod search;
 mod spatial;
 pub mod trapplan;
 mod util;
+pub mod wallsearch;
 
 #[cfg(test)]
 mod completion_tests;
