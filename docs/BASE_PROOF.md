@@ -353,3 +353,31 @@ bases but lose the TH on almost every failed attack. Spacing (pad/gap with the
 user's inventory) made bases worse (−1.2 to −3.6), including vs Super Bowlers
 (75-95%) — contrary to the user's real-play experience; unresolved (wall
 coverage confound or a bounce-fidelity gap).
+
+## 2026-10-27 — scoring against the real attacking armies
+
+`basesearch survival` (per-building survival, TH survival by army) showed the
+user's base's TH saves came mostly from the population's Root Rider army
+failing at the core (20/44), yet with the real logged Root Rider armies the
+sim 3-stars that base ~70% (real 3/4). The idealized max-TH18 playbook
+population behaves unlike the armies that attack the user (Root Rider 30% vs
+70%, Dragon 100% vs 32%).
+
+`population_battlelog` now scores against the logged ranked armies (decoded
+share codes, own Town Hall levels, compiled as logged rosters like the
+fidelity replay, `oracle::group_for_build`). The user's 17 TH17 attackers
+(7 E-Drag, 3 Root Rider, 3 Dragon, 2 Thrower, Witch, PEKKA), 170 groups, seed
+4242. Visible side choice: user's base 38% 3★ (real 10/17 = 59%); oracle
+(best of two sides, the calibrated choice per check-a):
+
+| Base | vs user's base | 3★ | Stars 0/1/2/3 | TH survives |
+|---|---|---|---|---|
+| user's base | — | 46% | 0/18/36/46 | 18% |
+| Design-2 (planned traps) | **+1.58 [+0.13, +3.03]** | 36% | 0/15/49/36 | 15% |
+| Design-1 (planned traps) | +0.31 | 35% | 0/6/59/35 | 6% |
+| rb02 | +1.08 | 37% | 0/12/51/37 | 11% |
+| rb06 | **+2.04 [+0.37, +3.72]** | 38% | 2/15/45/38 | 16% |
+
+This (real armies + oracle) is now the ranked scoring standard
+(`local/proof/real17-oracle.json`). Caveats: 17 armies, TH17 only; sim still
+below the real 3★ rate.
