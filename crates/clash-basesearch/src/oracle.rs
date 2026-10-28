@@ -551,3 +551,62 @@ pub fn discover(
         active: true,
     }))
 }
+
+/// A group for a logged army: the decoded build compiled as the fidelity
+/// replay does (its own Town Hall's levels, logged-army legality), on two
+/// sides drawn like `group_for`.
+pub fn group_for_build(
+    context: &OracleContext<'_, '_>,
+    build: &Json,
+    family: &str,
+    namespace: &str,
+    group_seed: i64,
+    weight: f64,
+    modifier: Option<String>,
+) -> Result<Group, String> {
+    let army = format!("log:{}", fingerprint(build));
+    let town_hall = build.get("th").map_or(16, |v| v.f64() as i64);
+    let options = clash_plans::compile::CompileOptions {
+        playbooks: family != "generic",
+        ..clash_plans::compile::CompileOptions::default()
+    };
+    let mut rng = ProposalRng::new(group_seed as u64);
+    let first = rng.index(8);
+    let second = (first + 1 + rng.index(7)) % 8;
+    let mut scenarios = Vec::new();
+    let mut plans = Vec::new();
+    for side in [first, second] {
+        let angle = std::f64::consts::TAU * side as f64 / 8.0;
+        let seed = group_seed.rem_euclid(1 << 48);
+        let mut plan = context
+            .compiler
+            .plan_for_build(build, angle, seed, &options)?;
+        clash_plans::armies::put(&mut plan, "town_hall", Json::Num(town_hall as f64));
+        // As the fidelity replay: logged rosters resolve their levels and legality.
+        clash_plans::armies::put(&mut plan, "observed", Json::Bool(true));
+        context.compiler.require_legal(&mut plan)?;
+        clash_plans::armies::put(&mut plan, "strength", Json::Num(scoring::skill(seed)));
+        scenarios.push(Scenario {
+            army: army.clone(),
+            town_hall,
+            angle,
+            seed,
+            weight: 0.5,
+            modifier: modifier.clone(),
+            group: group_seed,
+            tactic: Json::Null,
+            charge: None,
+            full_scout: true,
+        });
+        plans.push(plan);
+    }
+    let group = Group {
+        id: format!("{namespace}/{army}/{group_seed}"),
+        stratum: format!("{family}:{army}"),
+        population_weight: weight,
+        scenarios,
+        plans,
+    };
+    group.validate()?;
+    Ok(group)
+}
