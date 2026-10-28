@@ -2000,7 +2000,27 @@ fn run(args: &[String]) -> Result<(), String> {
                             ""
                         }
                     );
+                    // The health-bar fill at every well-matched sample after
+                    // deploying (null: no bar), for comparing health over time.
+                    let index = samples
+                        .first()
+                        .and_then(|s| s.cards.iter().position(|c| c.0 == life.hero));
+                    let trace: Vec<serde_json::Value> = index
+                        .map(|h| {
+                            samples
+                                .iter()
+                                .filter(|s| s.t >= life.deployed && s.cards[h].3 > 0.5)
+                                .map(|s| {
+                                    serde_json::json!([
+                                        rel(s.t),
+                                        s.cards[h].4.map(|f| (f * 100.0).round() / 100.0)
+                                    ])
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     out.push(serde_json::json!({"hero": life.hero, "deployed": rel(life.deployed),
+                        "trace": trace,
                         "alive": life.alive.iter().map(|a| serde_json::json!(
                             {"from": rel(a.0), "to": rel(a.1), "min_fill": (a.2 * 100.0).round() / 100.0, "start_fill": (a.3 * 100.0).round() / 100.0}))
                             .collect::<Vec<_>>(),

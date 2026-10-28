@@ -19,6 +19,9 @@ const USAGE: &str = concat!(
     "clash basesearch run --config RUN.json --out DIR [--threads N --resume CHECKPOINT]\n",
     "clash basesearch smoke --out /tmp/NAME [--threads N --resume CHECKPOINT]\n",
     "clash basesearch proof-completion --out DIR\n",
+    "clash basesearch generate|score|traps|setup|survival --config C.json [--layouts A.json,B.json] --out DIR [--threads N]\n",
+    "clash basesearch design --config DESIGN.json --out DIR [--threads N]  (generate, screen, red team, setup, confirm, guides)\n",
+    "clash basesearch guide --layout LAYOUT.json --out DIR [--root R]  (HTML build guide)\n",
     "RUN fields: root, synthetic_account:true or account:path, town_hall (16..18), ",
     "mode (ranked|war), modifier, seed, waves, batch, physical_battles, screen_groups, ",
     "confirm_groups, gate_groups, final_groups, oracle_budget, oracle_every, archive_groups, ",
@@ -221,7 +224,14 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         let flag = args[cursor].to_str().ok_or("non-UTF8 option")?;
         if !matches!(
             flag,
-            "--config" | "--out" | "--threads" | "--resume" | "--root" | "--layouts" | "--refs"
+            "--config"
+                | "--out"
+                | "--threads"
+                | "--resume"
+                | "--root"
+                | "--layouts"
+                | "--refs"
+                | "--layout"
         ) {
             return Err(format!("unknown basesearch option {flag}"));
         }
@@ -241,9 +251,29 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         println!("{}", crate::util::encode(&receipt));
         return Ok(());
     }
+    if command == "guide" {
+        // Build guide for one layout: --layout L --out DIR [--root R].
+        let layout = options.get("--layout").ok_or("guide requires --layout")?;
+        let root = options
+            .get("--root")
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("."));
+        crate::guide::write_guide(layout, &root.join("data/generated/base_rules.json"), out)?;
+        println!("{}", out.join("guide.html").display());
+        return Ok(());
+    }
     if !matches!(
         command,
-        "run" | "smoke" | "score" | "mutate" | "novelty" | "generate" | "traps" | "survival"
+        "run"
+            | "smoke"
+            | "score"
+            | "mutate"
+            | "novelty"
+            | "generate"
+            | "traps"
+            | "setup"
+            | "design"
+            | "survival"
     ) {
         return Err(USAGE.to_owned());
     }
@@ -307,23 +337,9 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         // `generate_style` keeps one style; Design ignores the zone.
         let seeds = integer(&config, "generate_seeds", 5)?;
         let only = config.get("generate_style").and_then(Json::opt_str);
-        // Optional Design choices: {"anchors":[min,max],"inside_scale":x,"th_offset":r,"gap":g,"pad":p}.
+        // Optional Design choices: {"anchors":[min,max],"inside_scale":x,"th_offset":r,"gap":g,"pad":p,"keep":k,"pillars":n,"mix":true}.
         if let Some(design) = config.get("design") {
-            let mut params = crate::design::DesignParams::default();
-            if let Some(anchors) = design.get("anchors") {
-                params.anchors = (
-                    anchors.arr()[0].f64() as usize,
-                    anchors.arr()[1].f64() as usize,
-                );
-            }
-            if let Some(scale) = design.get("inside_scale") {
-                params.inside_scale = scale.f64();
-            }
-            params.th_offset = design.get("th_offset").map(Json::f64);
-            params.gap = design.get("gap").map_or(0, |v| v.f64() as i32);
-            params.pad = design.get("pad").map_or(0, |v| v.f64() as i32);
-            params.keep = design.get("keep").map_or(0, |v| v.f64() as usize);
-            params.pillars = design.get("pillars").map_or(0, |v| v.f64() as usize);
+            let params = design_params(design);
             // `template_layout` lends its inventory, levels, defending heroes and
             // CC troops (an account's own base); every position is re-placed.
             let template = match config.get("template_layout").and_then(Json::opt_str) {
@@ -542,6 +558,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         account: &account,
         compiler: &compiler,
         catalog: &catalog,
+        sides: None,
     };
     let battle_seed = integer(&config, "battle_seed", 8191)? as i64;
     if command == "mutate" {
@@ -655,53 +672,128 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 &AdmissionPolicy::default(),
             )
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
-            let rows = evaluator.assess(&base, &manifest, 0)?;
-            let diagnosis =
-                crate::diagnostics::collect(&context, &base, &rows, "traps", &mut evaluator)?;
-            let runner = crate::runner::Runner::new(
-                context.catalog.clone(),
-                crate::runner::PreparedInputs::new(
-                    vec![base.engine_json()],
-                    vec![rows[0].plan.clone()],
-                ),
-            );
-            let battle = runner
-                .build(&crate::runner::Job::new(
-                    0,
-                    0,
-                    rows[0].scenario.seed,
-                    base.layout().town_hall,
-                    rows[0].scenario.modifier.clone(),
-                ))
-                .map_err(|error| error.to_string())?;
-            let mut shown = std::collections::BTreeSet::new();
-            for t in &battle.traps {
-                if shown.insert((t.key.clone(), t.mode.clone())) {
-                    println!(
-                        "  engine trap {} mode {:?} level {:?} trigger {} radius {} damage {} air {} ground {}",
-                        t.key, t.mode, t.level, t.trigger, t.radius, t.damage, t.air, t.ground
-                    );
-                }
-            }
-            let reach: crate::trapplan::TrapReach = battle
-                .traps
-                .iter()
-                .map(|t| (t.key.clone(), (t.trigger, t.ground, t.air)))
-                .collect();
-            let proposal =
-                crate::trapplan::plan(&context, &base, &diagnosis, &reach, battle_seed as u64)
-                    .map_err(|error| format!("{path}: {error:?}"))?;
+            let planned = plan_traps(
+                &context,
+                &mut evaluator,
+                &base,
+                &manifest,
+                battle_seed,
+                true,
+            )
+            .map_err(|error| format!("{path}: {error}"))?;
             let stem = Path::new(path)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("layout");
             write(
                 &out.join(format!("{stem}-traps.json")),
-                &proposal.candidate.engine_json(),
+                &planned.engine_json(),
             )?;
-            println!("{path}: trap plan from {} traced attacks", rows.len());
+            println!(
+                "{path}: trap plan from {} traced attacks",
+                manifest.groups.len()
+            );
         }
         return Ok(());
+    }
+    if command == "setup" {
+        // Defense setup per layout (Clan Castle, Spell Towers, Infernos, then
+        // traps), each change kept only on a positive paired gain. Choices are
+        // made on battle_seed; confirm the result with `score` on a fresh seed.
+        let layouts = options
+            .get("--layouts")
+            .and_then(|value| value.to_str())
+            .ok_or("setup requires --layouts A.json,B.json,...")?;
+        let groups = integer(&config, "score_groups", 110)?;
+        let manifests = side_manifests(
+            &attackers,
+            attackers.side_sweep,
+            &oracle_context,
+            &population,
+            "setup",
+            groups,
+            battle_seed,
+            settings.modifier.clone(),
+        )?;
+        let trap_manifest = attackers.manifest(
+            &oracle_context,
+            &population,
+            "setup-traps",
+            groups,
+            battle_seed + 1,
+            settings.modifier.clone(),
+        )?;
+        let setup_options =
+            crate::defense_setup::SetupOptions::load(&root.join("data/source/setup-options.json"))?;
+        let mut evaluator = Evaluator {
+            context: &context,
+            identity: "setup".to_owned(),
+            threads: options
+                .get("--threads")
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(4),
+            budget: Budget {
+                limit: usize::MAX,
+                ..Budget::default()
+            },
+            cache: BTreeMap::new(),
+            scout: attackers.scout,
+        };
+        for path in layouts.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let layout = crate::layout::Layout::load(Path::new(path))
+                .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            let base = crate::layout::admit(
+                layout,
+                &context.rules,
+                context.catalog.clone(),
+                &AdmissionPolicy::default(),
+            )
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+            println!("{path}:");
+            let (chosen, log) = setup_layout(
+                &context,
+                &mut evaluator,
+                &settings,
+                &setup_options,
+                &manifests,
+                &trap_manifest,
+                battle_seed + 1,
+                base,
+            )?;
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout");
+            write(
+                &out.join(format!("{stem}-setup.json")),
+                &chosen.engine_json(),
+            )?;
+            write(
+                &out.join(format!("{stem}-setup-log.json")),
+                &Json::Arr(log.into_iter().map(string).collect()),
+            )?;
+        }
+        return Ok(());
+    }
+    if command == "design" {
+        let threads = options
+            .get("--threads")
+            .and_then(|value| value.to_str())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4);
+        return design_pipeline(
+            &context,
+            &settings,
+            &oracle_context,
+            &population,
+            &attackers,
+            &config,
+            &root,
+            th,
+            threads,
+            out,
+        );
     }
     if command == "survival" {
         // Which buildings attacks fail to reach: per-building survival over a
@@ -1081,6 +1173,650 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Design choices from a config's `design` block (see `DesignParams`).
+fn design_params(design: &Json) -> crate::design::DesignParams {
+    let mut params = crate::design::DesignParams::default();
+    if let Some(anchors) = design.get("anchors") {
+        params.anchors = (
+            anchors.arr()[0].f64() as usize,
+            anchors.arr()[1].f64() as usize,
+        );
+    }
+    if let Some(scale) = design.get("inside_scale") {
+        params.inside_scale = scale.f64();
+    }
+    params.th_offset = design.get("th_offset").map(Json::f64);
+    params.gap = design.get("gap").map_or(0, |v| v.f64() as i32);
+    params.pad = design.get("pad").map_or(0, |v| v.f64() as i32);
+    params.keep = design.get("keep").map_or(0, |v| v.f64() as usize);
+    params.pillars = design.get("pillars").map_or(0, |v| v.f64() as usize);
+    params.mix = design.get("mix").is_some_and(Json::bool);
+    params
+}
+
+/// One scored layout of a pipeline stage.
+struct Scored {
+    name: String,
+    objective: f64,
+    three_star: f64,
+    stars: f64,
+    destruction: f64,
+    th_survives: f64,
+    paired: Option<(f64, f64)>,
+}
+
+impl Scored {
+    fn line(&self) -> String {
+        format!(
+            "{}: objective {:.3}  three-star {:.3}  stars {:.2}  destruction {:.1}  TH survives {:.0}%{}",
+            self.name,
+            self.objective,
+            self.three_star,
+            self.stars,
+            self.destruction,
+            100.0 * self.th_survives,
+            self.paired.map_or(String::new(), |(m, h)| format!(
+                "  vs first {m:+.3} [{:+.3}, {:+.3}]",
+                m - h,
+                m + h
+            ))
+        )
+    }
+
+    fn to_json(&self) -> Json {
+        object([
+            ("layout", string(&self.name)),
+            ("objective", Json::Num(self.objective)),
+            ("three_star_rate", Json::Num(self.three_star)),
+            ("avg_stars", Json::Num(self.stars)),
+            ("avg_destruction", Json::Num(self.destruction)),
+            ("th_survives", Json::Num(self.th_survives)),
+            (
+                "paired_vs_first",
+                self.paired.map_or(Json::Null, |(m, h)| {
+                    Json::Arr(vec![Json::Num(m), Json::Num(m - h), Json::Num(m + h)])
+                }),
+            ),
+        ])
+    }
+}
+
+/// Score named layouts on shared manifests, paired against the first.
+fn score_set(
+    evaluator: &mut Evaluator,
+    layouts: &[(String, crate::layout::AdmittedLayout)],
+    manifests: &[Manifest],
+    settings: &Settings,
+) -> Result<Vec<Scored>, String> {
+    let mut first: Option<Vec<f64>> = None;
+    let mut out = Vec::new();
+    for (name, base) in layouts {
+        let rows = layout_rows(evaluator, base, manifests, settings, name)?;
+        let summary = crate::eval::summarise(&rows)?;
+        let utilities: Vec<f64> = rows
+            .iter()
+            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .collect();
+        let paired = first
+            .as_ref()
+            .map(|reference| paired_difference(&rows, &utilities, reference));
+        if first.is_none() {
+            first = Some(utilities);
+        }
+        let th_alive = rows.iter().filter(|row| !row.outcome.th_destroyed).count();
+        let scored = Scored {
+            name: name.clone(),
+            objective: clash_scoring::scoring::objective(
+                &summary,
+                &settings.mode,
+                base.hole_tiles(),
+                settings.hole_penalty,
+            ),
+            three_star: summary.three_star_rate,
+            stars: summary.avg_stars,
+            destruction: summary.avg_destruction,
+            th_survives: th_alive as f64 / rows.len().max(1) as f64,
+            paired,
+        };
+        println!("  {}", scored.line());
+        out.push(scored);
+    }
+    Ok(out)
+}
+
+/// `clash basesearch design`: the whole base-design pipeline from one config
+/// (its `pipeline` block), reproducible from the config and seeds:
+/// 1. candidates: Design layouts of each family from the template (or a given
+///    `candidates` list), kept when their hole tiles are at most `max_holes`;
+/// 2. screen on drawn sides (`screen_groups`, `screen_seed`);
+/// 3. red-team side sweep of the best `finalists` (`sweep_groups`, `sweep_seed`);
+/// 4. setup of the best `setup_top` (`setup_groups`, `setup_seed`);
+/// 5. confirmation of references, finalists and their setups on a fresh seed
+///    with the side sweep (`confirm_groups`, `confirm_seed`);
+/// 6. build guides and `report.json`. References come first in every stage, so
+///    paired differences are against the first reference.
+#[allow(clippy::too_many_arguments)]
+fn design_pipeline(
+    context: &Context,
+    settings: &Settings,
+    oracle_context: &OracleContext<'_, '_>,
+    population: &[(ArmyGenome, f64)],
+    attackers: &crate::attackers::Attackers,
+    config: &Json,
+    root: &Path,
+    th: i64,
+    threads: usize,
+    out: &Path,
+) -> Result<(), String> {
+    let pipeline = config
+        .get("pipeline")
+        .ok_or("design requires a pipeline block")?;
+    let count = |key: &str, default: usize| -> usize {
+        pipeline.get(key).map_or(default, |v| v.f64() as usize)
+    };
+    let seed =
+        |key: &str, default: i64| -> i64 { pipeline.get(key).map_or(default, |v| v.f64() as i64) };
+    let load = |path: &str| -> Result<crate::layout::AdmittedLayout, String> {
+        let layout = crate::layout::Layout::load(Path::new(path))
+            .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
+        crate::layout::admit(
+            layout,
+            &context.rules,
+            context.catalog.clone(),
+            &AdmissionPolicy::default(),
+        )
+        .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))
+    };
+    let references: Vec<(String, crate::layout::AdmittedLayout)> = pipeline
+        .get("references")
+        .map_or(&[][..], Json::arr)
+        .iter()
+        .map(|p| Ok((p.str().to_owned(), load(p.str())?)))
+        .collect::<Result<_, String>>()?;
+    if references.is_empty() {
+        return Err("pipeline.references needs at least one layout".to_owned());
+    }
+    let mut evaluator = Evaluator {
+        context,
+        identity: "design".to_owned(),
+        threads: threads.max(1),
+        budget: Budget {
+            limit: usize::MAX,
+            ..Budget::default()
+        },
+        cache: BTreeMap::new(),
+        scout: attackers.scout,
+    };
+    let candidates_dir = out.join("candidates");
+    std::fs::create_dir_all(&candidates_dir).map_err(|e| e.to_string())?;
+    let max_holes = count("max_holes", 15);
+
+    // 1. Candidates.
+    let mut candidates: Vec<(String, crate::layout::AdmittedLayout)> = Vec::new();
+    if let Some(list) = pipeline.get("candidates") {
+        for path in list.arr() {
+            candidates.push((path.str().to_owned(), load(path.str())?));
+        }
+    } else {
+        let template_path = pipeline
+            .get("template_layout")
+            .or_else(|| config.get("template_layout"))
+            .and_then(Json::opt_str)
+            .ok_or("pipeline needs template_layout or candidates")?;
+        let template = seed_layout(context, th, template_path)?;
+        for family in pipeline.at("families").arr() {
+            let name = family.at("name").str();
+            let params = design_params(family.get("design").unwrap_or(&Json::Null));
+            let first = family.get("first_seed").map_or(0, |v| v.f64() as u64);
+            let seeds = family.get("seeds").map_or(20, |v| v.f64() as u64);
+            let mut kept = 0;
+            for s in first..first + seeds {
+                let Ok(proposal) = crate::design::design_with(context, &template, s, &params)
+                else {
+                    continue;
+                };
+                let base = proposal.candidate;
+                if base.hole_tiles() > max_holes {
+                    continue;
+                }
+                let path = candidates_dir.join(format!("{name}-{s}.json"));
+                write(&path, &base.engine_json())?;
+                candidates.push((path.display().to_string(), base));
+                kept += 1;
+            }
+            println!("candidates: {name} {kept} of {seeds} with at most {max_holes} hole tiles");
+        }
+    }
+    if candidates.is_empty() {
+        return Err("no candidates".to_owned());
+    }
+    let with_references = |list: Vec<(String, crate::layout::AdmittedLayout)>| {
+        let mut all = references.clone();
+        all.extend(list);
+        all
+    };
+    let rank = |scored: &[Scored], skip: usize, keep: usize| -> Vec<String> {
+        let mut order: Vec<&Scored> = scored.iter().skip(skip).collect();
+        order.sort_by(|a, b| b.objective.total_cmp(&a.objective));
+        order
+            .into_iter()
+            .take(keep)
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    let pick = |names: &[String], pool: &[(String, crate::layout::AdmittedLayout)]| {
+        names
+            .iter()
+            .filter_map(|n| pool.iter().find(|(m, _)| m == n).cloned())
+            .collect::<Vec<_>>()
+    };
+    let mut report = Vec::new();
+
+    // 2. Screen on drawn sides.
+    println!("screen: {} candidates", candidates.len());
+    let screen_manifests = side_manifests(
+        attackers,
+        false,
+        oracle_context,
+        population,
+        "design-screen",
+        count("screen_groups", 85),
+        seed("screen_seed", 4242),
+        settings.modifier.clone(),
+    )?;
+    let screened = score_set(
+        &mut evaluator,
+        &with_references(candidates.clone()),
+        &screen_manifests,
+        settings,
+    )?;
+    let finalists = pick(
+        &rank(&screened, references.len(), count("finalists", 10)),
+        &candidates,
+    );
+    report.push((
+        "screen",
+        Json::Arr(screened.iter().map(Scored::to_json).collect()),
+    ));
+
+    // 3. Red-team side sweep.
+    println!("sweep: {} finalists", finalists.len());
+    let sweep_manifests = side_manifests(
+        attackers,
+        true,
+        oracle_context,
+        population,
+        "design-sweep",
+        count("sweep_groups", 170),
+        seed("sweep_seed", 7777),
+        settings.modifier.clone(),
+    )?;
+    let swept = score_set(
+        &mut evaluator,
+        &with_references(finalists.clone()),
+        &sweep_manifests,
+        settings,
+    )?;
+    let top = pick(
+        &rank(&swept, references.len(), count("setup_top", 3)),
+        &finalists,
+    );
+    report.push((
+        "sweep",
+        Json::Arr(swept.iter().map(Scored::to_json).collect()),
+    ));
+
+    // 4. Setup.
+    let setup_options =
+        crate::defense_setup::SetupOptions::load(&root.join("data/source/setup-options.json"))?;
+    let setup_seed = seed("setup_seed", 5151);
+    let setup_groups = count("setup_groups", 110);
+    let setup_manifests = side_manifests(
+        attackers,
+        true,
+        oracle_context,
+        population,
+        "design-setup",
+        setup_groups,
+        setup_seed,
+        settings.modifier.clone(),
+    )?;
+    let trap_manifest = attackers.manifest(
+        oracle_context,
+        population,
+        "design-setup-traps",
+        setup_groups,
+        setup_seed + 1,
+        settings.modifier.clone(),
+    )?;
+    let finals_dir = out.join("final");
+    std::fs::create_dir_all(&finals_dir).map_err(|e| e.to_string())?;
+    let mut finals = Vec::new();
+    let mut setup_logs = Vec::new();
+    for (name, base) in &top {
+        println!("setup: {name}");
+        let (chosen, log) = setup_layout(
+            context,
+            &mut evaluator,
+            settings,
+            &setup_options,
+            &setup_manifests,
+            &trap_manifest,
+            setup_seed + 1,
+            base.clone(),
+        )?;
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("layout");
+        let path = finals_dir.join(format!("{stem}-setup.json"));
+        write(&path, &chosen.engine_json())?;
+        setup_logs.push(object([
+            ("layout", string(name)),
+            ("setup", string(path.display().to_string())),
+            ("log", Json::Arr(log.into_iter().map(string).collect())),
+        ]));
+        finals.push((path.display().to_string(), chosen));
+    }
+    report.push(("setup", Json::Arr(setup_logs)));
+
+    // 5. Confirmation on a fresh seed with the side sweep.
+    println!("confirm: references, finalists and their setups");
+    let confirm_manifests = side_manifests(
+        attackers,
+        true,
+        oracle_context,
+        population,
+        "design-confirm",
+        count("confirm_groups", 170),
+        seed("confirm_seed", 9001),
+        settings.modifier.clone(),
+    )?;
+    let mut confirm_set = with_references(top.clone());
+    confirm_set.extend(finals.iter().cloned());
+    let confirmed = score_set(&mut evaluator, &confirm_set, &confirm_manifests, settings)?;
+    report.push((
+        "confirm",
+        Json::Arr(confirmed.iter().map(Scored::to_json).collect()),
+    ));
+
+    // 6. Guides and report.
+    let rules = root.join("data/generated/base_rules.json");
+    for (path, _) in &finals {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("layout");
+        crate::guide::write_guide(Path::new(path), &rules, &out.join("guides").join(stem))?;
+    }
+    let best = confirmed
+        .iter()
+        .skip(references.len() + top.len())
+        .max_by(|a, b| a.objective.total_cmp(&b.objective))
+        .map(|s| string(&s.name))
+        .unwrap_or(Json::Null);
+    let document = object([
+        ("mode", string(&settings.mode)),
+        ("attackers", attackers.to_json()),
+        ("pipeline", pipeline.clone()),
+        ("best_confirmed", best.clone()),
+        (
+            "stages",
+            Json::Obj(report.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+        ),
+    ]);
+    write(&out.join("report.json"), &document)?;
+    println!("best confirmed: {}", best.opt_str().unwrap_or("none"));
+    Ok(())
+}
+
+/// Traps planned from a layout's own traffic on `manifest` (see trapplan.rs).
+fn plan_traps(
+    context: &Context,
+    evaluator: &mut Evaluator,
+    base: &crate::layout::AdmittedLayout,
+    manifest: &Manifest,
+    seed: i64,
+    verbose: bool,
+) -> Result<crate::layout::AdmittedLayout, String> {
+    let rows = evaluator.assess(base, manifest, 0)?;
+    let diagnosis = crate::diagnostics::collect(context, base, &rows, "traps", evaluator)?;
+    let runner = crate::runner::Runner::new(
+        context.catalog.clone(),
+        crate::runner::PreparedInputs::new(vec![base.engine_json()], vec![rows[0].plan.clone()]),
+    );
+    let battle = runner
+        .build(&crate::runner::Job::new(
+            0,
+            0,
+            rows[0].scenario.seed,
+            base.layout().town_hall,
+            rows[0].scenario.modifier.clone(),
+        ))
+        .map_err(|error| error.to_string())?;
+    if verbose {
+        let mut shown = std::collections::BTreeSet::new();
+        for t in &battle.traps {
+            if shown.insert((t.key.clone(), t.mode.clone())) {
+                println!(
+                    "  engine trap {} mode {:?} level {:?} trigger {} radius {} damage {} air {} ground {}",
+                    t.key, t.mode, t.level, t.trigger, t.radius, t.damage, t.air, t.ground
+                );
+            }
+        }
+    }
+    let reach: crate::trapplan::TrapReach = battle
+        .traps
+        .iter()
+        .map(|t| (t.key.clone(), (t.trigger, t.ground, t.air)))
+        .collect();
+    let proposal = crate::trapplan::plan(context, base, &diagnosis, &reach, seed as u64)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(proposal.candidate)
+}
+
+/// Defense setup for one layout: Clan Castle troops, Spell Tower modes and
+/// multi-target Infernos from `options`, then planned traps. Each stage plays
+/// its variants against the current setup on the same manifests and keeps the
+/// best paired gain, if any is positive. Returns the setup and its log lines.
+#[allow(clippy::too_many_arguments)]
+fn setup_layout(
+    context: &Context,
+    evaluator: &mut Evaluator,
+    settings: &Settings,
+    options: &crate::defense_setup::SetupOptions,
+    manifests: &[Manifest],
+    trap_manifest: &Manifest,
+    trap_seed: i64,
+    base: crate::layout::AdmittedLayout,
+) -> Result<(crate::layout::AdmittedLayout, Vec<String>), String> {
+    let utilities = |rows: &[crate::eval::Row]| -> Vec<f64> {
+        rows.iter()
+            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .collect()
+    };
+    let mut current = base;
+    let mut log = Vec::new();
+    for stage in 0..4 {
+        let mut variants = if stage < 3 {
+            crate::defense_setup::stage(context, options, &current, stage)?
+        } else {
+            vec![crate::defense_setup::Variant {
+                name: "planned traps".to_owned(),
+                base: plan_traps(
+                    context,
+                    evaluator,
+                    &current,
+                    trap_manifest,
+                    trap_seed,
+                    false,
+                )?,
+            }]
+        };
+        let reference_rows = layout_rows(evaluator, &current, manifests, settings, "current")?;
+        let reference = utilities(&reference_rows);
+        let mut best: Option<(f64, usize)> = None;
+        for (index, variant) in variants.iter().enumerate() {
+            let rows = layout_rows(evaluator, &variant.base, manifests, settings, &variant.name)?;
+            let (mean, half) = paired_difference(&rows, &utilities(&rows), &reference);
+            let line = format!(
+                "{}: {mean:+.3} [{:+.3}, {:+.3}]",
+                variant.name,
+                mean - half,
+                mean + half
+            );
+            println!("  {line}");
+            log.push(line);
+            if mean > 0.0 && best.is_none_or(|(kept, _)| mean > kept) {
+                best = Some((mean, index));
+            }
+        }
+        if let Some((mean, index)) = best {
+            let chosen = variants.swap_remove(index);
+            let line = format!("kept {} ({mean:+.3})", chosen.name);
+            println!("  {line}");
+            log.push(line);
+            current = chosen.base;
+        }
+    }
+    Ok((current, log))
+}
+
+/// One manifest, or with the side sweep one per opposite-side pair: the same
+/// armies, seeds and skills, so the pairs line up group by group.
+fn side_manifests(
+    attackers: &crate::attackers::Attackers,
+    sweep: bool,
+    oracle_context: &OracleContext<'_, '_>,
+    population: &[(ArmyGenome, f64)],
+    namespace: &str,
+    groups: usize,
+    seed: i64,
+    modifier: Option<String>,
+) -> Result<Vec<Manifest>, String> {
+    let pairs: Vec<Option<(usize, usize)>> = if sweep {
+        (0..4).map(|side| Some((side, side + 4))).collect()
+    } else {
+        vec![None]
+    };
+    pairs
+        .iter()
+        .map(|sides| {
+            let context = OracleContext {
+                account: oracle_context.account,
+                compiler: oracle_context.compiler,
+                catalog: oracle_context.catalog,
+                sides: *sides,
+            };
+            attackers.manifest(
+                &context,
+                population,
+                namespace,
+                groups,
+                seed,
+                modifier.clone(),
+            )
+        })
+        .collect()
+}
+
+/// A layout's rows on `side_manifests`: plain, or red-team worst pairs.
+fn layout_rows(
+    evaluator: &mut Evaluator,
+    base: &crate::layout::AdmittedLayout,
+    manifests: &[Manifest],
+    settings: &Settings,
+    path: &str,
+) -> Result<Vec<crate::eval::Row>, String> {
+    if manifests.len() == 1 {
+        evaluator.assess(base, &manifests[0], 0)
+    } else {
+        sweep_rows(evaluator, base, manifests, settings, path)
+    }
+}
+
+/// Mean and 95% half-width of the per-group utility difference of `rows`
+/// against `reference`, weighted as the summary weighs rows (population
+/// weight shared within the army's stratum).
+fn paired_difference(
+    rows: &[crate::eval::Row],
+    utilities: &[f64],
+    reference: &[f64],
+) -> (f64, f64) {
+    let d: Vec<f64> = utilities
+        .iter()
+        .zip(reference)
+        .map(|(a, b)| a - b)
+        .collect();
+    let mut counts = BTreeMap::<&str, f64>::new();
+    for row in rows {
+        *counts.entry(&row.stratum).or_default() += 1.0;
+    }
+    let w: Vec<f64> = rows
+        .iter()
+        .map(|row| row.population_weight / counts[row.stratum.as_str()])
+        .collect();
+    let total: f64 = w.iter().sum();
+    let n = d.len() as f64;
+    let mean = d.iter().zip(&w).map(|(x, w)| x * w).sum::<f64>() / total;
+    let variance = d
+        .iter()
+        .zip(&w)
+        .map(|(x, w)| (w * (x - mean)).powi(2))
+        .sum::<f64>()
+        / (total * total)
+        * n
+        / (n - 1.0).max(1.0);
+    (mean, 1.96 * variance.sqrt())
+}
+
+/// Red-team rows: each army instance (group index) is played on every
+/// opposite-side pair, and the attacker keeps the pair worst for the defender.
+/// Prints the objective of each pair alone, so a weak side is visible.
+fn sweep_rows(
+    evaluator: &mut Evaluator,
+    base: &crate::layout::AdmittedLayout,
+    manifests: &[Manifest],
+    settings: &Settings,
+    path: &str,
+) -> Result<Vec<crate::eval::Row>, String> {
+    let mut per_pair = Vec::new();
+    for manifest in manifests {
+        per_pair.push(evaluator.assess(base, manifest, 0)?);
+    }
+    let pair_objectives = per_pair
+        .iter()
+        .map(|rows| {
+            let summary = crate::eval::summarise(rows)?;
+            Ok(format!(
+                "{:.2} ({:.0}% 3-star)",
+                clash_scoring::scoring::objective(
+                    &summary,
+                    &settings.mode,
+                    base.hole_tiles(),
+                    settings.hole_penalty
+                ),
+                100.0 * summary.three_star_rate
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    println!(
+        "  {path}: side pairs 0-4 / 1-5 / 2-6 / 3-7: {}",
+        pair_objectives.join(" / ")
+    );
+    let mut worst = per_pair[0].clone();
+    for rows in &per_pair[1..] {
+        for (kept, row) in worst.iter_mut().zip(rows) {
+            if crate::eval::utility(row.outcome, &settings.mode)
+                < crate::eval::utility(kept.outcome, &settings.mode)
+            {
+                *kept = row.clone();
+            }
+        }
+    }
+    Ok(worst)
+}
+
 /// Score fixed layouts on one shared manifest (paired: every layout meets the
 /// same armies, sides, skills and scouting seeds) and compare each with the
 /// first by the per-group utility difference (mean and 95% normal interval).
@@ -1100,7 +1836,9 @@ fn score(
     for line in attackers.describe(population) {
         println!("{line}");
     }
-    let manifest = attackers.manifest(
+    let manifests = side_manifests(
+        attackers,
+        attackers.side_sweep,
         oracle_context,
         population,
         "score",
@@ -1133,7 +1871,7 @@ fn score(
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
         let base = crate::layout::admit(layout, &context.rules, context.catalog.clone(), &policy)
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
-        let rows = evaluator.assess(&base, &manifest, 0)?;
+        let rows = layout_rows(&mut evaluator, &base, &manifests, settings, path)?;
         let summary = crate::eval::summarise(&rows)?;
         let objective = clash_scoring::scoring::objective(
             &summary,
@@ -1145,35 +1883,9 @@ fn score(
             .iter()
             .map(|row| crate::eval::utility(row.outcome, &settings.mode))
             .collect();
-        let paired = first.as_ref().map(|reference| {
-            let d: Vec<f64> = utilities
-                .iter()
-                .zip(reference)
-                .map(|(a, b)| a - b)
-                .collect();
-            // Rows weigh as the summary does: population weight shared within
-            // the army's stratum (equal weights reduce to the plain mean).
-            let mut counts = BTreeMap::<&str, f64>::new();
-            for row in &rows {
-                *counts.entry(&row.stratum).or_default() += 1.0;
-            }
-            let w: Vec<f64> = rows
-                .iter()
-                .map(|row| row.population_weight / counts[row.stratum.as_str()])
-                .collect();
-            let total: f64 = w.iter().sum();
-            let n = d.len() as f64;
-            let mean = d.iter().zip(&w).map(|(x, w)| x * w).sum::<f64>() / total;
-            let variance = d
-                .iter()
-                .zip(&w)
-                .map(|(x, w)| (w * (x - mean)).powi(2))
-                .sum::<f64>()
-                / (total * total)
-                * n
-                / (n - 1.0).max(1.0);
-            (mean, 1.96 * variance.sqrt())
-        });
+        let paired = first
+            .as_ref()
+            .map(|reference| paired_difference(&rows, &utilities, reference));
         if first.is_none() {
             first = Some(utilities.clone());
         }

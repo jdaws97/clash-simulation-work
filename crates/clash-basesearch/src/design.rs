@@ -64,6 +64,40 @@ fn defense(key: &str) -> bool {
     anchor(key) || key == "tesla"
 }
 
+/// The outer ring dealt round-robin by type: defenses first, then the rest,
+/// each pass taking one building of every type in a seeded order.
+fn mixed(
+    ring: &[usize],
+    buildings: &[crate::layout::model::BuildingPlacement],
+    rng: &mut ProposalRng,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ring.len());
+    for want_defense in [true, false] {
+        let mut types: Vec<(&str, Vec<usize>)> = Vec::new();
+        for &i in ring {
+            let key = buildings[i].key.as_str();
+            if defense(key) != want_defense {
+                continue;
+            }
+            match types.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, list)) => list.push(i),
+                None => types.push((key, vec![i])),
+            }
+        }
+        for k in (1..types.len()).rev() {
+            types.swap(k, rng.index(k + 1));
+        }
+        while types.iter().any(|(_, list)| !list.is_empty()) {
+            for (_, list) in &mut types {
+                if let Some(i) = list.pop() {
+                    out.push(i);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Packs footprints into the smallest near-square block: offsets and extent.
 fn pack(sizes: &[i32]) -> (Vec<(i32, i32)>, i32, i32) {
     let mut placed: Vec<(i32, i32, i32)> = Vec::new();
@@ -203,6 +237,9 @@ pub struct DesignParams {
     /// Walls held back from rooms and spread as single pillars around the
     /// base, pushing drop points outward.
     pub pillars: usize,
+    /// Deal the outer ring round-robin by building type (types in a seeded
+    /// order) instead of by size, so neighbours differ.
+    pub mix: bool,
 }
 
 impl Default for DesignParams {
@@ -215,6 +252,7 @@ impl Default for DesignParams {
             pad: 0,
             keep: 0,
             pillars: 0,
+            mix: false,
         }
     }
 }
@@ -419,6 +457,9 @@ pub fn design_with(
             std::cmp::Reverse(sizes[i]),
         )
     });
+    if params.mix {
+        ring = mixed(&ring, &draft.buildings, &mut rng);
+    }
     let (cx, cy) = walls
         .iter()
         .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x as f64, b + y as f64));
@@ -543,4 +584,39 @@ pub fn design_with(
         seed,
         RepairLimits::default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::model::BuildingPlacement;
+
+    fn building(key: &str) -> BuildingPlacement {
+        BuildingPlacement {
+            id: key.to_owned(),
+            key: key.to_owned(),
+            position: (0, 0),
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn mixed_ring_deals_types_round_robin_defenses_first() {
+        let buildings: Vec<BuildingPlacement> = ["gm", "at", "gm", "at", "wt", "ec", "wt", "gm"]
+            .into_iter()
+            .map(building)
+            .collect();
+        let ring: Vec<usize> = (0..buildings.len()).collect();
+        let order = mixed(&ring, &buildings, &mut ProposalRng::new(3));
+        assert_eq!(order.len(), ring.len());
+        let keys: Vec<&str> = order.iter().map(|&i| buildings[i].key.as_str()).collect();
+        // Every defense precedes every other building.
+        let last_defense = keys.iter().rposition(|k| defense(k)).unwrap();
+        let first_other = keys.iter().position(|k| !defense(k)).unwrap();
+        assert!(last_defense < first_other);
+        // No two neighbours share a type while another type is still left.
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[2], keys[3]);
+        assert_ne!(keys[4], keys[5]);
+    }
 }

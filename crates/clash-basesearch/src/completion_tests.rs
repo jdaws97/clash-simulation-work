@@ -119,6 +119,7 @@ fn native_scorer_equivalence_hidden_isolation_workers_cache_and_budget() {
         account: &account,
         compiler: &compiler,
         catalog: &context.catalog,
+        sides: None,
     };
     let group = crate::oracle::group_for(
         &oracle_context,
@@ -225,6 +226,7 @@ fn exact_checkpoint_waves_and_thread_counts() {
         account: &account,
         compiler: &compiler,
         catalog: &context().catalog,
+        sides: None,
     };
     let settings = settings();
     let screen = Manifest {
@@ -495,6 +497,7 @@ fn attack_duplicates_historical_retention_and_oracle_accounting() {
         account: &account,
         compiler: &compiler,
         catalog: &context().catalog,
+        sides: None,
     };
     let base =
         crate::generate::preset(context(), 16, Style::Grid, TownHallZone::Central, 52).unwrap();
@@ -635,6 +638,7 @@ fn population_crosses_all_five_skill_bins() {
         account: &account,
         compiler: &compiler,
         catalog: &context().catalog,
+        sides: None,
     };
     let manifest = crate::cli::manifests(
         &oracle_context,
@@ -673,6 +677,7 @@ fn manifest_namespaces_prevent_reported_collision_and_check_detects_overlap() {
         account: &account,
         compiler: &compiler,
         catalog: &context().catalog,
+        sides: None,
     };
 
     // These settings previously made the screen and untouched final identical.

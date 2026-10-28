@@ -17,6 +17,9 @@ pub struct OracleContext<'a, 'b> {
     pub account: &'a AccountRules,
     pub compiler: &'a Compiler<'b>,
     pub catalog: &'a crate::catalog::Catalog,
+    /// A fixed pair of the eight entry sides for every group (the red-team
+    /// side sweep); `None` draws each group's pair from its seed.
+    pub sides: Option<(usize, usize)>,
 }
 
 pub trait AttackOracle {
@@ -193,6 +196,7 @@ pub fn group_for(
     let mut rng = ProposalRng::new(group_seed as u64);
     let first = rng.index(8);
     let second = (first + 1 + rng.index(7)) % 8;
+    let (first, second) = context.sides.unwrap_or((first, second));
     let mut scenarios = Vec::new();
     let mut plans = Vec::new();
     // Side-pair draws integrate the ordinary two-side policy. An oracle's
@@ -573,6 +577,7 @@ pub fn group_for_build(
     let mut rng = ProposalRng::new(group_seed as u64);
     let first = rng.index(8);
     let second = (first + 1 + rng.index(7)) % 8;
+    let (first, second) = context.sides.unwrap_or((first, second));
     let mut scenarios = Vec::new();
     let mut plans = Vec::new();
     for side in [first, second] {

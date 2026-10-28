@@ -24,6 +24,36 @@ cargo build -p clash-cli --release --locked --offline
 `clash basesearch proof` retains the original M2 proof entry point. The workspace
 gate runs the focused M3–M6 tests as part of `cargo test`.
 
+## Design, red team, setup and build guide (2026-10-27)
+
+The base-design workflow, each step a command on one config:
+
+```sh
+clash basesearch generate --config gen.json --out DIR      # Design candidates
+clash basesearch score    --config score.json --layouts A.json,B.json --out DIR
+clash basesearch setup    --config score.json --layouts A.json --out DIR
+clash basesearch guide    --layout DIR/A-setup.json --out GUIDE_DIR
+```
+
+- `generate` with a `design` block builds from-scratch Design layouts from a
+  `template_layout` (the account's inventory, levels, heroes and CC). Options:
+  `anchors`, `inside_scale`, `th_offset`, `gap`, `pad`, `keep`, `pillars`, and
+  `mix: true` (deal the outer ring round-robin by building type instead of by
+  size, so neighbours differ).
+- `attackers.sides: "sweep"` (see `attackers.rs`) is the red-team side sweep:
+  `score` and `setup` play every army instance on all four opposite-side pairs
+  with the same armies, seeds and skills, and keep the pair worst for the
+  defender, as a scouting attacker picks the weak side. `score` prints each
+  pair's objective so a weak side shows. It costs four times a drawn manifest.
+- `setup` tries, stage by stage, the Clan Castle packages, Spell Tower mode
+  pairs and multi-target Inferno counts of `data/source/setup-options.json`,
+  then traps planned from the layout's traffic (`trapplan.rs`), keeping a change
+  only on a positive paired gain over the current setup. Choices are made on
+  `battle_seed`; confirm with `score` on a fresh seed.
+- `guide` writes `guide.html`: a numbered tile grid (flat or the game's diamond
+  view), every building, wall and trap with level, position and mode, heroes,
+  banners, Clan Castle, Guardian and a step order.
+
 Example bounded run configuration:
 
 ```json

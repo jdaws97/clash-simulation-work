@@ -579,3 +579,34 @@ The binding gap is the Warden's survival and path, which no extractor measures
 yet. Next: a hero tracker that follows each attacking hero by its level badge
 (this army: King 95, Queen 95, Warden 69, Duke 15) to compare real and
 simulated Warden paths and targets.
+
+### Real vs simulated Warden health (2026-10-27, night)
+
+`clash-vision hero-lives` now also writes each hero's health-bar series
+(`trace`: seconds from origin, fill or null) next to its lives
+(`local/vision/deploys/WRFPgMQfRmI-hero-trace.json`). Engine hypotheses tried
+first, through `BASELAB_PARAMS_FILE` on the baseline replays: `warden_spatial`
+(spatial grouping) gives mean final 69.1 and `warden_waits_for_group_retargeting:
+false` 68.8 (baseline 68.8); Warden grouping is not the gap.
+
+Real Warden fill (highest within 1 s) against the simulated seed-row HP
+fraction, seconds after deploying:
+
+| | 10 s | 20 s | 30 s | 40 s | 60 s |
+|---|---|---|---|---|---|
+| real, fill ≥ 0.95 (of attacks with a reading) | 17/18 | 14/17 | 15/17 | 17/17 | 13/16 |
+| simulated, alive (of 18) | 18 | 16 | 13 | 9 | 6 |
+
+The real Warden stays near full health for most of the attack; the simulated
+one loses it within seconds of meeting the first defenses. Attack 3, seed row:
+dropped at (5, 8.8) at 9.8 s, he stands there 14 s targeting a Bomb Tower,
+X-Bow and Spell Tower and falls to 49% by 13 s, with the five Healers landing
+7 tiles away at 11.3 s; the three Invisibility casts land 11 tiles from his
+recorded drop. Frames at 11 s show the real Warden (badge 69, full green bar)
+walking the outside edge.
+
+Open, in order: (1) where the real Warden walks (a badge tracker; this video
+shows defending heroes at levels 20, 76, 100 and 110, not the assumed maxed
+four); (2) whether the Life Aura applies to the Warden himself (the engine
+excludes him, `heroes.rs` moving_auras); (3) Healer and Invisibility placement
+relative to him.

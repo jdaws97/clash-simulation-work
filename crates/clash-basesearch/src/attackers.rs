@@ -15,7 +15,10 @@
 //! playbook genome population of the run config does. `families` weights each
 //! family (families left out are dropped). `side_policy` is `visible` (sides
 //! judged on a trap-randomised copy) or `oracle` (the better of the two sides
-//! played, the setting that matched the user's real 3-star rate). The legacy
+//! played, the setting that matched the user's real 3-star rate). `sides` is
+//! `drawn` (each group's pair of the eight entry sides drawn from its seed) or
+//! `sweep` (`score` plays every army instance on all four opposite-side pairs
+//! and keeps the attacker's best: a scouting attacker finds the weak side). The legacy
 //! keys `population_battlelog`, `family_weights` and `scout_policy` still work.
 use std::path::Path;
 
@@ -37,6 +40,9 @@ pub struct Observed {
 pub struct Attackers {
     pub observed: Vec<Observed>,
     pub scout: ScoutPolicy,
+    /// Red-team side sweep (`"sides": "sweep"`): every army instance plays
+    /// all four opposite-side pairs and keeps the attacker's best.
+    pub side_sweep: bool,
 }
 
 /// The family weights, from `attackers.families` or the legacy `family_weights`.
@@ -75,9 +81,19 @@ impl Attackers {
                 return Err("no battle-log armies left after family weights".to_owned());
             }
         }
+        let side_sweep = match block.and_then(|a| a.get("sides")).and_then(Json::opt_str) {
+            None | Some("drawn") => false,
+            Some("sweep") => true,
+            Some(other) => {
+                return Err(format!(
+                    "attackers.sides must be drawn or sweep, not {other}"
+                ))
+            }
+        };
         Ok(Self {
             observed,
             scout: ScoutPolicy::parse(policy)?,
+            side_sweep,
         })
     }
 
@@ -163,6 +179,10 @@ impl Attackers {
     pub fn to_json(&self) -> Json {
         object([
             ("side_policy", string(self.scout.name())),
+            (
+                "sides",
+                string(if self.side_sweep { "sweep" } else { "drawn" }),
+            ),
             (
                 "observed",
                 Json::Arr(
