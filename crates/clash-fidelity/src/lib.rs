@@ -1,6 +1,7 @@
 //! Standalone native measurement CLI; engine mechanics remain library-owned.
 
 mod board;
+mod decisions;
 mod decode;
 mod fit;
 mod history;
@@ -10,6 +11,7 @@ mod metrics;
 mod observed;
 mod planner;
 mod provenance;
+mod reading;
 mod tempo;
 mod th18;
 
@@ -102,6 +104,7 @@ impl Arguments {
             "--replicates",
             "--reference",
             "--tolerance",
+            "--gap",
         ];
         while let Some(argument) = args.next() {
             if ["--reference-cv2", "--archive-cv2", "--python"].contains(&argument.as_str()) {
@@ -395,6 +398,8 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
         "observed" => observed::command(&args, &compiler, Arc::clone(&catalog))?,
         "th18" => th18::command(&args, &compiler, Arc::clone(&catalog))?,
         "planner" => planner::command(&args, &compiler, Arc::clone(&catalog))?,
+        "decisions" => decisions::command(&args, &compiler, Arc::clone(&catalog))?,
+        "reading" => reading::command(&args, &compiler, Arc::clone(&catalog))?,
         "tempo" => tempo::command(&args, &compiler, Arc::clone(&catalog))?,
         "proof" => board::proof(&args, &compiler, Arc::clone(&catalog))?,
         _ => return Err(USAGE.to_owned()),
