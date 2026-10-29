@@ -1703,11 +1703,14 @@ fn design_pipeline(
         Json::Arr(screened.iter().map(Scored::to_json).collect()),
     ));
 
+    // `sweep_sides: false` keeps the sweep and confirmation on drawn sides,
+    // for objectives about attackers who do not scout every side.
+    let sweep_sides = pipeline.get("sweep_sides").is_none_or(Json::bool);
     // 3. Red-team side sweep.
     println!("sweep: {} finalists", finalists.len());
     let sweep_manifests = side_manifests(
         attackers,
-        true,
+        sweep_sides,
         oracle_context,
         population,
         "design-sweep",
@@ -1841,7 +1844,7 @@ fn design_pipeline(
     println!("confirm: references, finalists and their setups");
     let confirm_manifests = side_manifests(
         attackers,
-        true,
+        sweep_sides,
         oracle_context,
         population,
         "design-confirm",

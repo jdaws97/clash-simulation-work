@@ -852,6 +852,7 @@ fn mixed_attackers_preserve_stratum_weights_and_cover_every_entry() {
         scout: ScoutPolicy::Oracle,
         side_sweep: false,
         mixed: true,
+        careless: 0.0,
     };
     let oracle_context = OracleContext {
         account: &account,

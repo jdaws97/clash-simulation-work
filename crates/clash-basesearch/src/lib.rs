@@ -3,6 +3,7 @@
 pub mod anneal;
 pub mod archive;
 pub mod attackers;
+pub mod careless;
 pub mod checkpoint;
 pub mod cli;
 pub mod completion_proof;

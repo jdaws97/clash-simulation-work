@@ -49,6 +49,9 @@ pub struct Attackers {
     pub side_sweep: bool,
     /// Playbook genomes join the logged armies (`attackers.playbooks`).
     pub mixed: bool,
+    /// Chance of each careless mistake per plan (`attackers.careless`,
+    /// see careless.rs); 0 plays every plan as composed.
+    pub careless: f64,
 }
 
 /// The family weights, from `attackers.families` or the legacy `family_weights`.
@@ -110,6 +113,7 @@ impl Attackers {
             scout: ScoutPolicy::parse(policy)?,
             side_sweep,
             mixed,
+            careless: block.and_then(|a| a.get("careless")).map_or(0.0, Json::f64),
         })
     }
 
@@ -169,6 +173,7 @@ impl Attackers {
                     "strength",
                     Json::Num(clash_scoring::scoring::skill(skill_bin)),
                 );
+                crate::careless::apply(plan, self.careless, group_seed as u64);
             }
             rows.push(group);
         }
