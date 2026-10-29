@@ -603,3 +603,51 @@ traps as in `design.rs`. Knobs: `symmetry`, `inset`, `rooms`, `doors`,
 Runs: `local/pro-bases/seeds.json` (all 31 pro bases as pipeline candidates)
 and `local/pattern/ranked.json` (7 pattern families, 95 admitted candidates),
 both on the ranked-mix attacker set without Meteor Golem.
+
+### Results (ranked-mix attackers, Meteor Golem excluded)
+
+Screen (100 groups, untuned, placeholder traps): the best pro bases already
+matched our best design: Clashloot c4f63ad0 +4.06 and video base f04 +3.58 vs
+the user's base, against Design-226 +2.51 and rb06 +2.76. Several pro bases
+scored below the user's base (f11, f22 about -2.1), plausibly digitizing errors.
+
+Confirm (300 groups, oracle sweep, `local/pro-bases/seeds/report.json`):
+
+| layout | vs user's base | 3★ |
+|---|---|---|
+| f04 + walls + setup | +4.75 [+3.98, +5.53] | 47% |
+| f05 + walls + setup | +4.22 [+3.46, +4.97] | 53% |
+| Design-226 + setup | +3.91 [+3.19, +4.62] | 55% |
+| rb06 | +2.68 [+1.89, +3.46] | 66% |
+| f31 + walls + setup (late videos) | +2.46 | 63% |
+| f23 + walls + setup | +2.24 | 66% |
+
+Head to head on a fresh seed (8888, 300 groups, sweep): f04 +0.51
+[-0.18, +1.20] and f05 +0.58 [-0.11, +1.27] vs Design-226, so the confirm
+lead is partly selection; a tuned pro base ties or slightly beats our best
+design. Setup on f04 kept CC E, three multi Infernos and a Sweeper N.
+
+Per playbook family (60 groups, 3★ rate, `local/pro-bases/families/`):
+
+| family | Design-226 | f04 tuned | f05 tuned | pattern allin-10 |
+|---|---|---|---|---|
+| Super Bowler smash | 78% | 35% | 50% | 82% |
+| Super Yeti | 7% | 23% | 10% | 17% |
+| Root Rider charge | 80% | 73% | 73% | 100% |
+| E-Drag | 93% | 63% | 80% | 93% |
+
+f04 stops bowler smashes and E-Drags (+6.2 and +4.6 trophies vs Design-226)
+and gives up Yeti (-5.0); Design-226 is the reverse. Root Rider charges
+3-star every base. The compartment generator reproduces the pro look but not
+the strength: its best of 95 screened at +1.05 vs the user's base and its
+two tuned finalists confirmed at +1.02 (closed-2, 74% 3★) and +0.96
+(allin-10, 76%), and its
+doors line up into Root Rider lanes (100% 3★). Next: hybrids of f04's outer
+structure with Design-226's Yeti-proof core, and doors that do not open a
+straight lane to the core.
+
+Yeti-weighted retune of f04 (`local/pro-bases/f04-yeti.json`, Yeti playbook
+weight 5, 60 wall moves then setup): one wall move (a gap at (14, 12)) was
+kept and changed nothing on confirm; setup's CC A and Sweeper SW lost
+(+4.66 vs +4.88 for f04 as tuned, under that mix). f04's Yeti weakness is
+structural, not a wall or setup detail; f04 + walls + setup stays the pick.
