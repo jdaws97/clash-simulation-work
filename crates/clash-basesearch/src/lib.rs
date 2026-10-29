@@ -17,6 +17,7 @@ pub mod guide;
 pub mod novelty;
 pub mod operators;
 pub mod oracle;
+pub mod pattern;
 pub mod proof;
 pub mod psro;
 pub mod race;

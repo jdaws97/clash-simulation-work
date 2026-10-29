@@ -530,3 +530,76 @@ The freeform base ties Design-226 (within each other's intervals) with a
 different structure: 30 of 46 defenses walled, 21 compartments, an open outer
 band. Its setup kept CC E, Spell Towers Rage + Rage, Sweeper 1 turned NE and
 planned traps. Guide: `local/free/ranked/guides/snug-111-walls-setup/`.
+
+## 2026-10-28 — attack styles the battle log lacks
+
+The ranked runs above score only the 17 logged TH17 attackers (7 E-Drag,
+3 Root Rider, 3 Dragon, 2 Thrower, Witch, PEKKA). Scored per playbook family
+(`local/free/smash/`, 60 groups each, oracle sides, visible star rates):
+
+| 3★ | user's base | rb06 | Design-226 + setup | snug-111 + walls + setup |
+|---|---|---|---|---|
+| Super Bowler smash (Queen charge, Recall) | 70% | 50% | 78% | 73% |
+| Super Yeti (Duke funnel) | 65% | 17% | 7% | 25% |
+| Root Rider (RC charge, Recall) | 90% | 93% | 80% | 78% |
+| E-Drag | 100% | 92% | 93% | 88% |
+
+The compartment bases stop Yeti core pushes but lose to the bowler smash
+(rb06 holds best); the bowler-bounce fidelity question above still applies.
+`attackers.playbooks` (`{family: weight}`, with `battlelog`) now adds one
+playbook genome per family to the logged armies; `local/free/ranked-mix.json`
+reruns the ranked pipeline with Super Bowler, Yeti and Root Rider at weight 2
+each (about 26% of the mix). `basesearch score --jobs DIR` writes every battle
+as an engine job for `clash trace-job`.
+
+**Meteor Golem is excluded from base scoring: known engine bug.** Traced on
+the user's base (`clash trace-job`, playbook meteor-golem): each golem splits
+on its first throw as the game data says (SpawnOnAttack, Meteormite), but most
+Meteormites then stand still at near-full HP for 100+ s, pairs under a tile
+apart never re-merging, and the attack times out at about 72% with about 12
+Meteormites alive (0-7% 3★ on every base vs 41% real). Likely cause:
+`try_merge_meteor` (`crates/clash-engine/src/units.rs`) consumes the unit's
+turn whenever an idle partner is within MergeSearchRadius, while
+`move_towards` treats the pair as already at goal and does not move it, and
+merging needs identical positions. Not fixed: 5 golden cases include Meteor
+Golems and engine behaviour is preserved; any Meteor Golem result from this
+engine is unreliable.
+
+## 2026-10-28 — current pro bases as seeds and a compartment generator
+
+The user asked to design from current pro ranked bases (crafted-defense
+season, not old Legend League bases): digitize them, improve them as search
+seeds, and generate new layouts on their measured pattern. Inputs are local
+only: 6 Clashloot bases (`local/pro-bases/clashloot/`) and 25 distinct bases
+digitized from frames of 34 recent YouTube showcase videos (frames on the
+TrueNAS share; `local/th16-bases/{frames,detect_frames,dedupe,digitize_one}.sh/pl`,
+`local/pro-bases/frames/`). Frames were grouped into 170 distinct bases (60%
+of buildings matching within a 2-tile shift); the 26 seen most often or in
+several videos were digitized and 25 admitted. They are approximations: every
+trap, hidden Tesla and building level is imputed, about 1 wall in 30 is
+missed by the detector, and class swaps were relabelled by footprint.
+
+Measured traits (`local/th16-bases/traits.pl`), pro bases vs our generators:
+
+| trait | 31 pro bases | 12 freewall candidates and Design-226 |
+|---|---|---|
+| sealed compartments of 4+ tiles | 3-15, largest 70-460 tiles | 17-28, largest 22-42 tiles |
+| defenses in the largest compartment | 3-24 | 1-4 |
+| mirror symmetry of the walls | 0.95-1.00 for 24 of 31 (best mirror: 17 about a screen axis, 14 about a screen diagonal) | 0.31-0.54 |
+| single wall pillars | 0-34, median 12 | 0-19 |
+
+The share of buildings reachable without breaking a wall is similar (34-84%
+vs 53-61%): pros leave doors into big compartments where ours leave an outer
+ring outside sealed small rooms.
+
+`crates/clash-basesearch/src/pattern.rs` (family block `pattern` in a
+`basesearch design` pipeline) generates that pattern: one outline inset 2-4
+tiles, cut into 6-12 compartments by mirrored cuts (screen or diagonal
+symmetry), 1-2 tile doors in about a third of the straight wall runs, the
+Town Hall on the axis in a one- or two-ring keep, paired buildings in mirrored
+spots, single walls inside compartments, then the outer ring, pillars and
+traps as in `design.rs`. Knobs: `symmetry`, `inset`, `rooms`, `doors`,
+`keep_rings`, `others_inside`, `inner_pillars`, `pillars`, `mix`.
+Runs: `local/pro-bases/seeds.json` (all 31 pro bases as pipeline candidates)
+and `local/pattern/ranked.json` (7 pattern families, 95 admitted candidates),
+both on the ranked-mix attacker set without Meteor Golem.

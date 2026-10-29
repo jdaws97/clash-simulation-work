@@ -233,6 +233,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 | "--refs"
                 | "--layout"
                 | "--note"
+                | "--jobs"
         ) {
             return Err(format!("unknown basesearch option {flag}"));
         }
@@ -436,9 +437,13 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             .iter()
             .filter(|genome| genome.plan.family != "generic")
             .collect();
+        // Playbooks mixed into logged armies take their own weights, so the
+        // logged armies' family weights do not drop them.
+        let mixed = crate::attackers::playbook_weights(&config);
         let selected: Vec<_> = if cited.is_empty() {
             seeds.iter().take(2).collect()
-        } else if config.get("population_per_family") == Some(&Json::Bool(true)) {
+        } else if mixed.is_some() || config.get("population_per_family") == Some(&Json::Bool(true))
+        {
             // One seed per cited family (the first by identity), equally weighted.
             let mut families = std::collections::BTreeSet::new();
             cited
@@ -453,7 +458,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
         };
         // `family_weights` ({family: weight}) matches the attacks a base really
         // faces; families it leaves out are dropped.
-        let weights = crate::attackers::family_weights(&config);
+        let weights = mixed.or_else(|| crate::attackers::family_weights(&config));
         selected
             .into_iter()
             .map(|genome| {
@@ -1235,6 +1240,40 @@ fn freewall_params(block: &Json) -> Result<crate::freewall::FreewallParams, Stri
     Ok(params)
 }
 
+/// Compartment choices from a family's `pattern` block (see `PatternParams`).
+fn pattern_params(block: &Json) -> Result<crate::pattern::PatternParams, String> {
+    let mut params = crate::pattern::PatternParams::default();
+    if let Some(value) = block.get("symmetry") {
+        params.symmetry = Some(
+            crate::pattern::Symmetry::parse(value.str())
+                .ok_or_else(|| format!("unknown symmetry {}", value.str()))?,
+        );
+    }
+    if let Some(inset) = block.get("inset") {
+        params.inset = (inset.arr()[0].f64() as i32, inset.arr()[1].f64() as i32);
+    }
+    if let Some(rooms) = block.get("rooms") {
+        params.rooms = (rooms.arr()[0].f64() as usize, rooms.arr()[1].f64() as usize);
+    }
+    if let Some(value) = block.get("doors") {
+        params.doors = value.f64();
+    }
+    if let Some(value) = block.get("keep_rings") {
+        params.keep_rings = value.f64() as usize;
+    }
+    if let Some(value) = block.get("others_inside") {
+        params.others_inside = value.f64();
+    }
+    if let Some(value) = block.get("inner_pillars") {
+        params.inner_pillars = value.f64() as usize;
+    }
+    params.pillars = block.get("pillars").map_or(0, |v| v.f64() as usize);
+    if let Some(value) = block.get("mix") {
+        params.mix = value.bool();
+    }
+    Ok(params)
+}
+
 /// Wall search on one layout with its buildings fixed: `moves` random wall
 /// moves (see wallsearch.rs), each played against the current walls on the
 /// same manifests and kept when its paired gain, less the hole penalty for
@@ -1483,15 +1522,24 @@ fn design_pipeline(
                 Some(block) => Some(freewall_params(block)?),
                 None => None,
             };
+            let pattern = match family.get("pattern") {
+                Some(block) => Some(pattern_params(block)?),
+                None => None,
+            };
             let first = family.get("first_seed").map_or(0, |v| v.f64() as u64);
             let seeds = family.get("seeds").map_or(20, |v| v.f64() as u64);
             let mut kept = 0;
             let mut failed = 0;
             let mut holes = Vec::new();
             for s in first..first + seeds {
-                let proposal = match &freewall {
-                    Some(free) => crate::freewall::freewall_with(context, &template, s, free),
-                    None => crate::design::design_with(context, &template, s, &params),
+                let proposal = match (&pattern, &freewall) {
+                    (Some(compartments), _) => {
+                        crate::pattern::pattern_with(context, &template, s, compartments)
+                    }
+                    (None, Some(free)) => {
+                        crate::freewall::freewall_with(context, &template, s, free)
+                    }
+                    (None, None) => crate::design::design_with(context, &template, s, &params),
                 };
                 let Ok(proposal) = proposal else {
                     failed += 1;
@@ -2095,6 +2143,17 @@ fn score(
         let base = crate::layout::admit(layout, &context.rules, context.catalog.clone(), &policy)
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
         let rows = layout_rows(&mut evaluator, &base, &manifests, settings, path)?;
+        // `--jobs DIR` keeps every battle as an engine job, for `clash trace-job`.
+        if let Some(dir) = options.get("--jobs") {
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout");
+            write(
+                &dir.join(format!("{stem}-jobs.json")),
+                &crate::report::prepared_jobs(&[&base], std::slice::from_ref(&rows)),
+            )?;
+        }
         let summary = crate::eval::summarise(&rows)?;
         let objective = clash_scoring::scoring::objective(
             &summary,

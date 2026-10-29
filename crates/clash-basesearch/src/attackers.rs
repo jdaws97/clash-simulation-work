@@ -13,7 +13,11 @@
 //! With `battlelog`, the real ranked armies that attacked attack again (each
 //! decoded from its share code, at its own Town Hall's levels); without it, the
 //! playbook genome population of the run config does. `families` weights each
-//! family (families left out are dropped). `side_policy` is `visible` (sides
+//! family (families left out are dropped). `playbooks` (`{family: weight}`,
+//! with `battlelog`) adds one playbook genome per named family to the logged
+//! armies, so styles absent from the log (a Queen-charge Super Bowler smash,
+//! say) still attack; each is one stratum weighted like a logged army.
+//! `side_policy` is `visible` (sides
 //! judged on a trap-randomised copy) or `oracle` (the better of the two sides
 //! played, the setting that matched the user's real 3-star rate). `sides` is
 //! `drawn` (each group's pair of the eight entry sides drawn from its seed) or
@@ -43,6 +47,8 @@ pub struct Attackers {
     /// Red-team side sweep (`"sides": "sweep"`): every army instance plays
     /// all four opposite-side pairs and keeps the attacker's best.
     pub side_sweep: bool,
+    /// Playbook genomes join the logged armies (`attackers.playbooks`).
+    pub mixed: bool,
 }
 
 /// The family weights, from `attackers.families` or the legacy `family_weights`.
@@ -51,6 +57,11 @@ pub fn family_weights(config: &Json) -> Option<&Json> {
         .get("attackers")
         .and_then(|a| a.get("families"))
         .or_else(|| config.get("family_weights"))
+}
+
+/// Playbook families added to logged armies, from `attackers.playbooks`.
+pub fn playbook_weights(config: &Json) -> Option<&Json> {
+    config.get("attackers").and_then(|a| a.get("playbooks"))
 }
 
 impl Attackers {
@@ -90,10 +101,15 @@ impl Attackers {
                 ))
             }
         };
+        let mixed = playbook_weights(config).is_some();
+        if mixed && observed.is_empty() {
+            return Err("attackers.playbooks needs attackers.battlelog".to_owned());
+        }
         Ok(Self {
             observed,
             scout: ScoutPolicy::parse(policy)?,
             side_sweep,
+            mixed,
         })
     }
 
@@ -111,7 +127,9 @@ impl Attackers {
         if self.observed.is_empty() {
             return crate::cli::manifests(context, population, namespace, groups, seed, modifier);
         }
-        let count = self.observed.len();
+        // Mixed runs follow the logged armies with the playbook genomes.
+        let extra = if self.mixed { population } else { &[] };
+        let count = self.observed.len() + extra.len();
         if groups / 5 < count {
             return Err(format!(
                 "group budget must cover all five skill bins for every logged army ({count} armies)"
@@ -120,16 +138,30 @@ impl Attackers {
         let stream = crate::eval::manifest_seed(namespace, seed);
         let mut rows = Vec::new();
         for index in 0..groups {
-            let army = &self.observed[index % count];
-            let mut group = oracle::group_for_build(
-                context,
-                &army.build,
-                &army.family,
-                namespace,
-                (stream + index as i64).rem_euclid(1 << 48),
-                army.weight,
-                modifier.clone(),
-            )?;
+            let group_seed = (stream + index as i64).rem_euclid(1 << 48);
+            let entry = index % count;
+            let mut group = match self.observed.get(entry) {
+                Some(army) => oracle::group_for_build(
+                    context,
+                    &army.build,
+                    &army.family,
+                    namespace,
+                    group_seed,
+                    army.weight,
+                    modifier.clone(),
+                )?,
+                None => {
+                    let (genome, weight) = &extra[entry - self.observed.len()];
+                    oracle::group_for(
+                        context,
+                        genome,
+                        namespace,
+                        group_seed,
+                        *weight,
+                        modifier.clone(),
+                    )?
+                }
+            };
             let skill_bin = (seed.rem_euclid(5) + (index / count) as i64) % 5;
             for plan in &mut group.plans {
                 clash_plans::armies::put(
@@ -162,17 +194,23 @@ impl Attackers {
                 })
                 .collect()
         } else {
-            self.observed
-                .iter()
-                .map(|army| {
-                    format!(
-                        "attacker: logged {} TH{} weight {}",
-                        army.family,
-                        army.build.at("th").f64(),
-                        army.weight
-                    )
-                })
-                .collect()
+            let logged = self.observed.iter().map(|army| {
+                format!(
+                    "attacker: logged {} TH{} weight {}",
+                    army.family,
+                    army.build.at("th").f64(),
+                    army.weight
+                )
+            });
+            let extra = if self.mixed { population } else { &[] };
+            let playbooks = extra.iter().map(|(genome, weight)| {
+                format!(
+                    "attacker: playbook {} family {} weight {weight}",
+                    genome.identity(),
+                    genome.plan.family
+                )
+            });
+            logged.chain(playbooks).collect()
         }
     }
 
