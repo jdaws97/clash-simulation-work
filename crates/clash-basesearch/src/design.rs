@@ -665,6 +665,7 @@ pub(crate) fn finish_outside(
                     if !(0..44).contains(&x)
                         || !(0..44).contains(&y)
                         || occupied[(y * 44 + x) as usize]
+                        || !board.fits((x, y), 1)
                     {
                         continue;
                     }
@@ -689,7 +690,7 @@ pub(crate) fn finish_outside(
         for y in 1..43 {
             for x in 1..43 {
                 let here = gap[(y * 44 + x) as usize];
-                if !(2..=4).contains(&here) {
+                if !(2..=4).contains(&here) || !board.fits((x, y), 1) {
                     continue;
                 }
                 let blocked = (-1..=1)

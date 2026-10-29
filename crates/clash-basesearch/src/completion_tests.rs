@@ -70,6 +70,7 @@ fn settings() -> Settings {
     Settings {
         town_hall: 16,
         mode: "ranked".to_owned(),
+        objective: "ranked".to_owned(),
         modifier: None,
         hole_penalty: Some(0.0),
         seed: 83,
@@ -736,4 +737,266 @@ fn adaptive_racing_reuse_has_false_eliminations_and_fresh_samples_do_not() {
     let proof = crate::completion_proof::adaptive_racing_check().unwrap();
     assert_eq!(proof.at("reused_false_elimination_rate"), &Json::Num(1.0));
     assert_eq!(proof.at("fresh_false_elimination_rate"), &Json::Num(0.0));
+}
+
+#[test]
+fn outside_walls_respect_reserved_doors() {
+    let context = context();
+    let parent = crate::generate::preset(context, 16, Style::Grid, TownHallZone::Edge, 73).unwrap();
+    let layout = parent.layout();
+    let sizes: Vec<i32> = layout
+        .buildings
+        .iter()
+        .map(|building| crate::spatial::size(context, &building.key, false).unwrap())
+        .collect();
+    let placed = vec![true; sizes.len()];
+    let walls: Vec<_> = layout.walls[..layout.walls.len() - 1]
+        .iter()
+        .map(|wall| wall.position)
+        .collect();
+    let finish = |reserved, fill_holes| {
+        let mut board = crate::spatial::Board::new();
+        for (building, &size) in layout.buildings.iter().zip(&sizes) {
+            assert!(board.take(building.position, size));
+        }
+        for &wall in &walls {
+            assert!(board.take(wall, 1));
+        }
+        if let Some(door) = reserved {
+            assert!(board.take(door, 1));
+        }
+        crate::design::finish_outside(
+            context,
+            &parent,
+            layout.clone(),
+            board,
+            crate::design::Outside {
+                sizes: &sizes,
+                placed: &placed,
+                extra: Vec::new(),
+                walls: walls.clone(),
+                mix: false,
+                pillars: 1,
+                fill_holes,
+            },
+            &mut crate::ProposalRng::new(3),
+            "declared-synthetic-reserved-door",
+            3,
+        )
+        .unwrap()
+        .candidate
+    };
+    for fill_holes in [false, true] {
+        let unreserved = finish(None, fill_holes);
+        let door = unreserved
+            .layout()
+            .walls
+            .iter()
+            .find(|wall| !walls.contains(&wall.position))
+            .unwrap()
+            .position;
+        let reserved = finish(Some(door), fill_holes);
+        assert!(
+            reserved
+                .layout()
+                .walls
+                .iter()
+                .all(|wall| wall.position != door),
+            "filled reserved door {door:?}, fill_holes={fill_holes}"
+        );
+        assert_eq!(reserved.layout().walls.len(), layout.walls.len());
+    }
+}
+
+#[test]
+fn mixed_attackers_preserve_stratum_weights_and_cover_every_entry() {
+    let compiler = compiler();
+    let account = AccountRules::load(&context().catalog, &compiler).unwrap();
+    let (seeds, _) =
+        clash_armysearch::operators::seeds(&root(), &account, &compiler, &context().catalog)
+            .unwrap();
+    let genome = seeds
+        .iter()
+        .find(|seed| seed.plan.family == "root-rider")
+        .unwrap();
+    let population = vec![(genome.clone(), 2.0)];
+    let build = compiler
+        .library
+        .builds
+        .iter()
+        .find(|build| {
+            build.value.at("th").f64() == 16.0
+                && clash_plans::armies::family_of(&build.value) == Some("root-rider")
+        })
+        .unwrap();
+    // Public roster copies stand in for two distinct logged observations.
+    let observed = [1.0, 3.0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, weight)| {
+            let mut build = build.value.clone();
+            clash_plans::armies::put(
+                &mut build,
+                "archetype",
+                string(format!("synthetic-log-{index}")),
+            );
+            crate::attackers::Observed {
+                build,
+                family: "root-rider".to_owned(),
+                weight,
+            }
+        })
+        .collect();
+    let mut attackers = crate::attackers::Attackers {
+        observed,
+        scout: ScoutPolicy::Oracle,
+        side_sweep: false,
+        mixed: true,
+    };
+    let oracle_context = OracleContext {
+        account: &account,
+        compiler: &compiler,
+        catalog: &context().catalog,
+        sides: Some((0, 4)),
+    };
+    let manifest = attackers
+        .manifest(
+            &oracle_context,
+            &population,
+            "synthetic-mixed",
+            17,
+            42,
+            None,
+        )
+        .unwrap();
+    let mut counts = BTreeMap::<String, [usize; 5]>::new();
+    let mut rows = Vec::new();
+    for (index, group) in manifest.groups.iter().enumerate() {
+        let bin = (0..5)
+            .find(|&bin| scoring::skill(bin as i64) == group.plans[0].at("strength").f64())
+            .unwrap();
+        counts.entry(group.stratum.clone()).or_default()[bin] += 1;
+        assert_eq!(group.plans[0].at("strength"), group.plans[1].at("strength"));
+        let native = group.stratum.contains(":native:");
+        rows.push(synthetic_row(
+            index,
+            &group.stratum,
+            group.population_weight,
+            if native { 3 } else { 0 },
+            if native { 100.0 } else { 0.0 },
+        ));
+    }
+    assert_eq!(counts.len(), 3);
+    assert!(counts
+        .values()
+        .all(|bins| bins.iter().all(|&count| (1..=2).contains(&count))));
+    assert!((eval::summarise(&rows).unwrap().three_star_rate - 2.0 / 6.0).abs() < 1e-12);
+    assert!(attackers
+        .manifest(
+            &oracle_context,
+            &population,
+            "too-small-mixed",
+            14,
+            42,
+            None
+        )
+        .unwrap_err()
+        .contains("all five skill bins"));
+    attackers.mixed = false;
+    let logged_only = attackers
+        .manifest(
+            &oracle_context,
+            &population,
+            "synthetic-logged",
+            10,
+            42,
+            None,
+        )
+        .unwrap();
+    assert_eq!(logged_only.strata().len(), 2);
+    assert!(logged_only
+        .groups
+        .iter()
+        .all(|group| group.stratum.contains(":log:")));
+}
+
+#[test]
+fn pattern_rejects_unsafe_parameters_and_preserves_wall_inventory() {
+    use crate::pattern::{pattern_with, PatternParams, Symmetry};
+
+    let parent =
+        crate::generate::preset(context(), 16, Style::Grid, TownHallZone::Edge, 73).unwrap();
+    for params in [
+        PatternParams {
+            inset: (-1, -1),
+            ..PatternParams::default()
+        },
+        PatternParams {
+            rooms: (2, 1),
+            ..PatternParams::default()
+        },
+        PatternParams {
+            keep_rings: usize::MAX,
+            ..PatternParams::default()
+        },
+        PatternParams {
+            inner_pillars: usize::MAX,
+            ..PatternParams::default()
+        },
+    ] {
+        assert!(matches!(
+            pattern_with(context(), &parent, 0, &params),
+            Err(crate::Rejection::InvalidConfig(_))
+        ));
+    }
+    for symmetry in [Symmetry::Screen, Symmetry::Diagonal] {
+        for keep_rings in 0..=2 {
+            let params = PatternParams {
+                symmetry: Some(symmetry),
+                keep_rings,
+                ..PatternParams::default()
+            };
+            let mut successes = 0;
+            for seed in 0..5 {
+                if let Ok(proposal) = pattern_with(context(), &parent, seed, &params) {
+                    let candidate = proposal.candidate;
+                    assert!(crate::repair::conserved(
+                        parent.layout(),
+                        candidate.layout()
+                    ));
+                    let wall_tiles: std::collections::BTreeSet<_> = candidate
+                        .layout()
+                        .walls
+                        .iter()
+                        .map(|wall| wall.position)
+                        .collect();
+                    assert_eq!(wall_tiles.len(), parent.layout().walls.len());
+                    let town_hall = candidate
+                        .layout()
+                        .buildings
+                        .iter()
+                        .find(|building| building.key == "th")
+                        .unwrap()
+                        .position;
+                    if keep_rings > 0 {
+                        for step in -1..=4 {
+                            for tile in [
+                                (town_hall.0 + step, town_hall.1 - 1),
+                                (town_hall.0 + step, town_hall.1 + 4),
+                                (town_hall.0 - 1, town_hall.1 + step),
+                                (town_hall.0 + 4, town_hall.1 + step),
+                            ] {
+                                assert!(wall_tiles.contains(&tile));
+                            }
+                        }
+                    }
+                    successes += 1;
+                }
+            }
+            assert!(
+                successes > 0,
+                "no layouts for {symmetry:?}, keep_rings={keep_rings}"
+            );
+        }
+    }
 }

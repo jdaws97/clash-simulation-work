@@ -465,8 +465,7 @@ mod tests {
     #[test]
     fn synthetic_visible_abstention_counts_as_error_and_duplicate_truth_is_rejected() {
         // Declared synthetic saved observations and manual-label schema.
-        let root =
-            Path::new(crate::spatial::WORK).join(format!("score-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("vidmine-score-test-{}", std::process::id()));
         fs::create_dir_all(root.join("synthetic-video")).unwrap();
         let attack = r#"{"deployments":[{"position":{"screen":null,"tile":null}},{"position":{"screen":[100,100],"tile":null}}]}"#;
         fs::write(root.join("synthetic-video/attack-01.json"), attack).unwrap();

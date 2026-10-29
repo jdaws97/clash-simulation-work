@@ -20,6 +20,9 @@ use crate::{Context, ProposalRng};
 pub struct Settings {
     pub town_hall: i64,
     pub mode: String,
+    /// Objective the search maximizes (`ranked`, `ranked-th` or `war`);
+    /// defaults to `mode`, which sets the battle rules.
+    pub objective: String,
     pub modifier: Option<String>,
     pub hole_penalty: Option<f64>,
     pub seed: u64,

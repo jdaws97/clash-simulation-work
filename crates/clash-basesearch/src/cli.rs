@@ -525,6 +525,12 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
             .and_then(Json::opt_str)
             .unwrap_or("ranked")
             .to_owned(),
+        objective: config
+            .get("objective")
+            .or_else(|| config.get("mode"))
+            .and_then(Json::opt_str)
+            .unwrap_or("ranked")
+            .to_owned(),
         modifier: config
             .get("modifier")
             .and_then(Json::opt_str)
@@ -1133,7 +1139,7 @@ pub fn main(args: &[PathBuf]) -> Result<(), String> {
                 elite.screen = evaluator.assess(&elite.base, &screen, state.attacks.version)?;
                 elite.confirmation =
                     evaluator.assess(&elite.base, &confirmation, state.attacks.version)?;
-                crate::archive::score(&mut elite, &settings.mode, settings.hole_penalty)?;
+                crate::archive::score(&mut elite, &settings.objective, settings.hole_penalty)?;
                 elite.robustness = search::evaluate_attacks(
                     &settings,
                     &mut state.attacks,
@@ -1242,35 +1248,101 @@ fn freewall_params(block: &Json) -> Result<crate::freewall::FreewallParams, Stri
 
 /// Compartment choices from a family's `pattern` block (see `PatternParams`).
 fn pattern_params(block: &Json) -> Result<crate::pattern::PatternParams, String> {
+    if !matches!(block, Json::Obj(_)) {
+        return Err("pattern must be an object".to_owned());
+    }
+    let range = |value: &Json, name: &str| -> Result<(usize, usize), String> {
+        let Json::Arr(values) = value else {
+            return Err(format!("pattern.{name} must be a two-integer range"));
+        };
+        if values.len() != 2 {
+            return Err(format!("pattern.{name} must be a two-integer range"));
+        }
+        let mut bounds = [0; 2];
+        for (bound, value) in bounds.iter_mut().zip(values) {
+            match value {
+                Json::Num(n) if n.is_finite() && n.fract() == 0.0 && (0.0..=1936.0).contains(n) => {
+                    *bound = *n as usize;
+                }
+                _ => {
+                    return Err(format!(
+                        "pattern.{name} bounds must be integers within 0..=1936"
+                    ))
+                }
+            }
+        }
+        Ok((bounds[0], bounds[1]))
+    };
     let mut params = crate::pattern::PatternParams::default();
     if let Some(value) = block.get("symmetry") {
+        let Json::Str(name) = value else {
+            return Err("pattern.symmetry must be screen or diagonal".to_owned());
+        };
         params.symmetry = Some(
-            crate::pattern::Symmetry::parse(value.str())
-                .ok_or_else(|| format!("unknown symmetry {}", value.str()))?,
+            crate::pattern::Symmetry::parse(name)
+                .ok_or_else(|| format!("unknown symmetry {name}"))?,
         );
     }
     if let Some(inset) = block.get("inset") {
-        params.inset = (inset.arr()[0].f64() as i32, inset.arr()[1].f64() as i32);
+        let (low, high) = range(inset, "inset")?;
+        params.inset = (low as i32, high as i32);
     }
     if let Some(rooms) = block.get("rooms") {
-        params.rooms = (rooms.arr()[0].f64() as usize, rooms.arr()[1].f64() as usize);
+        params.rooms = range(rooms, "rooms")?;
     }
-    if let Some(value) = block.get("doors") {
-        params.doors = value.f64();
+    for (name, destination) in [
+        ("doors", &mut params.doors),
+        ("others_inside", &mut params.others_inside),
+    ] {
+        if let Some(value) = block.get(name) {
+            let Json::Num(chance) = value else {
+                return Err(format!("pattern.{name} must be a probability within 0..=1"));
+            };
+            *destination = *chance;
+        }
     }
-    if let Some(value) = block.get("keep_rings") {
-        params.keep_rings = value.f64() as usize;
-    }
-    if let Some(value) = block.get("others_inside") {
-        params.others_inside = value.f64();
-    }
-    if let Some(value) = block.get("inner_pillars") {
-        params.inner_pillars = value.f64() as usize;
-    }
-    params.pillars = block.get("pillars").map_or(0, |v| v.f64() as usize);
+    params.keep_rings = integer(block, "keep_rings", params.keep_rings)?;
+    params.inner_pillars = integer(block, "inner_pillars", params.inner_pillars)?;
+    params.pillars = integer(block, "pillars", params.pillars)?;
     if let Some(value) = block.get("mix") {
-        params.mix = value.bool();
+        let Json::Bool(mix) = value else {
+            return Err("pattern.mix must be a boolean".to_owned());
+        };
+        params.mix = *mix;
     }
+    if let Some(value) = block.get("core_doors") {
+        params.core_doors = value.bool();
+    }
+    params.spare_walls = block.get("spare_walls").map(|v| v.f64() as usize);
+    params.th_reach = block.get("th_reach").map(Json::f64);
+    params.max_room = block.get("max_room").map(|v| v.f64() as i32);
+    params.defense_shares = block.get("defense_shares").is_some_and(Json::bool);
+    if let Some(layered) = block.get("layered") {
+        // {"layering": w, "spacing": w, "jitter": tiles}, each optional.
+        let crate::pattern::Placement::Layered {
+            mut layering,
+            mut spacing,
+            mut jitter,
+        } = crate::pattern::Placement::layered()
+        else {
+            unreachable!("layered() is Layered");
+        };
+        if let Some(value) = layered.get("layering") {
+            layering = value.f64();
+        }
+        if let Some(value) = layered.get("spacing") {
+            spacing = value.f64();
+        }
+        if let Some(value) = layered.get("jitter") {
+            jitter = value.f64();
+        }
+        params.placement = crate::pattern::Placement::Layered {
+            layering,
+            spacing,
+            jitter,
+        };
+    }
+    params.validate()?;
     Ok(params)
 }
 
@@ -1293,12 +1365,16 @@ fn wall_search(
 ) -> Result<(crate::layout::AdmittedLayout, Vec<String>), String> {
     let utilities = |rows: &[crate::eval::Row]| -> Vec<f64> {
         rows.iter()
-            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .map(|row| crate::eval::utility(row.outcome, &settings.objective))
             .collect()
     };
     let per_hole = settings
         .hole_penalty
-        .unwrap_or(if settings.mode == "ranked" { 0.25 } else { 0.8 });
+        .unwrap_or(match settings.objective.as_str() {
+            "ranked" => 0.25,
+            "ranked-th" => 1.0,
+            _ => 0.8,
+        });
     let mut rng = crate::ProposalRng::new(seed);
     let mut current = base;
     let mut reference = utilities(&layout_rows(
@@ -1406,7 +1482,7 @@ fn score_set(
         let summary = crate::eval::summarise(&rows)?;
         let utilities: Vec<f64> = rows
             .iter()
-            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .map(|row| crate::eval::utility(row.outcome, &settings.objective))
             .collect();
         let paired = first
             .as_ref()
@@ -1419,7 +1495,7 @@ fn score_set(
             name: name.clone(),
             objective: clash_scoring::scoring::objective(
                 &summary,
-                &settings.mode,
+                &settings.objective,
                 base.hole_tiles(),
                 settings.hole_penalty,
             ),
@@ -1901,7 +1977,7 @@ fn setup_layout(
 ) -> Result<(crate::layout::AdmittedLayout, Vec<String>), String> {
     let utilities = |rows: &[crate::eval::Row]| -> Vec<f64> {
         rows.iter()
-            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .map(|row| crate::eval::utility(row.outcome, &settings.objective))
             .collect()
     };
     let mut current = base;
@@ -2063,7 +2139,7 @@ fn sweep_rows(
                 "{:.2} ({:.0}% 3-star)",
                 clash_scoring::scoring::objective(
                     &summary,
-                    &settings.mode,
+                    &settings.objective,
                     base.hole_tiles(),
                     settings.hole_penalty
                 ),
@@ -2078,8 +2154,8 @@ fn sweep_rows(
     let mut worst = per_pair[0].clone();
     for rows in &per_pair[1..] {
         for (kept, row) in worst.iter_mut().zip(rows) {
-            if crate::eval::utility(row.outcome, &settings.mode)
-                < crate::eval::utility(kept.outcome, &settings.mode)
+            if crate::eval::utility(row.outcome, &settings.objective)
+                < crate::eval::utility(kept.outcome, &settings.objective)
             {
                 *kept = row.clone();
             }
@@ -2157,13 +2233,13 @@ fn score(
         let summary = crate::eval::summarise(&rows)?;
         let objective = clash_scoring::scoring::objective(
             &summary,
-            &settings.mode,
+            &settings.objective,
             base.hole_tiles(),
             settings.hole_penalty,
         );
         let utilities: Vec<f64> = rows
             .iter()
-            .map(|row| crate::eval::utility(row.outcome, &settings.mode))
+            .map(|row| crate::eval::utility(row.outcome, &settings.objective))
             .collect();
         let paired = first
             .as_ref()
@@ -2401,5 +2477,34 @@ fn seed_layout(
             .map_err(|error| format!("{path}: {}", crate::util::encode(&error.to_json())))?;
         println!("seed layout {path}: {added} border walls added");
         Ok(base)
+    }
+}
+
+#[cfg(test)]
+mod pattern_config_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_pattern_options_return_errors() {
+        for text in [
+            r#"{"inset":[2]}"#,
+            r#"{"inset":[-1,-1]}"#,
+            r#"{"inset":[4,2]}"#,
+            r#"{"inset":[2.5,4]}"#,
+            r#"{"inset":[22,22]}"#,
+            r#"{"rooms":[5,4]}"#,
+            r#"{"rooms":[0,0]}"#,
+            r#"{"rooms":[1,1e30]}"#,
+            r#"{"keep_rings":1e30}"#,
+            r#"{"inner_pillars":-1}"#,
+            r#"{"pillars":1e30}"#,
+            r#"{"doors":2}"#,
+            r#"{"others_inside":"half"}"#,
+            r#"{"symmetry":false}"#,
+            r#"{"mix":[]}"#,
+        ] {
+            let block = crate::json::parse(text).unwrap();
+            assert!(pattern_params(&block).is_err(), "accepted {text}");
+        }
     }
 }

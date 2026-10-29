@@ -9,7 +9,7 @@
 //! `design.rs`.
 use crate::layout::AdmittedLayout;
 
-use super::design::{defense, finish_outside, Outside};
+use super::design::{defense, finish_outside, inside_share, Outside};
 use super::spatial::{size, Board};
 use super::{Context, Proposal, ProposalRng, Rejection};
 
@@ -52,6 +52,48 @@ pub struct PatternParams {
     pub pillars: usize,
     /// Deal the outer ring round-robin by building type.
     pub mix: bool,
+    /// How walled-in buildings are placed.
+    pub placement: Placement,
+    /// Allow doors in the walls of the Town Hall's compartment.
+    pub core_doors: bool,
+    /// Keep splitting compartments past `rooms` until at most this many
+    /// walls are left over for pillars (None stops at `rooms`).
+    pub spare_walls: Option<usize>,
+    /// Keep splitting while any compartment has more interior tiles.
+    pub max_room: Option<i32>,
+    /// Wall in each defense with its human inside share (`design.rs`)
+    /// instead of always.
+    pub defense_shares: bool,
+    /// Town Hall centre at most this many tiles from the map centre.
+    pub th_reach: Option<f64>,
+}
+
+/// Placement of walled-in buildings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// Each into the compartment with the most free share, packed against
+    /// what is already there.
+    Snug,
+    /// Each at its type's distance from the Town Hall on the 31 pro bases
+    /// (`ring_distance`), kept off other buildings and off its own type.
+    Layered {
+        /// Weight of the distance miss, per tile.
+        layering: f64,
+        /// Weight of each footprint edge tile touching another building.
+        spacing: f64,
+        /// Each building's target distance moves up to this many tiles.
+        jitter: f64,
+    },
+}
+
+impl Placement {
+    pub fn layered() -> Self {
+        Self::Layered {
+            layering: 1.0,
+            spacing: 1.0,
+            jitter: 2.0,
+        }
+    }
 }
 
 impl Default for PatternParams {
@@ -66,7 +108,63 @@ impl Default for PatternParams {
             inner_pillars: 8,
             pillars: 0,
             mix: true,
+            placement: Placement::Snug,
+            core_doors: true,
+            spare_walls: None,
+            max_room: None,
+            defense_shares: false,
+            th_reach: None,
         }
+    }
+}
+
+/// Mean distance in tiles from the Town Hall's centre to each defense type's
+/// centre on the 31 digitized pro bases (`local/th16-bases/placement.pl`).
+/// Other buildings aim for the outer compartments.
+pub fn ring_distance(key: &str) -> f64 {
+    match key {
+        "sweeper" => 8.3,
+        "st" => 10.3,
+        "crafting" => 10.7,
+        "inferno" => 11.7,
+        "tesla" => 14.2,
+        "eagle" => 14.2,
+        "cc" => 14.5,
+        "mono" => 14.6,
+        "scatter" => 15.2,
+        "mat" => 15.5,
+        "ric" => 16.4,
+        "ad" => 16.5,
+        "xbow" => 16.9,
+        "cannon" => 18.4,
+        "bt" => 19.1,
+        "at" => 19.2,
+        "wt" => 20.3,
+        "mortar" => 21.3,
+        _ => 20.0,
+    }
+}
+
+impl PatternParams {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.inset.0 < 0 || self.inset.0 > self.inset.1 || self.inset.1 > 19 {
+            return Err("pattern.inset must be an ordered range within 0..=19".to_owned());
+        }
+        if self.rooms.0 == 0 || self.rooms.0 > self.rooms.1 || self.rooms.1 > 1936 {
+            return Err("pattern.rooms must be an ordered range within 1..=1936".to_owned());
+        }
+        if self.keep_rings > 5 {
+            return Err("pattern.keep_rings must be at most 5 to fit on the board".to_owned());
+        }
+        if self.inner_pillars > 1936 || self.pillars > 1936 {
+            return Err("pattern pillar counts must be at most 1936".to_owned());
+        }
+        for (name, chance) in [("doors", self.doors), ("others_inside", self.others_inside)] {
+            if !chance.is_finite() || !(0.0..=1.0).contains(&chance) {
+                return Err(format!("pattern.{name} must be a probability within 0..=1"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -327,12 +425,62 @@ fn straight_runs(walls: &std::collections::BTreeSet<(i32, i32)>) -> Vec<Vec<(i32
     runs
 }
 
+fn door_tiles(run: &[(i32, i32)], start: usize, width: usize, mirror: &Mirror) -> Vec<(i32, i32)> {
+    let mut doors = std::collections::BTreeSet::new();
+    for &tile in &run[start..start + width] {
+        doors.insert(tile);
+        doors.insert(mirror.tile(tile));
+    }
+    doors.into_iter().collect()
+}
+
+fn open_doors(
+    walls: &mut std::collections::BTreeSet<(i32, i32)>,
+    closed: &std::collections::BTreeSet<(i32, i32)>,
+    mirror: &Mirror,
+    chance: f64,
+    rng: &mut ProposalRng,
+) -> Vec<(i32, i32)> {
+    let runs = straight_runs(walls);
+    let mut decided = std::collections::BTreeSet::new();
+    let mut doors = Vec::new();
+    for run in &runs {
+        if run.len() < 5 || decided.contains(&run[0]) || run.iter().any(|t| closed.contains(t)) {
+            continue;
+        }
+        decided.extend(run.iter().copied());
+        decided.extend(run.iter().map(|&t| mirror.tile(t)));
+        if rng.unit() >= chance {
+            continue;
+        }
+        let width = 1 + rng.index(2);
+        let start = 1 + rng.index(run.len() - width - 1);
+        let mut opening = door_tiles(run, start, width, mirror);
+        // On a self-mirrored run, two two-tile doors can join across the
+        // axis into a four-tile breach. Narrow that pair to single tiles.
+        let merged = opening.iter().any(|&(x, y)| {
+            [(1, 0), (0, 1)].iter().any(|&(dx, dy)| {
+                opening.contains(&(x + dx, y + dy)) && opening.contains(&(x + 2 * dx, y + 2 * dy))
+            })
+        });
+        if merged {
+            opening = door_tiles(run, start, 1, mirror);
+        }
+        doors.extend(opening);
+    }
+    for tile in &doors {
+        walls.remove(tile);
+    }
+    doors
+}
+
 pub fn pattern_with(
     context: &Context,
     parent: &AdmittedLayout,
     seed: u64,
     params: &PatternParams,
 ) -> Result<Proposal, Rejection> {
+    params.validate().map_err(Rejection::InvalidConfig)?;
     context.check(parent)?;
     let mut rng = ProposalRng::new(seed);
     let mut draft = parent.layout().clone();
@@ -376,11 +524,26 @@ pub fn pattern_with(
         twin: None,
     }];
     let mut stuck = 0;
-    while count_rooms(&leaves) < target && stuck < 40 {
+    let wants_split = |leaves: &[Leaf]| {
+        count_rooms(leaves) < target
+            || params
+                .spare_walls
+                .is_some_and(|spare| wall_tiles(leaves, &[]).len() + spare < budget)
+            || params
+                .max_room
+                .is_some_and(|cap| leaves.iter().any(|l| l.rect.area() > cap))
+    };
+    while wants_split(&leaves) && stuck < 40 {
         // Split one of the larger compartments.
         let mut order: Vec<usize> = (0..leaves.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(leaves[i].rect.area()));
-        let pick = order[rng.index(order.len().min(3))];
+        let oversized = params.max_room.map_or(0, |cap| {
+            order
+                .iter()
+                .take_while(|&&i| leaves[i].rect.area() > cap)
+                .count()
+        });
+        let pick = order[rng.index(order.len().min(oversized.max(3)))];
         let leaf = leaves[pick].clone();
         let children = match leaf.twin {
             None => split_self(leaf.rect, &mirror, &mut rng),
@@ -439,10 +602,15 @@ pub fn pattern_with(
             }
         }
     }
+    if let Some(reach) = params.th_reach {
+        spots.retain(|(_, c)| {
+            ((c.0 as f64 + 2.0 - 22.0).powi(2) + (c.1 as f64 + 2.0 - 22.0).powi(2)).sqrt() <= reach
+        });
+    }
     if spots.is_empty() {
         return Err(Rejection::NotApplicable("no room for the keep".to_owned()));
     }
-    let (_, corner) = spots[rng.index(spots.len())];
+    let (core_room, corner) = spots[rng.index(spots.len())];
     let keep: Vec<Rect> = (0..params.keep_rings as i32)
         .map(|k| Rect {
             x0: corner.0 - 1 - 4 * k,
@@ -454,33 +622,16 @@ pub fn pattern_with(
 
     // Walls, then doors in mirrored pairs of straight runs.
     let mut walls = wall_tiles(&leaves, &keep);
-    let inner_ring: std::collections::BTreeSet<(i32, i32)> = keep
+    let mut closed: std::collections::BTreeSet<(i32, i32)> = keep
         .first()
         .map(|r| r.boundary().into_iter().collect())
         .unwrap_or_default();
-    let runs = straight_runs(&walls);
-    let mut decided = std::collections::BTreeSet::new();
-    let mut doors: Vec<(i32, i32)> = Vec::new();
-    for run in &runs {
-        if run.len() < 5 || decided.contains(&run[0]) || run.iter().any(|t| inner_ring.contains(t))
-        {
-            continue;
-        }
-        decided.extend(run.iter().copied());
-        decided.extend(run.iter().map(|&t| mirror.tile(t)));
-        if rng.unit() >= params.doors {
-            continue;
-        }
-        let width = 1 + rng.index(2);
-        let start = 1 + rng.index(run.len() - width - 1);
-        for &t in &run[start..start + width] {
-            doors.push(t);
-            doors.push(mirror.tile(t));
-        }
+    if !params.core_doors {
+        // No lane into the Town Hall's compartment.
+        closed.extend(core_room.boundary());
+        closed.extend(core_room.boundary().into_iter().map(|t| mirror.tile(t)));
     }
-    for t in &doors {
-        walls.remove(t);
-    }
+    let doors = open_doors(&mut walls, &closed, &mirror, params.doors, &mut rng);
     if walls.len() + params.inner_pillars + params.pillars > owned_walls {
         return Err(Rejection::RepairBudget);
     }
@@ -511,10 +662,13 @@ pub fn pattern_with(
     // Walled-in buildings, paired by type for mirrored spots.
     let mut inside: Vec<usize> = (0..n)
         .filter(|&i| {
-            i != th
-                && (defense(&draft.buildings[i].key)
-                    || sizes[i] > lo
-                    || rng.unit() < params.others_inside)
+            let key = &draft.buildings[i].key;
+            let walled = if defense(key) {
+                !params.defense_shares || rng.unit() < inside_share(key)
+            } else {
+                rng.unit() < params.others_inside
+            };
+            i != th && (walled || sizes[i] > lo)
         })
         .collect();
     for i in (1..inside.len()).rev() {
@@ -564,6 +718,120 @@ pub fn pattern_with(
         }
         touching
     };
+    let open = |occupied: &[bool; 1936], board: &Board, p: (i32, i32), s: i32| {
+        board.fits(p, s) && (0..s).all(|d| (0..s).all(|e| !occupied[index((p.0 + d, p.1 + e))]))
+    };
+    if let Placement::Layered {
+        layering,
+        spacing,
+        jitter,
+    } = params.placement
+    {
+        // Innermost types first, then the other buildings largest first.
+        let rank = |unit: &Vec<usize>| {
+            let key = &draft.buildings[unit[0]].key;
+            let ring = if defense(key) || key == "cc" {
+                ring_distance(key)
+            } else {
+                100.0 - sizes[unit[0]] as f64
+            };
+            (ring * 10.0) as i64
+        };
+        units.sort_by_key(rank);
+        let mut built = [false; 1936];
+        for dy in 0..4 {
+            for dx in 0..4 {
+                built[index((corner.0 + dx, corner.1 + dy))] = true;
+            }
+        }
+        let centre = (corner.0 as f64 + 2.0, corner.1 as f64 + 2.0);
+        let mut centres: Vec<(String, (f64, f64))> = Vec::new();
+        let contacts = |built: &[bool; 1936], p: (i32, i32), s: i32| -> i32 {
+            let mut touching = 0;
+            for d in 0..s {
+                for (x, y) in [
+                    (p.0 + d, p.1 - 1),
+                    (p.0 + d, p.1 + s),
+                    (p.0 - 1, p.1 + d),
+                    (p.0 + s, p.1 + d),
+                ] {
+                    if (0..44).contains(&x) && (0..44).contains(&y) && built[index((x, y))] {
+                        touching += 1;
+                    }
+                }
+            }
+            touching
+        };
+        for unit in units {
+            let s = sizes[unit[0]];
+            let key = draft.buildings[unit[0]].key.clone();
+            let pair = unit.len() == 2;
+            let target = ring_distance(&key) + jitter * (2.0 * rng.unit() - 1.0);
+            let mut best: Option<(f64, (i32, i32), Option<(i32, i32)>)> = None;
+            for leaf in &leaves {
+                for r in std::iter::once(leaf.rect).chain(leaf.twin) {
+                    for y in r.y0 + 1..r.y1 {
+                        for x in r.x0 + 1..r.x1 {
+                            let p = (x, y);
+                            if !r.holds(p, s) || !open(&occupied, &board, p, s) {
+                                continue;
+                            }
+                            let q = mirror.footprint(p, s);
+                            let mut second = None;
+                            let mut score = 0.0;
+                            if pair {
+                                let overlap = (p.0 - q.0).abs() < s && (p.1 - q.1).abs() < s;
+                                if overlap || !open(&occupied, &board, q, s) {
+                                    continue;
+                                }
+                                second = Some(q);
+                            } else if leaf.twin.is_none() && q == p {
+                                // A lone building on the axis is its own mirror.
+                                score += 2.0;
+                            }
+                            let c = (x as f64 + s as f64 / 2.0, y as f64 + s as f64 / 2.0);
+                            let d = ((c.0 - centre.0).powi(2) + (c.1 - centre.1).powi(2)).sqrt();
+                            let same = centres
+                                .iter()
+                                .filter(|(k, o)| {
+                                    *k == key && (o.0 - c.0).powi(2) + (o.1 - c.1).powi(2) < 36.0
+                                })
+                                .count();
+                            score += -layering * (d - target).abs()
+                                - spacing * contacts(&built, p, s) as f64
+                                - 2.0 * same as f64
+                                + 0.5 * rng.unit();
+                            if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                                best = Some((score, p, second));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, p, second)) = best else {
+                extra.extend(unit);
+                continue;
+            };
+            for (&i, position) in unit.iter().zip(std::iter::once(p).chain(second)) {
+                draft.buildings[i].position = position;
+                take(&mut board, &mut occupied, position, s);
+                for dy in 0..s {
+                    for dx in 0..s {
+                        built[index((position.0 + dx, position.1 + dy))] = true;
+                    }
+                }
+                centres.push((
+                    key.clone(),
+                    (
+                        position.0 as f64 + s as f64 / 2.0,
+                        position.1 as f64 + s as f64 / 2.0,
+                    ),
+                ));
+                placed[i] = true;
+            }
+        }
+        units = Vec::new();
+    }
     for unit in units {
         let s = sizes[unit[0]];
         let key = draft.buildings[unit[0]].key.clone();
@@ -583,9 +851,6 @@ pub fn pattern_with(
             })
             .collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let open = |occupied: &[bool; 1936], board: &Board, p: (i32, i32)| {
-            board.fits(p, s) && (0..s).all(|d| (0..s).all(|e| !occupied[index((p.0 + d, p.1 + e))]))
-        };
         let mut done = false;
         for (_, l) in order {
             let leaf = &leaves[l];
@@ -594,7 +859,7 @@ pub fn pattern_with(
             for y in r.y0 + 1..r.y1 {
                 for x in r.x0 + 1..r.x1 {
                     let p = (x, y);
-                    if !r.holds(p, s) || !open(&occupied, &board, p) {
+                    if !r.holds(p, s) || !open(&occupied, &board, p, s) {
                         continue;
                     }
                     let mut second = None;
@@ -602,7 +867,7 @@ pub fn pattern_with(
                     let q = mirror.footprint(p, s);
                     if pair {
                         let overlap = (p.0 - q.0).abs() < s && (p.1 - q.1).abs() < s;
-                        if overlap || !open(&occupied, &board, q) {
+                        if overlap || !open(&occupied, &board, q, s) {
                             continue;
                         }
                         second = Some(q);
@@ -764,5 +1029,50 @@ mod tests {
         let mut lengths: Vec<usize> = straight_runs(&walls).iter().map(Vec::len).collect();
         lengths.sort_unstable();
         assert_eq!(lengths, vec![3, 3, 5, 5]);
+    }
+
+    #[test]
+    fn mirrored_doors_stay_narrow_and_leave_the_inner_keep_closed() {
+        let outline = Rect {
+            x0: 3,
+            y0: 3,
+            x1: 40,
+            y1: 40,
+        };
+        let keep = Rect {
+            x0: 17,
+            y0: 17,
+            x1: 26,
+            y1: 26,
+        };
+        let inner_ring: std::collections::BTreeSet<_> = keep.boundary().into_iter().collect();
+        for symmetry in [Symmetry::Screen, Symmetry::Diagonal] {
+            let mirror = Mirror { symmetry, sum: 43 };
+            for seed in 0..100 {
+                let mut walls: std::collections::BTreeSet<_> =
+                    outline.boundary().into_iter().collect();
+                walls.extend(&inner_ring);
+                let doors = open_doors(
+                    &mut walls,
+                    &inner_ring,
+                    &mirror,
+                    1.0,
+                    &mut ProposalRng::new(seed),
+                );
+                assert!(!doors.is_empty());
+                assert!(inner_ring.is_subset(&walls));
+                assert!(walls.iter().all(|&tile| walls.contains(&mirror.tile(tile))));
+                for &(x, y) in &doors {
+                    assert!(!walls.contains(&(x, y)));
+                    for (dx, dy) in [(1, 0), (0, 1)] {
+                        assert!(
+                            !doors.contains(&(x + dx, y + dy))
+                                || !doors.contains(&(x + 2 * dx, y + 2 * dy)),
+                            "merged doors at ({x}, {y}), {symmetry:?} seed {seed}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

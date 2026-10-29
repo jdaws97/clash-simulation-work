@@ -1366,10 +1366,17 @@ pub fn hole_tiles(layout: &Json, sizes: &[(String, usize)], village: i64, margin
 
 // optimize.py:42-65: destruction is a ranked tie-breaker; war prioritizes 3*.
 pub fn objective(ev: &Evaluation, mode: &str, holes: usize, per_tile: Option<f64>) -> f64 {
-    let per = per_tile.unwrap_or(if mode == "ranked" { 0.25 } else { 0.8 });
+    let per = per_tile.unwrap_or(match mode {
+        "ranked" => 0.25,
+        "ranked-th" => 1.0,
+        _ => 0.8,
+    });
     let penalty = holes as f64 * per;
     if mode == "ranked" {
         ev.ranked_trophies - 0.00005 * ev.avg_destruction - penalty
+    } else if mode == "ranked-th" {
+        // Town Hall survival first (percentage points), trophies to break ties.
+        100.0 * (1.0 - ev.th_kill_rate) + 0.1 * ev.ranked_trophies - penalty
     } else {
         100.0 * (1.0 - ev.three_star_rate)
             - 10.0 * ev.avg_stars

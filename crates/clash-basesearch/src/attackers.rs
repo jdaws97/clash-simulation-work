@@ -285,15 +285,25 @@ fn battlelog_armies(root: &Path, log: &Json) -> Result<Vec<(Json, String)>, Stri
         cc.extend(pairs("cc_spells"));
         let mut heroes = Vec::new();
         let mut loadouts = Vec::new();
+        let mut warden_mode = None;
         for hero in army.get("heroes").map_or(&[][..], Json::arr) {
             let name = hero.at("hero").str().to_owned();
+            if name == "Grand Warden" {
+                // Share codes omit the default ground mode. Preserve it even
+                // when the army's composition would infer an air Warden.
+                warden_mode = Some(match hero.get("mode") {
+                    None | Some(Json::Null) | Some(Json::Num(0.0)) => "ground",
+                    Some(Json::Num(1.0)) => "air",
+                    _ => return Err(format!("log-{index}: invalid Grand Warden mode")),
+                });
+            }
             let mut parts: Vec<Json> = hero.get("equipment").map_or(&[][..], Json::arr).to_vec();
             parts.resize(2, Json::Null);
             parts.push(hero.get("pet").cloned().unwrap_or(Json::Null));
             loadouts.push((name.clone(), Json::Arr(parts)));
             heroes.push(string(&name));
         }
-        let build = object([
+        let mut build = object([
             ("archetype", string(format!("log-{index}"))),
             ("build", num(1)),
             ("th", num(th as usize)),
@@ -306,6 +316,9 @@ fn battlelog_armies(root: &Path, log: &Json) -> Result<Vec<(Json, String)>, Stri
             ("heroes", Json::Arr(heroes)),
             ("loadouts", Json::Obj(loadouts)),
         ]);
+        if let Some(mode) = warden_mode {
+            clash_plans::armies::put(&mut build, "warden_mode", string(mode));
+        }
         let family = clash_plans::armies::family_of(&build)
             .unwrap_or("generic")
             .to_owned();
@@ -315,4 +328,79 @@ fn battlelog_armies(root: &Path, log: &Json) -> Result<Vec<(Json, String)>, Stri
         return Err("no battle-log armies for these Town Halls".to_owned());
     }
     Ok(armies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
+
+    struct SyntheticLog(PathBuf);
+
+    impl SyntheticLog {
+        fn new(codes: &[&str]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "clash-synthetic-warden-{}-{}.jsonl",
+                std::process::id(),
+                NEXT_LOG.fetch_add(1, Ordering::Relaxed)
+            ));
+            let rows: Vec<String> = codes
+                .iter()
+                .map(|code| {
+                    format!(
+                        r#"{{"attack":false,"battleType":"ranked","opponentTownHallLevel":17,"armyShareCode":"{code}"}}"#
+                    )
+                })
+                .collect();
+            std::fs::write(&path, rows.join("\n")).unwrap();
+            Self(path)
+        }
+
+        fn spec(&self) -> Json {
+            object([("path", string(self.0.to_str().unwrap()))])
+        }
+    }
+
+    impl Drop for SyntheticLog {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn logged_warden_mode_survives_opposite_army_composition() {
+        // Declared synthetic armies: air Warden with a Barbarian, and
+        // default/explicit ground Warden with a Balloon.
+        let log = SyntheticLog::new(&["h2m1u1x0", "h2u1x5", "h2m0u1x5"]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let catalog =
+            clash_data::catalog::Catalog::load(&root.join("data/generated/catalog.json")).unwrap();
+        let compiler = clash_plans::compile::Compiler::load(&root, &catalog.stats).unwrap();
+        let armies = battlelog_armies(&root, &log.spec()).unwrap();
+        assert_eq!(armies.len(), 3);
+        for ((build, _), (mode, ground)) in
+            armies
+                .iter()
+                .zip([("air", true), ("ground", false), ("ground", false)])
+        {
+            let plan =
+                clash_plans::armies::compose(&compiler.library, &catalog.stats, build, 0.0, 0)
+                    .unwrap();
+            assert_eq!(plan.at("ground"), &Json::Bool(ground));
+            assert_eq!(plan.at("warden_mode").str(), mode);
+        }
+    }
+
+    #[test]
+    fn logged_unknown_warden_mode_is_rejected() {
+        let log = SyntheticLog::new(&["h2m2u1x0"]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(
+            battlelog_armies(&root, &log.spec()).unwrap_err(),
+            "log-0: invalid Grand Warden mode"
+        );
+    }
 }
