@@ -3,15 +3,14 @@
 //! Each mistake happens independently with probability `rate`, drawn from the
 //! battle's own seed, so runs stay reproducible:
 //!
-//! - sloppy deploy: the attack angle drifts up to 0.6 rad, the funnel heroes
-//!   and flank are skipped, and main waves spread three times wider;
-//! - heroes misplayed: funnel and charge heroes are dropped with the main army
-//!   (straight into the core's traps) and abilities are not auto-triggered;
-//! - wasted abilities: each scripted hero ability is skipped;
-//! - wasted spells: one to three brewed spells are thrown away and the Air
-//!   Defense lightning zap and freeze priorities are dropped.
+//! - sloppy deploy: the attack angle drifts up to 0.6 rad, funnel and charge
+//!   units drop on the main line, and main waves clump or spread too wide;
+//! - wrong timing: waiting steps slip, spells go off at a random time;
+//! - wasted abilities and spells: scripted steps are skipped, one to three
+//!   brain-cast spells are thrown away and the Air Defense zap is dropped.
 //!
-//! `attackers.careless` (0 to 1) sets the rate; 0 leaves plans untouched.
+//! Troop stats stay at their true levels: a careless attacker makes worse
+//! decisions, not weaker troops. `attackers.careless` (0 to 1) sets the rate; 0 leaves plans untouched.
 use crate::json::Json;
 use crate::ProposalRng;
 
@@ -28,6 +27,14 @@ fn set(value: &mut Json, key: &str, item: Json) {
     }
 }
 
+fn put(value: &mut Json, key: &str, item: Json) {
+    if let Some(slot) = field(value, key) {
+        *slot = item;
+    } else if let Json::Obj(items) = value {
+        items.push((key.to_owned(), item));
+    }
+}
+
 /// Applies careless mistakes to one plan; returns the mistakes made.
 pub fn apply(plan: &mut Json, rate: f64, seed: u64) -> Vec<&'static str> {
     let mut made = Vec::new();
@@ -37,42 +44,63 @@ pub fn apply(plan: &mut Json, rate: f64, seed: u64) -> Vec<&'static str> {
     let mut rng = ProposalRng::new(seed ^ 0x6361_7265_6c65_7373);
     let roll = |rng: &mut ProposalRng| rng.unit() < rate;
 
-    // Sloppy deploy.
+    // Sloppy deploy: drifted angle, no funnel, the main wave clumped or too wide.
     if roll(&mut rng) {
         if let Some(Json::Num(angle)) = field(plan, "angle") {
             *angle += 0.6 * (2.0 * rng.unit() - 1.0);
             made.push("angle");
         }
     }
-    if roll(&mut rng) {
-        set(plan, "funnel_heroes", Json::Arr(Vec::new()));
-        set(plan, "flank", Json::Arr(Vec::new()));
-        made.push("no-funnel");
-    }
-    if roll(&mut rng) {
-        if let Some(Json::Arr(waves)) = field(plan, "main") {
-            for wave in waves.iter_mut() {
-                if let Some(Json::Num(spread)) = field(wave, "spread") {
-                    *spread *= 3.0;
+    let no_funnel = roll(&mut rng);
+    if no_funnel {
+        // Generic plans: funnel heroes and flank units drop on the main line.
+        for key in ["funnel_heroes", "flank"] {
+            if let Some(Json::Arr(entries)) = field(plan, key) {
+                for entry in entries.iter_mut() {
+                    if let Json::Arr(parts) = entry {
+                        if let Some(Json::Num(lateral)) = parts.last_mut() {
+                            *lateral = 0.0;
+                        }
+                    }
                 }
             }
-            made.push("wide-wave");
+        }
+        made.push("no-funnel");
+    }
+    let spread = if roll(&mut rng) {
+        made.push("bad-spread");
+        Some(if rng.unit() < 0.5 { 1.5 } else { 14.0 })
+    } else {
+        None
+    };
+    if let (Some(width), Some(Json::Arr(waves))) = (spread, field(plan, "main")) {
+        for wave in waves.iter_mut() {
+            set(wave, "spread", Json::Num(width));
         }
     }
-
-    // Heroes misplayed and abilities wasted.
-    let heroes_with_main = roll(&mut rng);
-    if heroes_with_main {
+    if roll(&mut rng) {
         set(plan, "auto_ability_on_ko", Json::Bool(false));
-        made.push("heroes-in-main");
+        made.push("no-auto-ability");
     }
+
+    // Playbook steps: the same mistakes, step by step, plus timing.
     if let Some(Json::Arr(steps)) = field(plan, "steps") {
         // Skipped steps hand their timing to the steps that waited on them.
         let mut skipped: Vec<(String, Json)> = Vec::new();
         let mut kept = Vec::new();
         for mut step in std::mem::take(steps) {
-            let action = step.get("action").and_then(Json::opt_str).unwrap_or("");
-            if action == "ability" && roll(&mut rng) {
+            let action = step
+                .get("action")
+                .and_then(Json::opt_str)
+                .unwrap_or("")
+                .to_owned();
+            let main_group = step.get("group").and_then(Json::opt_str) == Some("main");
+            let skip = match action.as_str() {
+                "ability" => roll(&mut rng),
+                "spell" => roll(&mut rng) && rng.unit() < 0.5,
+                _ => false,
+            };
+            if skip {
                 let id = step
                     .get("id")
                     .and_then(Json::opt_str)
@@ -80,13 +108,39 @@ pub fn apply(plan: &mut Json, rate: f64, seed: u64) -> Vec<&'static str> {
                     .to_owned();
                 let when = step.get("when").cloned().unwrap_or(Json::Null);
                 skipped.push((id, when));
-                made.push("ability-skipped");
+                made.push(if action == "ability" {
+                    "ability-skipped"
+                } else {
+                    "spell-skipped"
+                });
                 continue;
             }
-            if heroes_with_main && action == "deploy" {
-                if let Some(Json::Str(at)) = field(&mut step, "at") {
-                    if at == "edge:funnel" || at == "edge:charge" {
-                        *at = "edge:main".to_owned();
+            if action == "deploy" {
+                if no_funnel {
+                    if let Some(Json::Str(at)) = field(&mut step, "at") {
+                        if at == "edge:funnel" || at == "edge:charge" {
+                            *at = "edge:main".to_owned();
+                        }
+                    }
+                }
+                if let (Some(width), true) = (spread, main_group) {
+                    put(&mut step, "spread", Json::Num(width));
+                }
+            }
+            // Late or early: waiting steps slip, a spell goes off at a bad time.
+            if action == "spell" && roll(&mut rng) && rng.unit() < 0.5 {
+                let t = 3.0 + 45.0 * rng.unit();
+                put(
+                    &mut step,
+                    "when",
+                    Json::Obj(vec![("t".to_owned(), Json::Num((t * 10.0).round() / 10.0))]),
+                );
+                made.push("spell-mistimed");
+            } else if roll(&mut rng) {
+                if let Some(when) = field(&mut step, "when") {
+                    if let Some(Json::Num(delay)) = field(when, "delay") {
+                        *delay += 2.0 + 10.0 * rng.unit();
+                        made.push("step-late");
                     }
                 }
             }
@@ -215,15 +269,16 @@ mod tests {
         for mistake in [
             "angle",
             "no-funnel",
-            "wide-wave",
-            "heroes-in-main",
+            "bad-spread",
+            "no-auto-ability",
             "ability-skipped",
             "spells-wasted",
         ] {
             assert!(made.contains(&mistake), "{mistake} missing from {made:?}");
         }
-        assert_eq!(p.at("funnel_heroes").arr().len(), 0);
-        assert_eq!(p.at("main").arr()[0].at("spread").f64(), 9.0);
+        assert_eq!(p.at("funnel_heroes").arr()[0].arr()[1].f64(), 0.0);
+        let width = p.at("main").arr()[0].at("spread").f64();
+        assert!(width == 1.5 || width == 14.0);
         assert_eq!(p.at("zap_ad").arr()[0].f64(), 0.0);
         assert!(p.at("_spell_stock").arr()[0].at("remaining").f64() < 3.0);
         let steps = p.at("steps").arr();

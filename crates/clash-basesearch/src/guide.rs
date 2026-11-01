@@ -73,7 +73,7 @@ fn guide_data(layout: &Json, rules: &Json, title: &str, note: Option<&str>, sour
     let mut pieces = Vec::new();
     for (table, list, kind) in [
         ("buildings", "buildings", "building"),
-        ("traps", "traps", "trap"),
+        ("trap_footprints", "traps", "trap"),
     ] {
         for item in layout.get(list).map_or(&[][..], Json::arr) {
             let key = item.at("key").str();

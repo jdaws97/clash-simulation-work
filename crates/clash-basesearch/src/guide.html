@@ -97,6 +97,7 @@ dd { margin: 0; }
       <div class="toolbar">
         <button class="chip" id="t-walls" aria-pressed="true">Walls</button>
         <button class="chip" id="t-traps" aria-pressed="true">Traps</button>
+        <button class="chip" id="t-only" aria-pressed="false">Traps only</button>
         <button class="chip" id="t-labels" aria-pressed="true">Labels</button>
         <button class="chip" id="t-ranges" aria-pressed="false">Sweeper arcs</button>
         <button class="chip" id="t-numbers" aria-pressed="true">Edge numbers</button>
@@ -161,7 +162,7 @@ const GROUPS = [
   { id: "dark", label: "Dark Elixir", color: "#5e4b78", keys: ["dd", "ds"] },
 ];
 const WALL_COLOR = "#c9ccd1";
-const TRAP_COLOR = "#b98cf0";
+const TRAP_COLOR = "#e04dff";
 const HERO_COLORS = {
   "Barbarian King": "#c9452f", "Archer Queen": "#8f3fb8", "Grand Warden": "#2f8f7a",
   "Royal Champion": "#2f62c9", "Minion Prince": "#4b3fa8", "Dragon Duke": "#c26a1e",
@@ -192,7 +193,7 @@ const STEPS = [
   { name: "Hero banners", hint: "Each banner's hero is set in the hero settings; colours match the Heroes card.", filter: p => p.key === "banner" },
   { name: "Army", hint: "Camps, barracks, lab, factories and other upgrade buildings.", filter: p => group(p).id === "army" && p.key !== "banner" && p.kind === "building" },
   { name: "Resources", hint: "Collectors, mines, drills and storages.", filter: p => ["gold", "elixir", "dark"].includes(group(p).id) },
-  { name: "Traps", hint: "Traps last. Tap one on the map to see its type.", filter: p => p.kind === "trap" },
+  { name: "Traps", hint: "Traps last. Buildings and walls lie flat here so nothing hides a trap, and only traps can be clicked.", filter: p => p.kind === "trap" },
 ];
 const everything = [...buildings, ...walls, ...traps];
 STEPS.forEach(step => {
@@ -206,7 +207,7 @@ try { checked = new Set(JSON.parse(localStorage.getItem(storeKey) || "[]")); } c
 function saveChecked() { try { localStorage.setItem(storeKey, JSON.stringify([...checked])); } catch (e) { /* storage unavailable */ } }
 
 // ---- View state ----------------------------------------------------------------
-const view = { walls: true, traps: true, labels: true, ranges: false, numbers: true };
+const view = { walls: true, traps: true, only: false, labels: true, ranges: false, numbers: true };
 let step = -1; // -1 shows the whole base
 let selected = null;
 let highlightHero = null;
@@ -280,11 +281,43 @@ function height(p) {
 
 // Visibility and emphasis for the current step.
 function state(p) {
+  if (view.only) return p.kind === "trap" ? "normal" : "placed";
   if (step < 0) return "normal";
   const index = STEPS.findIndex(s => s.filter(p));
   if (index === step) return "current";
   if (index < step) return "placed";
   return "hidden";
+}
+
+// True when traps are the thing being placed: pick the nearest trap to a click.
+function trapFocus() {
+  return view.only || (step >= 0 && STEPS[step].name === "Traps");
+}
+
+// Tile grid: a bold line on every tile, heavier every fifth for counting.
+function drawGrid() {
+  ctx.strokeStyle = "rgba(15,35,8,0.55)";
+  ctx.lineWidth = Math.max(1, scale * 0.07);
+  for (let i = 0; i <= 44; i++) {
+    if (i % 5 === 0) continue;
+    ctx.beginPath(); ctx.moveTo(...project(i, 0)); ctx.lineTo(...project(i, 44)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(...project(0, i)); ctx.lineTo(...project(44, i)); ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.lineWidth = Math.max(2, scale * 0.14);
+  for (let i = 0; i <= 44; i += 5) {
+    ctx.beginPath(); ctx.moveTo(...project(i, 0)); ctx.lineTo(...project(i, 44)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(...project(0, i)); ctx.lineTo(...project(44, i)); ctx.stroke();
+  }
+}
+
+// A placed piece lies flat on its tiles, so it cannot hide what is being placed.
+function drawFlat(p, color) {
+  const inset = p.size === 1 ? 0.06 : 0.1;
+  ctx.globalAlpha = 0.85;
+  ctx.lineWidth = 1;
+  poly([project(p.x + inset, p.y + inset), project(p.x + p.size - inset, p.y + inset), project(p.x + p.size - inset, p.y + p.size - inset), project(p.x + inset, p.y + p.size - inset)], color, "rgba(0,0,0,0.45)");
+  ctx.globalAlpha = 1;
 }
 
 let outlines = [];
@@ -301,13 +334,8 @@ function drawGround() {
       poly([project(u, v), project(u + 1, v), project(u + 1, v + 1), project(u, v + 1)], light ? "#78b445" : "#71ad40");
     }
   }
+  drawGrid();
   ctx.lineWidth = 1;
-  // Every fifth line, faintly, to help counting.
-  ctx.strokeStyle = "rgba(255,255,255,0.18)";
-  for (let i = 0; i <= 44; i += 5) {
-    ctx.beginPath(); ctx.moveTo(...project(i, 0)); ctx.lineTo(...project(i, 44)); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(...project(0, i)); ctx.lineTo(...project(44, i)); ctx.stroke();
-  }
   poly([project(0, 0), project(44, 0), project(44, 44), project(0, 44)], null, "rgba(20,40,10,0.55)");
   if (view.numbers) {
     ctx.fillStyle = "rgba(255,255,255,0.92)";
@@ -444,15 +472,27 @@ function draw() {
   outlines = [];
   const items = [];
   for (const b of buildings) items.push({ ref: b, depth: b.x + b.y + b.size });
-  if (view.walls) for (const w of wallPieces()) items.push({ ref: w.ref, wall: w, depth: (w.u0 + w.u1 + w.v0 + w.v1) / 2 });
-  if (view.traps) for (const t of traps) items.push({ ref: t, depth: t.x + t.y + 0.5 });
-  items.sort((a, b) => a.depth - b.depth);
+  if (view.walls) {
+    for (const w of walls) if (state(w) === "placed") items.push({ ref: w, depth: w.x + w.y });
+    for (const w of wallPieces()) if (state(w.ref) !== "placed") items.push({ ref: w.ref, wall: w, depth: (w.u0 + w.u1 + w.v0 + w.v1) / 2 });
+  }
+  if (view.traps || view.only) for (const t of traps) items.push({ ref: t, depth: t.x + t.y + t.size });
+  // Placed pieces lie flat underneath; traps stay on top so what shows can be clicked.
+  const layer = item => (state(item.ref) === "placed" ? 0 : item.ref.kind === "trap" ? 2 : 1);
+  items.sort((a, b) => layer(a) - layer(b) || a.depth - b.depth);
+  const flat = items.filter(item => layer(item) === 0);
+  for (const item of flat) {
+    const p = item.ref;
+    drawFlat(p, p.kind === "wall" ? WALL_COLOR : group(p).color);
+    if (p.kind !== "wall" && view.labels && p.size >= 2 && scale >= 9) { ctx.globalAlpha = 0.7; drawLabel(p, 0); ctx.globalAlpha = 1; }
+  }
+  if (flat.length) drawGrid();
   const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 260);
   for (const item of items) {
     const p = item.ref;
     const st = state(p);
-    if (st === "hidden") continue;
-    const alpha = st === "placed" ? 0.45 : 1;
+    if (st === "hidden" || st === "placed") continue;
+    const alpha = 1;
     let color = p.kind === "wall" ? WALL_COLOR : group(p).color;
     if (st === "current") color = p.kind === "wall" ? "#8fe8ff" : shade(color.length === 7 ? color : "#888888", 1.15);
     if (item.wall) {
@@ -466,13 +506,14 @@ function draw() {
       continue;
     }
     if (p.kind === "trap") {
-      const [cx, cy] = project(p.x + 0.5, p.y + 0.5);
+      const [cx, cy] = project(p.x + p.size / 2, p.y + p.size / 2);
+      const radius = Math.max(4, scale * 0.46 * p.size);
       ctx.globalAlpha = alpha;
-      ctx.beginPath(); ctx.ellipse(cx, cy, scale * 0.42, scale * 0.42 * RATIO, 0, 0, Math.PI * 2);
-      ctx.fillStyle = TRAP_COLOR; ctx.fill(); ctx.strokeStyle = "#3a2357"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(cx, cy, radius, radius * RATIO, 0, 0, Math.PI * 2);
+      ctx.fillStyle = TRAP_COLOR; ctx.fill(); ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(1, scale * 0.08); ctx.stroke();
       ctx.globalAlpha = 1;
-      if (view.labels && scale > 12) drawLabel(p, 0.2);
-      outlines.push({ ref: p, outline: [project(p.x, p.y), project(p.x + 1, p.y), project(p.x + 1, p.y + 1), project(p.x, p.y + 1)] });
+      if (view.labels && (scale > 12 || trapFocus())) drawLabel(p, 0);
+      outlines.push({ ref: p, outline: [project(p.x, p.y), project(p.x + p.size, p.y), project(p.x + p.size, p.y + p.size), project(p.x, p.y + p.size)] });
       continue;
     }
     const h = height(p);
@@ -498,6 +539,17 @@ function inside(pt, polygon) {
   return hit;
 }
 function pick(sx, sy) {
+  if (trapFocus()) {
+    // Nearest trap within a tile and a half, so small targets are easy to hit.
+    const [u, v] = unproject(sx, sy);
+    let best = null, bestDistance = 1.5;
+    for (const { ref } of outlines) {
+      if (ref.kind !== "trap") continue;
+      const d = Math.hypot(ref.x + ref.size / 2 - u, ref.y + ref.size / 2 - v);
+      if (d < bestDistance) { best = ref; bestDistance = d; }
+    }
+    return best;
+  }
   for (let i = outlines.length - 1; i >= 0; i--) if (inside([sx, sy], outlines[i].outline)) return outlines[i].ref;
   return null;
 }
@@ -562,7 +614,12 @@ document.getElementById("z-out").onclick = () => zoomAt(...centre(), 0.8);
 document.getElementById("z-fit").onclick = () => { userMoved = false; fit(); };
 for (const name of Object.keys(view)) {
   const button = document.getElementById("t-" + name);
-  button.onclick = () => { view[name] = !view[name]; button.setAttribute("aria-pressed", String(view[name])); draw(); };
+  button.onclick = () => {
+    view[name] = !view[name];
+    button.setAttribute("aria-pressed", String(view[name]));
+    if (selected && state(selected) === "placed") { selected = null; describe(null); }
+    draw();
+  };
 }
 
 // ---- Panel -------------------------------------------------------------------

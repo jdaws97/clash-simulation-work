@@ -15,6 +15,7 @@ pub mod eval;
 pub mod freewall;
 pub mod generate;
 pub mod guide;
+pub mod moat;
 pub mod novelty;
 pub mod operators;
 pub mod oracle;

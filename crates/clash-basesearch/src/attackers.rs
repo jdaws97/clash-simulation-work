@@ -171,7 +171,11 @@ impl Attackers {
                 clash_plans::armies::put(
                     plan,
                     "strength",
-                    Json::Num(clash_scoring::scoring::skill(skill_bin)),
+                    Json::Num(if self.careless > 0.0 {
+                        1.0
+                    } else {
+                        clash_scoring::scoring::skill(skill_bin)
+                    }),
                 );
                 crate::careless::apply(plan, self.careless, group_seed as u64);
             }

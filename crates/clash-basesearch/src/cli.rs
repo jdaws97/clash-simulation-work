@@ -1346,6 +1346,84 @@ fn pattern_params(block: &Json) -> Result<crate::pattern::PatternParams, String>
     Ok(params)
 }
 
+/// Island-and-moat choices from a family's `moat` block (see `MoatParams`).
+fn moat_params(block: &Json) -> Result<crate::moat::MoatParams, String> {
+    let mut params = crate::moat::MoatParams::default();
+    if let Some(range) = block.get("radius") {
+        params.radius = (range.arr()[0].f64() as i32, range.arr()[1].f64() as i32);
+    }
+    if let Some(value) = block.get("th_offset") {
+        params.th_offset = value.f64() as i32;
+    }
+    if let Some(island) = block.get("island") {
+        params.island = island
+            .obj()
+            .iter()
+            .map(|(key, count)| (key.clone(), count.f64() as usize))
+            .collect();
+    }
+    if let Some(value) = block.get("gap") {
+        params.gap = value.f64() as i32;
+    }
+    if let Some(value) = block.get("fence") {
+        params.fence = value.bool();
+    }
+    if let Some(value) = block.get("perimeter") {
+        params.perimeter = value.bool();
+    }
+    if let Some(value) = block.get("keep_rings") {
+        params.keep_rings = value.f64() as usize;
+    }
+    if let Some(value) = block.get("pillar_step") {
+        params.pillar_step = value.f64() as i32;
+    }
+    if let Some(value) = block.get("layering") {
+        params.layering = value.f64();
+    }
+    if let Some(value) = block.get("fortress") {
+        params.fortress = value.bool();
+    }
+    if let Some(value) = block.get("core_gap") {
+        params.core_gap = value.f64() as i32;
+    }
+    if let Some(value) = block.get("core_cells") {
+        params.core_cells = value.f64() as i32;
+    }
+    if let Some(value) = block.get("fence_layers") {
+        params.fence_layers = value.f64() as usize;
+    }
+    if let Some(value) = block.get("core_first") {
+        params.core_first = value.arr().iter().map(|k| k.str().to_owned()).collect();
+    }
+    if let Some(value) = block.get("traps_in_core") {
+        params.traps_in_core = value.f64();
+    }
+    if let Some(value) = block.get("core_extra") {
+        params.core_extra = value.arr().iter().map(|k| k.str().to_owned()).collect();
+    }
+    if let Some(value) = block.get("core_spread") {
+        params.core_spread = value.f64();
+    }
+    if let Some(value) = block.get("round_core") {
+        params.round_core = value.bool();
+    }
+    if let Some(value) = block.get("lobes") {
+        params.lobes = value.f64();
+    }
+    if let Some(value) = block.get("core_last") {
+        params.core_last = value.arr().iter().map(|k| k.str().to_owned()).collect();
+    }
+    if let Some(value) = block.get("spell_towers") {
+        params.spell_towers = value.arr().iter().map(|k| k.str().to_owned()).collect();
+    }
+    params.ground_stack = block.get("ground_stack").is_some_and(Json::bool);
+    if let Some(value) = block.get("th_gap") {
+        params.th_gap = value.f64() as i32;
+    }
+    params.validate()?;
+    Ok(params)
+}
+
 /// Wall search on one layout with its buildings fixed: `moves` random wall
 /// moves (see wallsearch.rs), each played against the current walls on the
 /// same manifests and kept when its paired gain, less the hole penalty for
@@ -1602,20 +1680,28 @@ fn design_pipeline(
                 Some(block) => Some(pattern_params(block)?),
                 None => None,
             };
+            let moat = match family.get("moat") {
+                Some(block) => Some(moat_params(block)?),
+                None => None,
+            };
             let first = family.get("first_seed").map_or(0, |v| v.f64() as u64);
             let seeds = family.get("seeds").map_or(20, |v| v.f64() as u64);
             let mut kept = 0;
             let mut failed = 0;
             let mut holes = Vec::new();
             for s in first..first + seeds {
-                let proposal = match (&pattern, &freewall) {
-                    (Some(compartments), _) => {
-                        crate::pattern::pattern_with(context, &template, s, compartments)
+                let proposal = if let Some(moat) = &moat {
+                    crate::moat::moat_with(context, &template, s, moat)
+                } else {
+                    match (&pattern, &freewall) {
+                        (Some(compartments), _) => {
+                            crate::pattern::pattern_with(context, &template, s, compartments)
+                        }
+                        (None, Some(free)) => {
+                            crate::freewall::freewall_with(context, &template, s, free)
+                        }
+                        (None, None) => crate::design::design_with(context, &template, s, &params),
                     }
-                    (None, Some(free)) => {
-                        crate::freewall::freewall_with(context, &template, s, free)
-                    }
-                    (None, None) => crate::design::design_with(context, &template, s, &params),
                 };
                 let Ok(proposal) = proposal else {
                     failed += 1;

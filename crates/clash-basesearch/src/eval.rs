@@ -353,7 +353,8 @@ impl Evaluator<'_> {
         )?;
         let (planning, evaluation) = match self.scout {
             ScoutPolicy::Oracle => (0, 2),
-            _ => (6, 1),
+            ScoutPolicy::Random => (0, 1),
+            ScoutPolicy::Visible => (6, 1),
         };
         if run.outcomes.len() != 1
             || run.planning_battles != planning
