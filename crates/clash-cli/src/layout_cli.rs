@@ -60,9 +60,6 @@ pub fn command(args: &[PathBuf], catalog: Arc<Catalog>, catalog_path: &Path) -> 
                 Err("layout rejected; see structured report".to_owned())
             }
         }
-        "proof" if args.len() == 3 => {
-            crate::layout_proof::run(&args[1], &args[2], catalog, &catalog_bytes)
-        }
         _ => Err(usage.to_owned()),
     }
 }

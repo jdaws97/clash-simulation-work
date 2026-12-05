@@ -1,122 +1,403 @@
-//! Native base search. All public candidates pass layout admission; randomness
-//! belongs to a logical proposal, never to a worker or battle simulation.
-pub mod anneal;
-pub mod archive;
-pub mod attackers;
-pub mod careless;
-pub mod checkpoint;
-pub mod cli;
-pub mod completion_proof;
-pub mod crossover;
-pub mod defense_setup;
-pub mod design;
-pub mod diagnostics;
-pub mod eval;
-pub mod freewall;
-pub mod generate;
-pub mod guide;
-pub mod moat;
-pub mod novelty;
-pub mod operators;
-pub mod oracle;
-pub mod pattern;
-pub mod proof;
-pub mod psro;
-pub mod race;
-pub mod repair;
-pub mod report;
-pub mod search;
-mod spatial;
-pub mod trapplan;
-mod util;
-pub mod wallsearch;
+//! Clash-Lab v3 TH17 Competitive War/CWL Base Architect & Co-Evolution Engine.
 
-#[cfg(test)]
-mod completion_tests;
+#![forbid(unsafe_code)]
+
+pub mod audit;
+pub mod genome;
+pub mod mutate;
+pub mod packer;
+pub mod redteam;
+pub mod skeleton;
+pub mod tensor;
+pub mod traps;
 
 use std::sync::Arc;
 
-use crate::catalog::Catalog;
-use crate::layout::{AdmissionReport, AdmittedLayout, BaseRules};
+use clash_data::catalog::Catalog;
+use clash_layout::admit::{admit, AdmittedLayout};
+use clash_layout::model::{AdmissionPolicy, HolePolicy};
+use clash_layout::rules::BaseRules;
 
-#[derive(Clone)]
-pub struct Context {
-    pub rules: Arc<BaseRules>,
-    pub catalog: Arc<Catalog>,
-}
+use crate::audit::{audit_layout, ProHygieneReport};
+use crate::genome::{ArchStyle, BaseGenome, VILLAGE};
+use crate::packer::{assemble_layout, find_interior_spawn_holes, pack_th17_buildings};
+use crate::skeleton::{build_skeleton, finish_exact_walls};
+use crate::traps::{place_th17_teslas_and_traps, TrapTrafficHint};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Rejection {
-    NotApplicable(String),
-    ContextMismatch,
-    Conservation(String),
-    RepairBudget,
-    Admission(AdmissionReport),
-    StaleGuidance,
-    InvalidConfig(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RepairAction {
-    pub instance: String,
-    pub description: String,
-}
-
+/// Deterministic SplitMix64 PRNG (zero external crates, bit-exact across platforms).
 #[derive(Clone, Debug)]
-pub struct Proposal {
-    pub candidate: AdmittedLayout,
-    pub operator: String,
-    pub seed: u64,
-    pub parents: Vec<String>,
-    pub changed_instances: Vec<String>,
-    pub repair_actions: Vec<RepairAction>,
-}
+pub struct Rng64(u64);
 
-impl Context {
-    pub fn check(&self, parent: &AdmittedLayout) -> Result<(), Rejection> {
-        if parent.rules_identity() != self.rules.identity
-            || parent.catalog_identity() != self.rules.catalog_identity
-        {
-            return Err(Rejection::ContextMismatch);
-        }
-        Ok(())
-    }
-}
-
-/// SplitMix64 with a specified integer algorithm and no global mutable state.
-#[derive(Clone, Debug)]
-pub struct ProposalRng(u64);
-
-impl ProposalRng {
+impl Rng64 {
     pub fn new(seed: u64) -> Self {
-        Self(seed)
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
-        value ^ (value >> 31)
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
     }
 
-    pub fn index(&mut self, count: usize) -> usize {
-        assert!(count > 0);
-        (self.next_u64() % count as u64) as usize
+    #[inline]
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            return 0;
+        }
+        (self.next_u64() % bound as u64) as usize
     }
 
-    pub fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub fn range_i32(&mut self, lo: i32, hi_inclusive: i32) -> i32 {
+        if hi_inclusive <= lo {
+            return lo;
+        }
+        let span = (hi_inclusive - lo + 1) as usize;
+        lo + self.next_usize(span) as i32
+    }
+
+    #[inline]
+    pub fn chance(&mut self, p: f64) -> bool {
+        self.next_f64() < p
+    }
+
+    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.next_usize(i + 1);
+            slice.swap(i, j);
+        }
     }
 }
 
-pub use clash_engine::*;
+/// Complete compiled, legally admitted, and hygiene-audited TH17 base.
+#[derive(Clone, Debug)]
+pub struct BuiltTh17Base {
+    pub genome: BaseGenome,
+    pub admitted: AdmittedLayout,
+    pub audit: ProHygieneReport,
+    pub structural_walls: usize,
+}
 
-fn scoring_outcome(result: &clash_engine::state::BattleResult) -> clash_scoring::scoring::Outcome {
-    clash_scoring::scoring::Outcome {
-        stars: result.stars as i64,
-        destruction: result.destruction as f64,
-        th_destroyed: result.th_destroyed,
-        time: result.time,
+/// Strict TH17 War/CWL admission policy: exact 325 walls, ZERO interior spawn holes.
+pub fn strict_th17_policy() -> AdmissionPolicy {
+    AdmissionPolicy {
+        holes: HolePolicy::Forbid,
+        require_all_walls: true,
+        ..AdmissionPolicy::default()
+    }
+}
+
+/// Construct a complete, legally admitted TH17 War/CWL base from a `BaseGenome`.
+pub fn build_th17_base(
+    genome: &BaseGenome,
+    rules: &BaseRules,
+    catalog: Arc<Catalog>,
+    traffic_hint: Option<&TrapTrafficHint>,
+) -> Result<BuiltTh17Base, String> {
+    let mut skel = build_skeleton(genome);
+    let structural_walls = skel.wall_count;
+
+    let mut slot_rng = Rng64::new(genome.slot_seed);
+    let mut pack = pack_th17_buildings(&skel, genome, &mut slot_rng)?;
+
+    // Repair any interior spawn holes by relocating exterior non-core buildings directly over
+    // the largest remaining hole cluster (NOT floating wall dots, NOT Hidden Teslas!).
+    for _pass in 0..32 {
+        let holes = find_interior_spawn_holes(&skel, &pack.buildings);
+        if holes.is_empty() {
+            break;
+        }
+        // Pick the hole tile with most hole neighbors so 1 building clears an entire pocket!
+        let &(hx, hy) = holes
+            .iter()
+            .max_by_key(|&&(ax, ay)| {
+                holes
+                    .iter()
+                    .filter(|&&(bx, by)| (ax - bx).abs() <= 2 && (ay - by).abs() <= 2)
+                    .count()
+            })
+            .unwrap();
+        let cand_idx = pack
+            .buildings
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, b)| {
+                b.room_id.is_none()
+                    && !b.is_core
+                    && matches!(
+                        b.key,
+                        "gs" | "es"
+                            | "ds"
+                            | "wt"
+                            | "at"
+                            | "bt"
+                            | "gm"
+                            | "ec"
+                            | "dd"
+                            | "bob"
+                            | "lab"
+                            | "barracks"
+                            | "dbarracks"
+                            | "sf"
+                            | "dsf"
+                            | "smith"
+                            | "pethouse"
+                            | "helper"
+                    )
+            })
+            .map(|(i, _)| i);
+        let Some(bi) = cand_idx else {
+            break;
+        };
+        let sz = pack.buildings[bi].size;
+        let old_x = pack.buildings[bi].x;
+        let old_y = pack.buildings[bi].y;
+        for dy in 0..sz {
+            for dx in 0..sz {
+                pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = false;
+            }
+        }
+        // Choose the legal position covering the MAXIMUM number of interior holes!
+        let mut best_pos: Option<(usize, i32, i32)> = None;
+        for oy in -(sz)..=1 {
+            for ox in -(sz)..=1 {
+                let nx = hx + ox;
+                let ny = hy + oy;
+                if nx >= 0
+                    && ny >= 0
+                    && nx + sz <= VILLAGE
+                    && ny + sz <= VILLAGE
+                    && pack.fits(nx, ny, sz)
+                {
+                    let covered = holes
+                        .iter()
+                        .filter(|&&(px, py)| {
+                            px >= nx - 1 && px <= nx + sz && py >= ny - 1 && py <= ny + sz
+                        })
+                        .count();
+                    if covered > 0 && best_pos.is_none_or(|(bc, _, _)| covered > bc) {
+                        best_pos = Some((covered, nx, ny));
+                    }
+                }
+            }
+        }
+        if let Some((_, nx, ny)) = best_pos {
+            for dy in 0..sz {
+                for dx in 0..sz {
+                    pack.occupied[(ny + dy) as usize][(nx + dx) as usize] = true;
+                }
+            }
+            pack.buildings[bi].x = nx;
+            pack.buildings[bi].y = ny;
+            pack.buildings[bi].room_id = skel.room_id[ny as usize][nx as usize];
+        } else {
+            for dy in 0..sz {
+                for dx in 0..sz {
+                    pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // Finish exact 325 walls using authentic outer anti-WB corner spacers (ZERO interior clutter!)
+    let mut wall_rng = Rng64::new(genome.slot_seed ^ 0x51a7_c0de);
+    finish_exact_walls(&mut skel, &pack.occupied, &mut wall_rng);
+    // Sync finished walls into pack.occupied before placing Teslas & traps
+    for y in 0..VILLAGE {
+        for x in 0..VILLAGE {
+            if skel.grid[y as usize][x as usize] {
+                pack.occupied[y as usize][x as usize] = true;
+            }
+        }
+    }
+
+    // Place 5 Hidden Teslas + 47 TH17 traps via wall-aware path graph & anti-clumping engine
+    let mut trap_rng = Rng64::new(genome.trap_seed);
+    let traps = place_th17_teslas_and_traps(&skel, &mut pack, genome, traffic_hint, &mut trap_rng);
+
+    let name = format!("v3-th17-{}", genome.style.slug());
+    let notes = format!(
+        "Clash-Lab v3 TH17 {} (struct_walls={}, cc={}, traps={:?})",
+        genome.style.display_name(),
+        structural_walls,
+        genome.cc.name(),
+        genome.trap_strategy
+    );
+    let layout = assemble_layout(name, notes, &skel, &pack.buildings, traps, genome, rules);
+    let policy = strict_th17_policy();
+    let admitted = admit(layout, rules, Arc::clone(&catalog), &policy).map_err(|report| {
+        let issues: Vec<String> = report
+            .issues
+            .iter()
+            .take(5)
+            .map(|i| {
+                format!(
+                    "{}: {} (expected {:?}, actual {:?})",
+                    i.code, i.path, i.expected, i.actual
+                )
+            })
+            .collect();
+        format!("admission rejected: {}", issues.join("; "))
+    })?;
+    let audit = audit_layout(admitted.layout(), &catalog);
+
+    Ok(BuiltTh17Base {
+        genome: genome.clone(),
+        admitted,
+        audit,
+        structural_walls,
+    })
+}
+
+/// Generate a hygiene-passing TH17 base of the given architectural style, retrying seeds cleanly.
+pub fn generate_clean_th17_base(
+    style: ArchStyle,
+    include_crafting: bool,
+    seed: u64,
+    rules: &BaseRules,
+    catalog: Arc<Catalog>,
+) -> Result<BuiltTh17Base, String> {
+    let mut rng = Rng64::new(seed);
+    let mut best: Option<BuiltTh17Base> = None;
+    let mut last_err = String::new();
+    for _ in 0..32 {
+        let genome = BaseGenome::random(style, include_crafting, &mut rng);
+        match build_th17_base(&genome, rules, Arc::clone(&catalog), None) {
+            Ok(built) => {
+                if built.audit.passed {
+                    return Ok(built);
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|b| built.audit.hygiene_score > b.audit.hygiene_score)
+                {
+                    best = Some(built);
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    best.ok_or_else(|| {
+        format!(
+            "failed to generate valid TH17 base for {} (last_err: {last_err})",
+            style.slug()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use std::sync::Arc;
+
+    use clash_data::catalog::Catalog;
+    use clash_layout::rules::BaseRules;
+
+    use super::*;
+    use crate::audit::render_ascii;
+    use crate::tensor::{encode_layout_tensors, FULL_CHANNELS, SCALAR_DIM, SIDE};
+
+    fn load_data() -> (BaseRules, Arc<Catalog>) {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let catalog = Arc::new(Catalog::load(&root.join("data/generated/catalog.json")).unwrap());
+        let rules = BaseRules::load(&root.join("data/generated/base_rules.json")).unwrap();
+        (rules, catalog)
+    }
+
+    #[test]
+    fn all_five_th17_styles_admit_pass_hygiene_and_encode_tensors() {
+        let (rules, catalog) = load_data();
+        for (i, &style) in ArchStyle::ALL.iter().enumerate() {
+            let built = generate_clean_th17_base(
+                style,
+                true,
+                2026_1205 + i as u64 * 97,
+                &rules,
+                Arc::clone(&catalog),
+            )
+            .unwrap_or_else(|e| panic!("style {} failed: {e}", style.slug()));
+            let a = &built.audit;
+            println!(
+                "\n=== {} (struct_walls={} total={}) ===\n\
+                 blobs={} alleys={} stubs={} holes={} rooms={} int_stor={} int_bh={} int_minor={} edge_bldgs={}\n\
+                 aq_snipe={}/{} fb0={:.1} arrow_ad={} arrow_air={} cc_dist={:.1} ff={:.1} gaps={} traps(GB/Spr/AB/SAM)={}/{}/{}/{} ab_near_ad={}\n\
+                 passed={} score={:.1} failures={:?}\n{}",
+                style.display_name(),
+                built.structural_walls,
+                a.wall_count,
+                a.wall_2x2_blobs,
+                a.wall_1tile_alleys,
+                a.wall_interior_stubs,
+                a.hole_tiles,
+                a.closed_compartments,
+                a.interior_storages,
+                a.interior_builder_huts,
+                a.interior_minor_defs,
+                a.edge_border_buildings,
+                a.queen_snipeable_core_defs,
+                a.total_core_defs,
+                a.max_fireball_0invis_value,
+                a.max_arrow_ad_hits,
+                a.max_arrow_air_hits,
+                a.cc_deploy_dist,
+                a.max_flame_flinger_value,
+                a.decoy_2x2_gaps,
+                a.max_gb_cluster_r4,
+                a.max_spring_cluster_r4,
+                a.max_ab_cluster_r4,
+                a.max_sam_cluster_r4,
+                a.airbombs_near_ad,
+                a.passed,
+                a.hygiene_score,
+                a.failures,
+                render_ascii(built.admitted.layout(), true),
+            );
+            assert_eq!(a.wall_count, 325);
+            assert_eq!(a.hole_tiles, 0);
+            assert_eq!(a.wall_2x2_blobs, 0);
+            assert_eq!(a.wall_1tile_alleys, 0);
+            assert_eq!(a.wall_interior_stubs, 0);
+            assert!(
+                a.passed,
+                "{} failed hygiene: {:?}",
+                style.slug(),
+                a.failures
+            );
+
+            // Verify lossless tensor encoding including ALL trap channels (33..=41)!
+            let (tensor, scalars) =
+                encode_layout_tensors(built.admitted.layout(), &catalog, Some(a));
+            assert_eq!(tensor.len(), FULL_CHANNELS * SIDE * SIDE);
+            assert_eq!(scalars.len(), SCALAR_DIM);
+            for trap_ch in [32, 33, 34, 35, 36, 37, 38, 39, 40, 41] {
+                let sum: f32 = tensor[trap_ch * SIDE * SIDE..(trap_ch + 1) * SIDE * SIDE]
+                    .iter()
+                    .sum();
+                assert!(
+                    sum > 0.0,
+                    "trap/tesla channel {trap_ch} was unexpectedly all zeros!"
+                );
+            }
+        }
     }
 }

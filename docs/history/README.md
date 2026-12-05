@@ -1,9 +1,57 @@
 # Historical records
 
-These records preserve dated research, model decisions, hypotheses and
-regression receipts. Status claims, Python commands and paths to deleted
-systems are historical. Use the [current index](../README.md) for active workflows.
-No archived synthetic result is real-game calibration.
+These records preserve dated research, model decisions, retired-subsystem
+findings, hypotheses, and migration/regression receipts. Status claims, legacy
+commands, and paths to retired subsystems are historical. Use the
+[current index](../README.md) for active workflows. No archived synthetic result
+is real-game calibration.
+
+Start here for a consolidated summary of retired subsystems and prior TH16/TH17
+experiments: **[PRIOR_EXPERIMENTS.md](PRIOR_EXPERIMENTS.md)**.
+
+## Retired subsystems & experiment logs
+
+| Historical record | Scope |
+| --- | --- |
+| [PRIOR_EXPERIMENTS.md](PRIOR_EXPERIMENTS.md) | Consolidated summary of retired subsystems (`vision/`, `clash-vidmine`, `digitize/`, `clash-playbook-tools`, `clash-fidelity`) and prior TH16/TH17 base-search lessons |
+| [VISION_PLAN.md](VISION_PLAN.md) | Burn 0.22.1 CenterNet detector (`det-v3`) and 18-attack WRFPgMQfRmI reconstruction study |
+| [ACTION_RECORDS.md](ACTION_RECORDS.md) | VA2 partial action-record pilot on `WRFPgMQfRmI` |
+| [ACTION_TIMELINES.md](ACTION_TIMELINES.md) | VA1 Patman action timelines from saved observations (230 attacks) |
+| [VIDEO_TEMPO.md](VIDEO_TEMPO.md) | Video attack tempo benchmark (324 video attacks vs simulator deployment tempo) |
+| [VIDEO_SHOTLIST.md](VIDEO_SHOTLIST.md) | Video observation collection specification |
+| [BUILDER_SCREENSHOTS.md](BUILDER_SCREENSHOTS.md) | Screenshot transcription/acquisition checklist |
+| [FIDELITY_RESULTS.md](FIDELITY_RESULTS.md) | Dated native fidelity results (WRFPgMQfRmI planner, HA1/HA2, MF r8/r9/r10, 22-defense CV) |
+| [FIDELITY_RUST.md](FIDELITY_RUST.md) | Native observation replay, fitting, CV and archival ancestry workflow |
+| [FIDELITY_RF1.md](FIDELITY_RF1.md) | Native fidelity measurements (RF1) |
+| [BASE_PROOF.md](BASE_PROOF.md) | TH16 base-scoring proofs, generator bottleneck, pro-base seeds and side-sweep experiments |
+| [BASE_SEARCH_RUST_DESIGN.md](BASE_SEARCH_RUST_DESIGN.md) | Pre-implementation M3–M6 native base-search design spec |
+| [FIELD_PROFILING.md](FIELD_PROFILING.md) | Dated path-field performance measurements (`BASELAB_PROFILE_FIELDS=1`) |
+| [PROBE_CARDS.md](PROBE_CARDS.md) | Controlled friendly-challenge measurement hypotheses |
+| [PLAYBOOK_PIPELINE.md](PLAYBOOK_PIPELINE.md) | Retired transcript harvesting and citation-verification pipeline |
+| [playbook-extraction.md](playbook-extraction.md) | Provider-independent playbook extraction prompt brief |
+| [playbook-consolidation.md](playbook-consolidation.md) | Provider-independent playbook consolidation prompt brief |
+| [playbook-completion.md](playbook-completion.md) | Provider-independent playbook completion prompt brief |
+
+## Completed milestones, audits & migration receipts
+
+| Historical record | Scope |
+| --- | --- |
+| [RESTRUCTURE_LOG.md](RESTRUCTURE_LOG.md) | Workspace migration inventory (G1/G2/G5a), frozen hashes and acceptance evidence |
+| [RESTRUCTURE_PLAN.md](RESTRUCTURE_PLAN.md) | Completed G1–G5a restructure integration plan |
+| [CLEANUP_G4.md](CLEANUP_G4.md) | Completed 2026-10-25 Python-deletion inventory and disposition log |
+| [TOOL_PLAN.md](TOOL_PLAN.md) | Superseded 2026-10-27 video-first tool plan (`Track V`) |
+| [ROADMAP.md](ROADMAP.md) | Superseded 2026-10-25 toolchain/porting roadmap |
+| [audit-ledger.md](audit-ledger.md) | Oct 2026 source-finding audit ledger |
+| [H1_FIXES.md](H1_FIXES.md) | Oct 25 bug-hunt fix receipt |
+| [RM1_EVIDENCE.md](RM1_EVIDENCE.md) | RM1 synthetic mechanics evidence receipt |
+| [PB1A.md](PB1A.md) | Playbook compiler correction receipt |
+| [PB1B.md](PB1B.md) | Playbook recipe/cohort correction receipt |
+| [MOVES.md](MOVES.md) | M1 cited move registry receipt (754 occurrences) |
+| [MOVE_LIBRARY_DESIGN.md](MOVE_LIBRARY_DESIGN.md) | Pre-implementation move library design |
+| [SIMULATION_METHODS_RESEARCH.md](SIMULATION_METHODS_RESEARCH.md) | Sourced numerical-method and simulation literature review |
+| [evidence/](evidence/) | Four historical Oct 2026 numerical/synthetic verification JSON summaries (`duke-contact-summary.json`, `duke-half-step-comparison.json`, `full-village-contact-summary.json`, `publication-numerical-verification.json`) |
+
+## Earlier research & legacy checkpoints
 
 | Historical record | Scope |
 | --- | --- |
@@ -12,7 +60,6 @@ No archived synthetic result is real-game calibration.
 | [BASE_SEARCH_M2.md](BASE_SEARCH_M2.md) | Rust base search M2: proposals |
 | [BUG_LEDGER.md](BUG_LEDGER.md) | Simulation bug ledger |
 | [ENGINE_V2.md](ENGINE_V2.md) | Engine v2: how the simulator works and how far to trust it |
-| [FIDELITY_RF1.md](FIDELITY_RF1.md) | Native fidelity measurements (RF1) |
 | [GAP_ANALYSIS.md](GAP_ANALYSIS.md) | Gap analysis (2026-10-22; Rust status refreshed 2026-10-25) |
 | [GOAL.md](GOAL.md) | Goal (phase 2, set 2026-10-15 evening): the best base-design engine, the best bases and the best attacks |
 | [NEW_STRATEGIES.md](NEW_STRATEGIES.md) | New attack strategies (reasoned from mechanics, tested in the sim) |

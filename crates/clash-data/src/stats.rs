@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fmt::Write;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::fast_hash::FastMap as HashMap;
 use crate::json::Json;
@@ -57,20 +57,130 @@ struct CachedRow {
     numeric: Vec<(String, Option<f64>)>,
 }
 
+#[inline]
+fn eq_lower(lower_haystack: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        lower_haystack.len() == needle.len()
+            && lower_haystack
+                .bytes()
+                .zip(needle.bytes())
+                .all(|(h, n)| h == n.to_ascii_lowercase())
+    } else {
+        lower_haystack == needle.to_lowercase()
+    }
+}
+
+#[inline]
+fn contains_lower(lower_haystack: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        let n = needle.as_bytes();
+        let h = lower_haystack.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0].to_ascii_lowercase();
+        for i in 0..=h.len() - n.len() {
+            if h[i] == first
+                && h[i + 1..i + n.len()]
+                    .iter()
+                    .zip(&n[1..])
+                    .all(|(&hb, &nb)| hb == nb.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        lower_haystack.contains(&needle.to_lowercase())
+    }
+}
+
+fn build_cached_row(entry: &Json) -> CachedRow {
+    let mut merged: Row = entry
+        .obj()
+        .iter()
+        .filter(|(key, _)| key != "wiki")
+        .cloned()
+        .collect();
+    let wiki = entry.get("wiki").map(Json::obj).unwrap_or(&[]);
+    for (key, value) in wiki {
+        set(&mut merged, key.clone(), value.clone());
+    }
+    let text = lower(&merged);
+    let mut numeric = text.clone();
+    // stats.py:192-210: only get(), never text() or row(), uses these aliases.
+    for (alias, columns) in [
+        ("hitpoints", &["hitpoints"][..]),
+        (
+            "dps",
+            &[
+                "damage per second",
+                "damage per second*",
+                "base damage per second",
+            ][..],
+        ),
+    ] {
+        if let Some(game) = entry.get(alias).filter(|value| num(value, None).is_some()) {
+            set(&mut numeric, alias.to_owned(), game.clone());
+            continue;
+        }
+        let mut found = None;
+        for column in columns {
+            for (key, value) in wiki {
+                if eq_lower(column, key) && num(value, None).is_some() {
+                    found = Some(value.clone());
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(value) = found {
+            set(&mut numeric, alias.to_owned(), value);
+        }
+    }
+    CachedRow {
+        merged: Arc::new(merged),
+        text,
+        numeric: numeric
+            .into_iter()
+            .map(|(key, value)| (key, num(&value, None)))
+            .collect(),
+    }
+}
+
 pub struct Stats {
     pub registry: Json,
-    cache: RwLock<HashMap<String, HashMap<Level, CachedRow>>>,
+    cache: HashMap<String, HashMap<Level, CachedRow>>,
 }
 
 impl Stats {
     pub fn new(registry: Json) -> Self {
         // The current catalog has a dagger in "Laboratory Level Cap †".
         // Unicode lowercasing preserves it; do not assume ASCII column names.
-        registry.obj();
-        Self {
-            registry,
-            cache: RwLock::new(HashMap::default()),
+        let mut cache: HashMap<String, HashMap<Level, CachedRow>> = HashMap::default();
+        for (name, record) in registry.obj() {
+            let Some(Json::Arr(levels)) = record.get("levels") else {
+                continue;
+            };
+            let mut by_level: HashMap<Level, CachedRow> = HashMap::default();
+            for entry in levels {
+                let level = match entry.get("level") {
+                    Some(Json::Num(b)) if b.fract() == 0.0 => Level::Int(*b as i64),
+                    Some(Json::Str(s)) => Level::Text(s.clone()),
+                    _ => continue,
+                };
+                by_level
+                    .entry(level)
+                    .or_insert_with(|| build_cached_row(entry));
+            }
+            cache.insert(name.clone(), by_level);
         }
+        Self { registry, cache }
     }
 
     pub fn record(&self, name: &str) -> &Json {
@@ -85,99 +195,18 @@ impl Stats {
             .unwrap_or_else(|| panic!("catalog.registry[{name:?}].attrs: missing field"))
     }
 
-    fn entry(&self, name: &str, level: &Level) -> &Json {
-        self.record(name)
-            .at("levels")
-            .arr()
-            .iter()
-            .find(|entry| {
-                entry
-                    .get("level")
-                    .is_some_and(|value| match (level, value) {
-                        (Level::Int(a), Json::Num(b)) => *a as f64 == *b,
-                        (Level::Text(a), Json::Str(b)) => a == b,
-                        _ => false,
-                    })
-            })
+    fn cached_row(&self, name: &str, level: &Level) -> &CachedRow {
+        let levels = self.cache.get(name).unwrap_or_else(|| {
+            let _ = self.record(name);
+            panic!("catalog.registry[{name:?}].levels: no level {level}")
+        });
+        levels
+            .get(level)
             .unwrap_or_else(|| panic!("catalog.registry[{name:?}].levels: no level {level}"))
     }
 
-    fn ensure_row(&self, name: &str, level: &Level) {
-        if self
-            .cache
-            .read()
-            .expect("stats cache lock")
-            .get(name)
-            .is_some_and(|levels| levels.contains_key(level))
-        {
-            return;
-        }
-        let entry = self.entry(name, level);
-        let mut merged: Row = entry
-            .obj()
-            .iter()
-            .filter(|(key, _)| key != "wiki")
-            .cloned()
-            .collect();
-        let wiki = entry.get("wiki").map(Json::obj).unwrap_or(&[]);
-        for (key, value) in wiki {
-            set(&mut merged, key.clone(), value.clone());
-        }
-        let text = lower(&merged);
-        let mut numeric = text.clone();
-        // stats.py:192-210: only get(), never text() or row(), uses these aliases.
-        for (alias, columns) in [
-            ("hitpoints", &["hitpoints"][..]),
-            (
-                "dps",
-                &[
-                    "damage per second",
-                    "damage per second*",
-                    "base damage per second",
-                ][..],
-            ),
-        ] {
-            if let Some(game) = entry.get(alias).filter(|value| num(value, None).is_some()) {
-                set(&mut numeric, alias.to_owned(), game.clone());
-                continue;
-            }
-            let mut found = None;
-            for column in columns {
-                for (key, value) in wiki {
-                    if key.to_lowercase() == *column && num(value, None).is_some() {
-                        found = Some(value.clone());
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            if let Some(value) = found {
-                set(&mut numeric, alias.to_owned(), value);
-            }
-        }
-        self.cache
-            .write()
-            .expect("stats cache lock")
-            .entry(name.to_owned())
-            .or_default()
-            .insert(
-                level.clone(),
-                CachedRow {
-                    merged: Arc::new(merged),
-                    text,
-                    numeric: numeric
-                        .into_iter()
-                        .map(|(key, value)| (key, num(&value, None)))
-                        .collect(),
-                },
-            );
-    }
-
     pub fn row(&self, name: &str, level: &Level) -> Arc<Row> {
-        self.ensure_row(name, level);
-        Arc::clone(&self.cache.read().expect("stats cache lock")[name][level].merged)
+        Arc::clone(&self.cached_row(name, level).merged)
     }
 
     pub fn get(
@@ -187,23 +216,38 @@ impl Stats {
         keys: &[&str],
         default: Option<f64>,
     ) -> Option<f64> {
-        self.ensure_row(name, level);
-        let cache = self.cache.read().expect("stats cache lock");
-        let row = &cache[name][level].numeric;
+        let row = &self.cached_row(name, level).numeric;
         for key in keys {
             if let Some(fragment) = key.strip_prefix('~') {
-                let fragment = fragment.to_lowercase();
-                for (key, value) in row {
-                    if key.contains(&fragment) {
+                for (name, value) in row {
+                    if contains_lower(name, fragment) {
                         if let Some(number) = value {
                             return Some(*number);
                         }
                     }
                 }
-            } else {
-                let key = key.to_lowercase();
-                if let Some((_, Some(number))) = row.iter().find(|(name, _)| *name == key) {
-                    return Some(*number);
+            } else if let Some((_, Some(number))) = row.iter().find(|(name, _)| eq_lower(name, key))
+            {
+                return Some(*number);
+            }
+        }
+        default
+    }
+
+    pub fn get_fragments(
+        &self,
+        name: &str,
+        level: &Level,
+        fragments: &[&str],
+        default: Option<f64>,
+    ) -> Option<f64> {
+        let row = &self.cached_row(name, level).numeric;
+        for fragment in fragments {
+            for (name, value) in row {
+                if contains_lower(name, fragment) {
+                    if let Some(number) = value {
+                        return Some(*number);
+                    }
                 }
             }
         }
@@ -217,12 +261,9 @@ impl Stats {
         keys: &[&str],
         default: Option<Json>,
     ) -> Option<Json> {
-        self.ensure_row(name, level);
-        let cache = self.cache.read().expect("stats cache lock");
-        let row = &cache[name][level].text;
+        let row = &self.cached_row(name, level).text;
         for key in keys {
-            let key = key.to_lowercase();
-            if let Some((_, value)) = row.iter().find(|(name, _)| *name == key) {
+            if let Some((_, value)) = row.iter().find(|(name, _)| eq_lower(name, key)) {
                 return Some(value.clone());
             }
         }

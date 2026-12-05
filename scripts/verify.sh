@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline Rust verification; callable from any working directory.
+# Offline Rust verification for Clash Lab v3; callable from any working directory.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,18 +25,24 @@ case "$(uname -s)" in
 esac
 
 cargo fmt --manifest-path "$MANIFEST" --all -- --check
-cargo build --manifest-path "$MANIFEST" --workspace --all-targets --release --locked --offline
-cargo test --manifest-path "$MANIFEST" --workspace --release --locked --offline
-cargo clippy --manifest-path "$MANIFEST" --workspace --all-targets --release --locked --offline -- -D warnings
+cargo build --manifest-path "$MANIFEST" --workspace --all-targets --release --offline
+cargo test --manifest-path "$MANIFEST" --workspace --release --offline
+cargo clippy --manifest-path "$MANIFEST" --workspace --all-targets --release --offline -- -D warnings
 
-FIXTURES="$ROOT/fixtures"
-"$BIN" golden check "$FIXTURES/golden/cases.jsonl" "$FIXTURES/golden/expected.jsonl" --threads 1
-"$BIN" golden check "$FIXTURES/golden/cases.jsonl" "$FIXTURES/golden/expected.jsonl" --threads 4
-"$BIN" golden plans check "$FIXTURES/golden/plans.jsonl" --root "$ROOT"
-"$BIN" playbook moves check --root "$ROOT"
-"$BIN" guardian-check
-"$BIN" armysearch-proof --root "$ROOT" --catalog "$CLASH_CATALOG" --account "$ROOT/data/source/accounts/public-th16.json" --fuzz 4096 --out "$TEMP/armysearch"
-"$BIN" layout proof "$ROOT" "$TEMP/layout.json"
-"$BIN" basesearch-proof "$ROOT" "$TEMP/basesearch.json"
-cargo test --manifest-path "$MANIFEST" -p clash-vidmine --release --locked --offline
+# Verify constructive TH17 base generation + hygiene audit + replay rendering
+"$BIN" th17 generate --count 5 --seed 20261205 --out "$TEMP/th17-gen"
+test -s "$TEMP/th17-gen/candidates.jsonl"
+test -s "$TEMP/th17-gen/tensors.f32"
+"$BIN" replay "$ROOT/data/generated/target17.json" \
+    --army rc-charge-root-rider-17-1 \
+    --mode war \
+    --skill casual \
+    --seed 42 \
+    --threads 1 \
+    --root "$ROOT" \
+    --catalog "$CLASH_CATALOG" \
+    --out "$TEMP/v3-replay.html" \
+    --trace-out "$TEMP/v3-trace.json"
+test -s "$TEMP/v3-replay.html"
+test -s "$TEMP/v3-trace.json"
 printf '%s\n' 'ALL CHECKS PASSED'

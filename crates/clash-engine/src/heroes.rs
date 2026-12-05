@@ -44,6 +44,15 @@ pub struct Kit {
     pub vamp: f64,
     pub frozen_arrow: Option<(f64, f64)>,
     pub mono_arrow: Option<[f64; 3]>,
+    pub life_gem_pct: f64,
+    pub life_gem_cap: f64,
+    pub rage_gem: f64,
+    pub has_dark_crown: bool,
+    pub crown_buffs: [f64; 3],
+    pub electro_boots_dmg: f64,
+    pub snake_cap: i64,
+    pub snake_level: i64,
+    pub revenge_range: f64,
 }
 
 impl Kit {
@@ -70,6 +79,99 @@ impl Kit {
             vamp: 0.0,
             frozen_arrow: None,
             mono_arrow: None,
+            life_gem_pct: 0.0,
+            life_gem_cap: 0.0,
+            rage_gem: 0.0,
+            has_dark_crown: false,
+            crown_buffs: [0.0; 3],
+            electro_boots_dmg: 0.0,
+            snake_cap: 54,
+            snake_level: 10,
+            revenge_range: 0.0,
+        }
+    }
+
+    pub fn populate_cache(&mut self, catalog: &crate::catalog::Catalog) {
+        self.life_gem_pct = 0.0;
+        self.life_gem_cap = 0.0;
+        self.rage_gem = 0.0;
+        self.has_dark_crown = false;
+        self.crown_buffs = [0.0; 3];
+        self.electro_boots_dmg = 0.0;
+        self.snake_cap = 54;
+        self.snake_level = 10;
+        self.revenge_range = 0.0;
+        if self.has("Electro Boots") {
+            let lv = self.lv("Electro Boots").clone();
+            self.electro_boots_dmg = catalog
+                .stats
+                .get_fragments("Electro Boots", &lv, &["aura damage per hit"], Some(0.0))
+                .expect("numeric default");
+        }
+        if self.has("Snake Bracelet") {
+            let lv = self.lv("Snake Bracelet").clone();
+            self.snake_cap = catalog
+                .stats
+                .get_fragments("Snake Bracelet", &lv, &["max summoned snakes"], Some(54.0))
+                .expect("numeric default") as i64;
+            self.snake_level = catalog
+                .stats
+                .get_fragments("Snake Bracelet", &lv, &["snake level"], Some(10.0))
+                .expect("numeric default") as i64;
+        }
+        if self.has("Revenge Deck") {
+            let lv = self.lv("Revenge Deck").clone();
+            self.revenge_range = catalog
+                .resolved
+                .at("revenge_ranges")
+                .at(&lv.to_string())
+                .f64();
+        }
+        if self.has("Life Gem") {
+            let lv = self.lv("Life Gem").clone();
+            self.life_gem_pct = catalog
+                .stats
+                .get_fragments("Life Gem", &lv, &["% hp increase"], Some(0.0))
+                .expect("numeric default")
+                / 100.0;
+            self.life_gem_cap = catalog
+                .stats
+                .get_fragments("Life Gem", &lv, &["max hp increase"], Some(0.0))
+                .expect("numeric default");
+        }
+        if self.has("Rage Gem") {
+            let lv = self.lv("Rage Gem").clone();
+            self.rage_gem = catalog
+                .stats
+                .get_fragments("Rage Gem", &lv, &["% damage increase"], Some(0.0))
+                .expect("numeric default")
+                / 100.0;
+        }
+        if self.has("Dark Crown") {
+            let lv = self.lv("Dark Crown").clone();
+            self.has_dark_crown = true;
+            self.crown_buffs = [
+                catalog
+                    .stats
+                    .get_fragments("Dark Crown", &lv, &["first health & damage increase"], None)
+                    .expect("Dark Crown stage buff")
+                    / 100.0,
+                catalog
+                    .stats
+                    .get_fragments(
+                        "Dark Crown",
+                        &lv,
+                        &["second health & damage increase"],
+                        None,
+                    )
+                    .expect("Dark Crown stage buff")
+                    / 100.0,
+                catalog
+                    .stats
+                    .get_fragments("Dark Crown", &lv, &["max health increase"], None)
+                    .expect("Dark Crown stage buff")
+                    / 100.0,
+            ];
         }
     }
 
@@ -99,15 +201,10 @@ pub struct Dash {
 
 // heroes.py:28-30.
 pub fn col(battle: &Battle, name: &str, level: &Level, fragments: &[&str], default: f64) -> f64 {
-    let keys: Vec<_> = fragments
-        .iter()
-        .map(|fragment| format!("~{fragment}"))
-        .collect();
-    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     battle
         .catalog
         .stats
-        .get(name, level, &keys, Some(default))
+        .get_fragments(name, level, fragments, Some(default))
         .expect("numeric default")
 }
 
@@ -192,6 +289,11 @@ fn equipment_ability_level(level: &Level) -> Level {
 pub fn default_loadout(battle: &Battle, hero: &str) -> Option<HeroLoadout> {
     if let Some(loadouts) = battle.catalog.setup.get("default_loadouts") {
         let loadout = loadouts.get(hero)?;
+        let pet = match (hero, loadout.at("pet").opt_str()) {
+            ("Royal Champion", Some("L.A.S.S.I")) => Some("Spirit Fox".to_owned()),
+            ("Barbarian King", Some("Spirit Fox")) => Some("Frosty".to_owned()),
+            (_, other) => other.map(str::to_owned),
+        };
         return Some(HeroLoadout {
             hero: loadout.at("hero").str().to_owned(),
             equipment: loadout
@@ -200,15 +302,15 @@ pub fn default_loadout(battle: &Battle, hero: &str) -> Option<HeroLoadout> {
                 .iter()
                 .map(|v| v.str().to_owned())
                 .collect(),
-            pet: loadout.at("pet").opt_str().map(str::to_owned),
+            pet,
         });
     }
     // Compatibility with catalogs exported before setup tables were added.
     let (equipment, pet) = match hero {
         "Archer Queen" => (["Giant Arrow", "Action Figure"], "Unicorn"),
-        "Barbarian King" => (["Spiky Ball", "Earthquake Boots"], "Spirit Fox"),
+        "Barbarian King" => (["Spiky Ball", "Earthquake Boots"], "Frosty"),
         "Grand Warden" => (["Eternal Tome", "Rage Gem"], "Electro Owl"),
-        "Royal Champion" => (["Rocket Spear", "Electro Boots"], "L.A.S.S.I"),
+        "Royal Champion" => (["Rocket Spear", "Electro Boots"], "Spirit Fox"),
         "Minion Prince" => (["Dark Orb", "Meteor Staff"], "Angry Jelly"),
         "Dragon Duke" => (["Rocket Backpack", "Fire Heart"], "Phoenix"),
         _ => return None,
@@ -325,11 +427,7 @@ pub fn equip(battle: &mut Battle, hero: UnitRef) {
             && battle.catalog.stats.max_level(pet, th).is_none()
     }) {
         // heroes.py:176-215: reserve explicit assignments and live replacements.
-        let loadouts: &[(String, HeroLoadout)] = match &battle.plan {
-            Plan::Attack(plan) => &plan.loadouts,
-            Plan::Playbook(plan) => &plan.attack.loadouts,
-            Plan::Stage { loadouts, .. } => loadouts,
-        };
+        let loadouts = battle.plan.loadouts_slice();
         let mut assigned: Vec<String> = loadouts
             .iter()
             .filter(|(_, other)| other.hero != name)
@@ -566,6 +664,11 @@ pub fn equip(battle: &mut Battle, hero: UnitRef) {
                 0.0,
             );
     }
+    kit.populate_cache(&battle.catalog);
+    if kit.has_dark_crown {
+        battle.has_crown = true;
+        battle.any_active_aura = true;
+    }
     let tracks_summons = [
         "Action Figure",
         "Magic Mirror",
@@ -760,7 +863,9 @@ fn spawn_pet(battle: &mut Battle, hero: UnitRef, kit: &mut Kit) {
         extra: UnitExtra::default(),
         damage_dealt: 0.0,
         in_pool: true,
+        cache: UnitCache::default(),
     };
+    pet.populate_cache(&battle.catalog);
     if name == "Angry Jelly" {
         pet.range = 5.0;
         let owner = battle.unit(hero);
@@ -814,6 +919,7 @@ fn spawn_pet(battle: &mut Battle, hero: UnitRef, kit: &mut Kit) {
     battle.register_unit(pet.id, Team::Atk, battle.attackers.len());
     battle.attackers.push(pet);
     battle.attacker_order.push(reference);
+    battle.buckets_dirty = true;
     new_member(battle, reference);
     kit.pet_unit = Some(reference);
     battle.unit_mut(hero).pet = Some(reference);
@@ -832,6 +938,9 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
         unit.invuln_until = 0.0;
         unit.alive = false;
         unit.hp = 0.0;
+        if hero.team == Team::Atk {
+            battle.buckets_dirty = true;
+        }
         spells::maybe_revive(battle, hero);
         let name = battle.unit(hero).name.clone();
         battle.log_event(vec![
@@ -906,13 +1015,7 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
     if kit.has("Electro Boots") {
         let due = battle.unit(hero).extra.boots_next.unwrap_or(t);
         if t >= due || units::isclose(t, due) {
-            let damage = col(
-                battle,
-                "Electro Boots",
-                kit.lv("Electro Boots"),
-                &["aura damage per hit"],
-                0.0,
-            );
+            let damage = kit.electro_boots_dmg;
             let unit = battle.unit(hero);
             let (x, y) = (unit.x, unit.y);
             blast(battle, x, y, 4.5, damage, None, 0.25, false);
@@ -942,15 +1045,8 @@ pub fn on_damaged(
     let kit = battle.unit(hero).kit.as_ref().expect("hero kit");
     if kit.has("Snake Bracelet") {
         // heroes.py:398-408: every 300 damage, up to the lifetime summon cap.
-        let level = kit.lv("Snake Bracelet");
-        let cap = col(
-            battle,
-            "Snake Bracelet",
-            level,
-            &["max summoned snakes"],
-            54.0,
-        ) as i64;
-        let snake_level = col(battle, "Snake Bracelet", level, &["snake level"], 10.0) as i64;
+        let cap = kit.snake_cap;
+        let snake_level = kit.snake_level;
         let unit = battle.unit(hero);
         let mut accumulated = unit.extra.snake_dmg + amount;
         let mut made = unit.extra.snakes;
@@ -997,13 +1093,8 @@ pub fn on_damaged(
     }
     let (x, y) = battle.entity_position(source);
     let unit = battle.unit(hero);
-    let counter_range = battle
-        .catalog
-        .resolved
-        .at("revenge_ranges")
-        .at(&kit.lv("Revenge Deck").to_string())
-        .f64();
-    if dist(x, y, unit.x, unit.y) > counter_range {
+    let counter_range = kit.revenge_range;
+    if !crate::geom::within(x, y, unit.x, unit.y, counter_range) {
         return;
     }
     let due = unit
@@ -1282,6 +1373,12 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
         "Lavaloon Puppet" => 3,
         _ => 2,
     });
+    if battle.replay.is_some() {
+        let u = battle.unit(hero);
+        let (hx, hy) = (u.x, u.y);
+        let label = format!("{} ({})", u.name, equipment.join(" + "));
+        battle.record_replay_event("ability", hx, hy, label);
+    }
     for name in equipment {
         let level = battle
             .unit(hero)
@@ -1548,6 +1645,12 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
                 let duration = game_float(ability, "DeactivateAfterTime") / 1000.0;
                 battle.unit_mut(hero).extra.tome_until = t + duration;
                 battle.unit_mut(hero).extra.paused_timers.tome_until = true;
+                if battle.telemetry.is_some() {
+                    let destruction = battle.raw_destruction();
+                    if let Some(tel) = &mut battle.telemetry {
+                        tel.on_tome_cast(t, duration, destruction);
+                    }
+                }
                 moving_auras(battle, hero, None);
             }
             // heroes.py:719-721.
@@ -1573,7 +1676,10 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
                         closest = distance;
                     }
                 }
-                let (x, y) = best.map_or((0.0, 0.0), |target| battle.entity_position(target));
+                let Some(target) = best else {
+                    continue;
+                };
+                let (x, y) = battle.entity_position(target);
                 let mut pending = Pending::new(
                     t + 1.5,
                     x,
@@ -2425,9 +2531,13 @@ pub fn start_dash(battle: &mut Battle, hero: UnitRef, damage: f64) {
     unit.extra.facing = (dx, dy);
     unit.dash = Some(dash);
     if let Some(pet) = pet {
+        let pet_team = pet.team;
         let pet = battle.unit_mut(pet);
         pet.extra.suspended = true;
         pet.in_pool = false;
+        if pet_team == Team::Atk {
+            battle.buckets_dirty = true;
+        }
     }
 }
 
@@ -2446,6 +2556,9 @@ pub fn end_dash(battle: &mut Battle, hero: UnitRef) {
                 battle.attacker_order.retain(|reference| *reference != pet);
                 battle.attacker_order.push(pet);
             }
+            if pet.team == Team::Atk {
+                battle.buckets_dirty = true;
+            }
         }
     }
 }
@@ -2463,6 +2576,9 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
     let unit = battle.unit_mut(hero);
     unit.x += dx * step;
     unit.y += dy * step;
+    if hero.team == Team::Atk {
+        battle.buckets_dirty = true;
+    }
     for index in 0..battle.buildings.len() {
         let building = &battle.buildings[index];
         let unit = battle.unit(hero);
@@ -2549,22 +2665,23 @@ fn target_candidates(battle: &Battle, defenses: bool, indirect: bool) -> Vec<Ent
         })
         .map(|building| EntityRef::Building(building.id))
         .collect();
-    if !defenses {
-        result.extend(
-            battle
-                .defenders_pool()
-                .filter(|u| {
-                    if indirect {
-                        u.indirect_targetable(battle)
-                            && u.dash.is_none()
-                            && battle.t >= u.extra.yellow_until
-                    } else {
-                        u.targetable(battle)
-                    }
-                })
-                .map(|u| EntityRef::Unit(u.reference())),
-        );
-    }
+    result.extend(
+        battle
+            .defenders_pool()
+            .filter(|u| {
+                if defenses && !Battle::is_defending_warden_statue(u) {
+                    return false;
+                }
+                if indirect {
+                    u.indirect_targetable(battle)
+                        && u.dash.is_none()
+                        && battle.t >= u.extra.yellow_until
+                } else {
+                    u.targetable(battle)
+                }
+            })
+            .map(|u| EntityRef::Unit(u.reference())),
+    );
     result
 }
 
@@ -2649,7 +2766,7 @@ fn moving_auras(battle: &mut Battle, warden: UnitRef, members: Option<&[UnitRef]
     if t >= tome && t >= torch {
         return;
     }
-    let source = StatusSource::Name(unit.id.0.to_string());
+    let source = StatusSource::Unit(unit.id);
     let members = members.map_or_else(
         || battle.attackers_near(unit.x, unit.y, 9.0),
         |members| members.to_vec(),
@@ -2687,8 +2804,11 @@ fn moving_auras(battle: &mut Battle, warden: UnitRef, members: Option<&[UnitRef]
     }
 }
 
-// heroes.py:1082-1140: all combatants reset before any strongest-buff selection.
+// O(N) aura update using a dense UnitId-indexed buffer instead of O(N^2) linear finds.
 pub fn apply_auras(battle: &mut Battle) {
+    if battle.aura_sources.is_empty() && !battle.has_crown && !battle.any_active_aura {
+        return;
+    }
     let t = battle.t;
     let mut combatants = std::mem::take(&mut battle.actor_scratch);
     combatants.clear();
@@ -2698,132 +2818,160 @@ pub fn apply_auras(battle: &mut Battle) {
             .chain(battle.defenders_pool())
             .map(Unit::reference),
     );
-    let mut want = std::mem::take(&mut battle.aura_want_scratch);
-    want.clear();
+    let mut dense = std::mem::take(&mut battle.aura_dense_scratch);
+    let needed = battle.unit_indices.len();
+    if dense.len() < needed {
+        dense.resize(needed, (0.0, 0.0));
+    }
+    let mut still_active = false;
     for &reference in &combatants {
-        let boost = effects::crown_buff(battle, reference);
+        let boost = if battle.has_crown {
+            effects::crown_buff(battle, reference)
+        } else {
+            0.0
+        };
         let unit = battle.unit_mut(reference);
         unit.aura_dmg = 1.0 + boost;
-        for (_, (until, increase)) in &unit.extra.rage_auras {
-            if t < *until {
-                unit.aura_dmg = unit.aura_dmg.max(1.0 + increase);
+        if !unit.extra.rage_auras.is_empty() {
+            for (_, (until, increase)) in &unit.extra.rage_auras {
+                if t < *until {
+                    unit.aura_dmg = unit.aura_dmg.max(1.0 + increase);
+                    still_active = true;
+                }
             }
         }
         if boost != 0.0 {
-            want.push((reference, (boost, f64::INFINITY)));
+            dense[reference.id.0] = (boost, f64::INFINITY);
+            still_active = true;
+        } else {
+            dense[reference.id.0] = (0.0, 0.0);
         }
     }
-    // Aura updates do not change life, name, team or pool membership. This
-    // walks the same filtered combatant snapshot without a second allocation.
-    for &reference in &combatants {
+    let aura_source_count = battle.aura_sources.len();
+    for source_index in 0..aura_source_count {
+        let reference = battle.aura_sources[source_index];
         let unit = battle.unit(reference);
-        if !unit.alive || !matches!(unit.name_id, Name::GrandWarden | Name::ApprenticeWarden) {
+        if !unit.in_pool || !unit.alive {
             continue;
         }
+        still_active = true;
         let (percentage, cap, rage, radius) = if unit.name_id == Name::ApprenticeWarden {
+            (unit.cache.apprentice_aura_pct, f64::INFINITY, 0.0, 7.0)
+        } else if Battle::is_defending_warden_statue(unit) {
             (
-                battle
-                    .catalog
-                    .stats
-                    .get(
-                        "Apprentice Warden",
-                        unit.level.as_ref().expect("Warden level"),
-                        &["Aura HP Increase"],
-                        None,
-                    )
-                    .expect("aura HP increase")
-                    / 100.0,
-                f64::INFINITY,
+                unit.cache.defending_warden_aura_pct,
+                unit.cache.defending_warden_aura_cap,
                 0.0,
-                7.0,
+                9.0,
             )
         } else {
             moving_auras(battle, reference, None);
             let kit = battle.unit(reference).kit.as_ref();
-            let (mut percentage, mut cap, mut rage) = (0.0, 0.0, 0.0);
-            if let Some(kit) = kit {
-                if kit.has("Life Gem") {
-                    percentage = col(
-                        battle,
-                        "Life Gem",
-                        kit.lv("Life Gem"),
-                        &["% hp increase"],
-                        0.0,
-                    ) / 100.0;
-                    cap = col(
-                        battle,
-                        "Life Gem",
-                        kit.lv("Life Gem"),
-                        &["max hp increase"],
-                        0.0,
-                    );
-                }
-                if kit.has("Rage Gem") {
-                    rage = col(
-                        battle,
-                        "Rage Gem",
-                        kit.lv("Rage Gem"),
-                        &["% damage increase"],
-                        0.0,
-                    ) / 100.0;
-                }
-            }
+            let (percentage, cap, rage) = if let Some(kit) = kit {
+                (kit.life_gem_pct, kit.life_gem_cap, kit.rage_gem)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             (percentage, cap, rage, 9.0)
         };
+        if percentage == 0.0 && rage == 0.0 {
+            continue;
+        }
         let unit = battle.unit(reference);
+        let is_warden = unit.name_id == Name::GrandWarden;
         let (x, y) = (unit.x, unit.y);
-        for &ally in &combatants {
-            if ally.team != reference.team {
-                continue;
-            }
-            let unit = battle.unit(ally);
-            if !unit.alive
-                || dist(unit.x, unit.y, x, y) > radius
-                || ally == reference
-                || unit.name_id == Name::Totem
-                || matches!(unit.kind, Tag::Siege | Tag::SiegeIdle)
-            {
-                continue;
-            }
-            if percentage != 0.0 {
-                if let Some((_, (previous_pct, previous_cap))) =
-                    want.iter_mut().find(|(unit, _)| *unit == ally)
+        let source_id = StatusSource::Unit(reference.id);
+        const WARDEN_GEM_HOUSING_CAP: i64 = 260;
+        let mut candidates: Vec<(i64, usize, UnitRef)> = Vec::new();
+        if reference.team == Team::Atk && battle.buckets_initialized && !battle.buckets_dirty {
+            for ally in battle.attackers_near_iter(x, y, radius) {
+                if ally == reference {
+                    continue;
+                }
+                let unit = battle.unit(ally);
+                if !unit.alive
+                    || unit.name_id == Name::Totem
+                    || matches!(unit.kind, Tag::Siege | Tag::SiegeIdle)
                 {
-                    if (percentage * unit.base_max_hp).min(cap)
-                        > (*previous_pct * unit.base_max_hp).min(*previous_cap)
-                    {
-                        *previous_pct = percentage;
-                        *previous_cap = cap;
+                    continue;
+                }
+                candidates.push((crate::traps::housing(unit), unit.id.0, ally));
+            }
+        } else {
+            for &ally in &combatants {
+                if ally.team != reference.team || ally == reference {
+                    continue;
+                }
+                let unit = battle.unit(ally);
+                if reference.team == Team::Def && !matches!(unit.kind, Tag::Hero | Tag::Cc) {
+                    continue;
+                }
+                if !unit.alive
+                    || unit.name_id == Name::Totem
+                    || matches!(unit.kind, Tag::Siege | Tag::SiegeIdle)
+                    || !crate::geom::within(unit.x, unit.y, x, y, radius)
+                {
+                    continue;
+                }
+                candidates.push((crate::traps::housing(unit), unit.id.0, ally));
+            }
+        }
+        if is_warden && candidates.len() > 1 {
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        if percentage != 0.0 {
+            let mut used_housing = 0_i64;
+            for &(housing, _, ally) in &candidates {
+                if is_warden {
+                    if used_housing + housing > WARDEN_GEM_HOUSING_CAP {
+                        continue;
                     }
-                } else if (percentage * unit.base_max_hp).min(cap) > 0.0 {
-                    want.push((ally, (percentage, cap)));
+                    used_housing += housing;
                 }
-            }
-            let increase = if unit.is_hero { rage / 2.0 } else { rage };
-            let unit = battle.unit_mut(ally);
-            if increase != 0.0 {
-                let source = StatusSource::Name(reference.id.0.to_string());
-                let value = (t + 1.0, increase);
-                if let Some((_, old)) = unit
-                    .extra
-                    .rage_auras
-                    .iter_mut()
-                    .find(|(key, _)| *key == source)
+                let unit = battle.unit(ally);
+                let slot = &mut dense[ally.id.0];
+                if (percentage * unit.base_max_hp).min(cap)
+                    > (slot.0 * unit.base_max_hp).min(slot.1)
                 {
-                    *old = value;
-                } else {
-                    unit.extra.rage_auras.push((source, value));
+                    *slot = (percentage, cap);
                 }
             }
-            unit.aura_dmg = unit.aura_dmg.max(1.0 + increase);
+        }
+        if rage != 0.0 {
+            let mut used_housing = 0_i64;
+            for &(housing, _, ally) in &candidates {
+                let unit = battle.unit(ally);
+                if unit.name_id == Name::RuinWitch {
+                    continue;
+                }
+                if is_warden {
+                    if used_housing + housing > WARDEN_GEM_HOUSING_CAP {
+                        continue;
+                    }
+                    used_housing += housing;
+                }
+                let increase = if unit.is_hero { rage / 2.0 } else { rage };
+                if increase != 0.0 {
+                    let unit = battle.unit_mut(ally);
+                    let value = (t + 1.0, increase);
+                    if let Some((_, old)) = unit
+                        .extra
+                        .rage_auras
+                        .iter_mut()
+                        .find(|(key, _)| *key == source_id)
+                    {
+                        *old = value;
+                    } else {
+                        unit.extra.rage_auras.push((source_id.clone(), value));
+                    }
+                    unit.aura_dmg = unit.aura_dmg.max(1.0 + increase);
+                }
+            }
         }
     }
     for &reference in &combatants {
         if battle.unit(reference).alive {
-            let (percentage, cap) = want
-                .iter()
-                .find(|(unit, _)| *unit == reference)
-                .map_or((0.0, 0.0), |(_, value)| *value);
+            let (percentage, cap) = dense[reference.id.0];
             let ally = battle.unit_mut(reference);
             let transferred = std::mem::take(&mut ally.extra.meteor_aura_transfer);
             if transferred && percentage != 0.0 {
@@ -2831,12 +2979,15 @@ pub fn apply_auras(battle: &mut Battle) {
                 ally.max_hp = ally.base_max_hp + ally.aura_bonus;
             }
             effects::health_aura(ally, percentage, cap);
+            if ally.aura_bonus != 0.0 {
+                still_active = true;
+            }
         }
     }
+    battle.any_active_aura = still_active;
     combatants.clear();
-    want.clear();
     battle.actor_scratch = combatants;
-    battle.aura_want_scratch = want;
+    battle.aura_dense_scratch = dense;
 }
 
 // heroes.py:1826-1852: rooftop activation precedes Smasher's one-time enrage.
@@ -3181,7 +3332,8 @@ pub fn summon_tick(battle: &mut Battle, unit: UnitRef) -> bool {
     let defenses_gone = !battle
         .buildings
         .iter()
-        .any(|building| building.alive && battle.is_defense_target(building.id));
+        .any(|building| building.alive && battle.is_defense_target(building.id))
+        && battle.defending_warden_statue(unit).is_none();
     let angry = battle.t < battle.unit(unit).extra.angry_until;
     match target {
         Some(EntityRef::Unit(foe)) => {
@@ -3359,22 +3511,7 @@ pub fn new_member(battle: &mut Battle, reference: UnitRef) {
         "Booger" => unit.housing = 4,
         _ => {}
     }
-    if battle.buckets_initialized {
-        let unit = battle.unit(reference);
-        let cell = ((unit.x / 4.0) as i32, (unit.y / 4.0) as i32);
-        let index = if let Some(&index) = battle.bucket_indices.get(&cell) {
-            index
-        } else {
-            let index = battle.buckets.len();
-            let members = battle.spare_bucket_members.pop().unwrap_or_default();
-            battle.buckets.push((cell, members));
-            battle.bucket_indices.insert(cell, index);
-            index
-        };
-        if !battle.buckets[index].1.contains(&reference) {
-            battle.buckets[index].1.push(reference);
-        }
-    }
+    battle.insert_into_bucket(reference);
     let unit = battle.unit(reference);
     let wardens: Vec<_> = battle
         .attackers_pool()
@@ -3483,9 +3620,18 @@ pub fn stash(battle: &mut Battle, mut taken: Vec<UnitRef>, bonuses: (f64, f64, f
         if u.extra.recalled.is_some() {
             continue;
         }
+        let is_atk_rc = reference.team == Team::Atk && u.name_id == Name::RoyalChampion;
         u.extra.recalled = Some(t);
         u.extra.portal = Some(bonuses);
         u.alive = false;
+        if reference.team == Team::Atk {
+            battle.buckets_dirty = true;
+        }
+        if is_atk_rc {
+            if let Some(tel) = &mut battle.telemetry {
+                tel.on_rc_recall_or_death(t);
+            }
+        }
         battle
             .portal_stash
             .push(Value::Ref(EntityRef::Unit(reference)));
@@ -3523,6 +3669,9 @@ fn resume_timers(unit: &mut Unit, now: f64) {
     }
     if let Some(until) = &mut e.boots_next {
         *until += elapsed;
+    }
+    if unit.name_id == Name::Druid && e.bear_at.is_finite() {
+        e.bear_at += elapsed;
     }
     if e.clone || e.mirror_clone {
         e.expire_at += elapsed;

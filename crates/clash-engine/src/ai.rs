@@ -26,12 +26,13 @@ impl Battle {
             .filter(|id| {
                 let u = self.unit(*id);
                 !spells::NO_TRIGGER.contains(&u.name_id)
-                    && self
+                    && !self
                         .catalog
-                        .game_unit_data(&u.name, u.level.as_ref())
-                        .get("DoesNotOpenCC")
-                        .and_then(crate::json::Json::opt_str)
-                        != Some("TRUE")
+                        .hot
+                        .does_not_open_cc
+                        .get(&u.name)
+                        .copied()
+                        .unwrap_or(false)
                     && u.targetable(self)
                     && u.dash.is_none()
             })
@@ -49,6 +50,12 @@ impl Battle {
                 continue;
             }
             let entry = self.cc_queue.remove(i);
+            if let Some(tel) = &mut self.telemetry {
+                tel.on_cc_emerge(self.t);
+            }
+            if self.replay.is_some() && !self.defenders.iter().any(|u| u.kind == Tag::Cc) {
+                self.record_replay_event("cc", x, y, format!("CC Emerged: {}", entry.name));
+            }
             self.spawn(
                 &entry.name,
                 Team::Def,
@@ -80,14 +87,17 @@ impl Battle {
             return None;
         }
         let th_active = self.th_active();
-        Some(self.buildings.iter().any(|building| {
+        let has_building = self.buildings.iter().any(|building| {
             building.targetable(self.t)
                 && match pref {
                     Tag::Defense | Tag::AirDefense => building.defense_target(th_active),
                     Tag::Resource => building.resource_target,
                     _ => true,
                 }
-        }))
+        });
+        let has_statue = matches!(pref, Tag::Defense | Tag::AirDefense)
+            && self.defending_warden_statue(reference).is_some();
+        Some(has_building || has_statue)
     }
 
     // battle.py:1189-1311: local target differs from u.target until assignment.
@@ -132,10 +142,16 @@ impl Battle {
         if prefer == Tag::None {
             return;
         }
-        // battle.py:1226-1230: Angry drops existing defender targets too.
+        // battle.py:1226-1230: Angry drops existing defender targets too
+        // (except defending Grand Warden statue, which counts as a defense target).
         let angry = t < u.extra.angry_until;
         let mut target = u.target;
-        if angry && matches!(target, Some(EntityRef::Unit(_))) {
+        if angry
+            && matches!(
+                target,
+                Some(EntityRef::Unit(uid)) if !Self::is_defending_warden_statue(self.unit(uid))
+            )
+        {
             target = None;
         }
         if let Some(current) = target {
@@ -189,6 +205,10 @@ impl Battle {
         // scan therefore had no observable use.
         let mut engages = engages_units;
         if let Some(preferred) = preferred {
+            let targeting_statue = matches!(
+                target,
+                Some(EntityRef::Unit(uid)) if Self::is_defending_warden_statue(self.unit(uid))
+            );
             let u = self.unit_mut(reference);
             if u.extra.preferred_remaining && !preferred {
                 if let Some(EntityRef::Building(building)) = target {
@@ -200,7 +220,7 @@ impl Battle {
                 target.is_some() && target == u.extra.finish_preferred.map(EntityRef::Building);
             // battle.py:1302-1304: finish the current building before retaliating.
             if matches!(prefer, Tag::Defense | Tag::AirDefense)
-                && matches!(target, Some(EntityRef::Building(_)))
+                && (matches!(target, Some(EntityRef::Building(_))) || targeting_statue)
             {
                 finishing = true;
             }
@@ -209,7 +229,11 @@ impl Battle {
             let pet = u.pet;
             let retaliation = retaliates || pet.is_some_and(|pet| self.unit(pet).attached(self));
             engages = retaliation || !preferred && !finishing;
-            if preferred && matches!(target, Some(EntityRef::Unit(_))) && !retaliation {
+            if preferred
+                && matches!(target, Some(EntityRef::Unit(_)))
+                && !retaliation
+                && !targeting_statue
+            {
                 target = None;
             }
         }
@@ -369,6 +393,10 @@ impl Battle {
         }
         if pref == Tag::Wall {
             if let Some(wall) = units::wall_breaker_target(self, reference) {
+                if let Some(tel) = &mut self.telemetry {
+                    let w = &self.walls[wall.0];
+                    tel.on_wb_wall(w.tx, w.ty);
+                }
                 return (Some(EntityRef::Wall(wall)), Some(Tag::Wall));
             }
             pref = Tag::Any;
@@ -434,6 +462,7 @@ impl Battle {
                 pref = Tag::Defense;
             }
         }
+        let mut statue: Option<UnitRef> = None;
         if pref == Tag::Defense && pool.is_empty() {
             let th_active = self.th_active();
             pool.extend(
@@ -442,6 +471,13 @@ impl Battle {
                     .filter(|b| b.defense_target(th_active) && b.targetable(self.t))
                     .map(|b| b.id),
             );
+            statue = self.defending_warden_statue(reference);
+            if pool.is_empty() {
+                if let Some(statue_ref) = statue {
+                    self.target_pool_scratch = pool;
+                    return (Some(EntityRef::Unit(statue_ref)), Some(Tag::Unit));
+                }
+            }
         }
         if pref == Tag::Resource && pool.is_empty() {
             pool.extend(
@@ -477,21 +513,44 @@ impl Battle {
             return (None, None);
         }
         if self.params.target_list {
-            let chosen = self.target_list_target(reference, &pool);
+            let chosen = self.target_list_target_or_statue(reference, &pool, statue);
             self.target_pool_scratch = pool;
-            return (Some(EntityRef::Building(chosen)), Some(Tag::Building));
+            let kind = match chosen {
+                EntityRef::Unit(_) => Tag::Unit,
+                _ => Tag::Building,
+            };
+            return (Some(chosen), Some(kind));
         }
         if !u.flying
             && self.wall_mode(reference) == Tag::Normal
             && !u.underground
-            && pool.len() > 1
+            && (pool.len() > 1 || statue.is_some())
             && u.name_id != Name::WallBreaker
         {
             let chosen = self.path_target(reference, &pool);
+            if let Some(statue_ref) = statue {
+                let u = self.unit(reference);
+                let (ux, uy) = (u.x, u.y);
+                let reach = units::effective_range(self, u).max(crate::grid::GOAL_REACH_MIN);
+                let wall_extra = self.normal_wall_extra();
+                let b = self.building(chosen);
+                let b_dist = b.edge_distance(ux, uy);
+                let s = self.unit(statue_ref);
+                let s_dist = s.dist(ux, uy);
+                let geom = [(b.x, b.y, b.half_hit), (s.x, s.y, 0.0)];
+                let costs = self
+                    .navigation_grid(reference)
+                    .building_costs(ux, uy, wall_extra, &geom, reach);
+                let s_better = costs[1] < costs[0] || (costs[1] == costs[0] && s_dist < b_dist);
+                if s_better {
+                    self.target_pool_scratch = pool;
+                    return (Some(EntityRef::Unit(statue_ref)), Some(Tag::Unit));
+                }
+            }
             self.target_pool_scratch = pool;
             return (Some(EntityRef::Building(chosen)), Some(Tag::Building));
         }
-        let mut best = None;
+        let mut best: Option<EntityRef> = None;
         let mut distance = 1e9;
         for &building in &pool {
             let d = self.building(building).edge_distance(u.x, u.y);
@@ -500,8 +559,18 @@ impl Battle {
                 best = Some(EntityRef::Building(building));
             }
         }
+        if let Some(statue_ref) = statue {
+            let d = self.unit(statue_ref).dist(u.x, u.y);
+            if d < distance {
+                best = Some(EntityRef::Unit(statue_ref));
+            }
+        }
         self.target_pool_scratch = pool;
-        (best, best.map(|_| Tag::Building))
+        let kind = best.map(|entity| match entity {
+            EntityRef::Unit(_) => Tag::Unit,
+            _ => Tag::Building,
+        });
+        (best, kind)
     }
 
     // battle.py:1412-1426: overgrowth and suspension still block ground sieges.
@@ -649,6 +718,9 @@ impl Battle {
 
     pub fn defender_in_leash(&self, reference: UnitRef, x: f64, y: f64) -> bool {
         let u = self.unit(reference);
+        if Self::is_defending_warden_statue(u) {
+            return crate::geom::dist(u.x, u.y, x, y) <= units::effective_range(self, u);
+        }
         let center = u.home.unwrap_or((u.x, u.y));
         let radius = if u.home.is_some() {
             u.leash
@@ -713,6 +785,12 @@ impl Battle {
                 target = None;
             }
         }
+        if Self::is_defending_warden_statue(u) && target.is_some() {
+            let target_unit = self.unit(target.expect("Warden target"));
+            if u.dist(target_unit.x, target_unit.y) > units::effective_range(self, u) {
+                target = None;
+            }
+        }
         if target.is_none() || u.name_id != Name::BarbarianKing && t >= u.extra.next_retarget {
             let delay = self.params.defender_retarget_delay;
             let u = self.unit_mut(reference);
@@ -765,16 +843,40 @@ impl Battle {
                 return;
             }
             if let Some(home) = self.unit(reference).home {
-                let u = self.unit_mut(reference);
-                u.extra.patrol_state = Some(
-                    if (u.x, u.y) != home {
-                        "returning"
-                    } else {
-                        "patrolling"
+                let (hx, hy) = home;
+                let u = self.unit(reference);
+                let patrol_r = u.extra.patrol_radius;
+                if patrol_r > 0.0 {
+                    let world = self.catalog.world as f64;
+                    let mut angle = u.extra.patrol_angle;
+                    let mut goal = (
+                        (hx + patrol_r * crate::geom::py_cos(angle)).clamp(0.5, world - 0.5),
+                        (hy + patrol_r * crate::geom::py_sin(angle)).clamp(0.5, world - 0.5),
+                    );
+                    if crate::geom::within(u.x, u.y, goal.0, goal.1, 0.4) {
+                        angle =
+                            (angle + std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::TAU);
+                        goal = (
+                            (hx + patrol_r * crate::geom::py_cos(angle)).clamp(0.5, world - 0.5),
+                            (hy + patrol_r * crate::geom::py_sin(angle)).clamp(0.5, world - 0.5),
+                        );
+                        self.unit_mut(reference).extra.patrol_angle = angle;
                     }
-                    .to_owned(),
-                );
-                self.move_towards(reference, EntityRef::Unit(reference), Some(home));
+                    let u = self.unit_mut(reference);
+                    u.extra.patrol_state = Some("patrolling".to_owned());
+                    self.move_towards(reference, EntityRef::Unit(reference), Some(goal));
+                } else {
+                    let u = self.unit_mut(reference);
+                    u.extra.patrol_state = Some(
+                        if (u.x, u.y) != home {
+                            "returning"
+                        } else {
+                            "patrolling"
+                        }
+                        .to_owned(),
+                    );
+                    self.move_towards(reference, EntityRef::Unit(reference), Some(home));
+                }
             }
             return;
         };

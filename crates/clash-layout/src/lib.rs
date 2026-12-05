@@ -7,9 +7,11 @@ pub mod json;
 pub mod model;
 pub mod render;
 pub mod rules;
+pub mod tactical;
 
 pub use admit::{admit, AdmissionIssue, AdmissionReport, AdmittedLayout};
 pub use model::{AdmissionPolicy, Layout, SearchConfig};
 pub use rules::BaseRules;
+pub use tactical::{TacticalMap, TacticalSummary};
 
 pub use clash_data::{catalog, content, stats};

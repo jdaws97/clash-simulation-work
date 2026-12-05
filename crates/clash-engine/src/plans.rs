@@ -2,6 +2,7 @@
 //! Python constructs the inventory; runtime dictionaries retain insertion order.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::geom::{py_atan2, py_cos, py_hypot, py_sin, round_half_even};
 use crate::heroes::{self, HeroLoadout};
@@ -15,7 +16,13 @@ use crate::trace::round_decimal;
 
 #[path = "plans/attacker.rs"]
 mod attacker;
-pub use attacker::{band_hit, ClusterCache, DefenseSnipe, ScoutingContext};
+pub use attacker::{
+    band_hit, best_freeze_cluster, dominant_unit_cluster, effective_reaction_delay,
+    invis_behind_target_point, invis_spell_radius, is_high_burst_defender, lead_poison_point,
+    predictive_warden_tome_reason, rc_cloak_status, reactive_headhunter_drop,
+    should_auto_recall_charge, unit_cluster_weight, unit_in_active_tornado, ClusterCache,
+    DefenseSnipe, FreezeCandidate, RcCloakStatus, ScoutingContext, UnitCluster,
+};
 
 pub const SPELL_NAMES: &[(&str, &str)] = &[
     ("lightning", "Lightning Spell"),
@@ -311,6 +318,7 @@ fn account_zap(
 
 #[derive(Clone, Debug)]
 pub struct AttackPlan {
+    pub config: Arc<PlanConfig>,
     pub snipe_exposed: bool,
     pub snipe_mode: String,
     pub snipe_log: SharedVec<Json>,
@@ -376,7 +384,7 @@ pub struct AttackPlan {
     charge_n: i64,
     charge_lat: f64,
     charge_at: f64,
-    charge_recall_hp: f64,
+    pub charge_recall_hp: f64,
     charge_len: f64,
     recall_funnel: bool,
     split_main: f64,
@@ -441,7 +449,58 @@ impl AttackPlan {
                 }
             })
             .collect();
+        let town_hall = p.at("town_hall").i64();
+        let strength = p.at("strength").f64();
+        let ground = p.at("ground").bool();
+        let warden_mode = p
+            .get("warden_mode")
+            .and_then(Json::opt_str)
+            .map(str::to_owned);
+        let loadouts_vec: Vec<(String, HeroLoadout)> = p
+            .at("loadouts")
+            .obj()
+            .iter()
+            .map(|(name, v)| {
+                (
+                    name.clone(),
+                    HeroLoadout {
+                        hero: v.at("hero").str().to_owned(),
+                        equipment: v
+                            .at("equipment")
+                            .arr()
+                            .iter()
+                            .map(|s| s.str().to_owned())
+                            .collect(),
+                        pet: v.at("pet").opt_str().map(str::to_owned),
+                    },
+                )
+            })
+            .collect();
+        let troop_levels_vec = levels(p, "troop_levels");
+        let equipment_levels_vec = levels(p, "equipment_levels");
+        let account_equipment = flag(p, "account_equipment");
+        let pet_levels_vec = levels(p, "pet_levels");
+        let spell_levels_vec = levels(p, "spell_levels");
+        let auto_ability_on_ko = p.at("auto_ability_on_ko").bool();
+        let observed = flag(p, "observed");
+        let siege_donated = flag(p, "siege_donated");
+        let config = Arc::new(PlanConfig {
+            town_hall,
+            strength,
+            ground,
+            warden_mode: warden_mode.clone(),
+            siege_donated,
+            loadouts: loadouts_vec.clone(),
+            troop_levels: troop_levels_vec.clone(),
+            equipment_levels: equipment_levels_vec.clone(),
+            account_equipment,
+            pet_levels: pet_levels_vec.clone(),
+            spell_levels: spell_levels_vec.clone(),
+            auto_ability_on_ko,
+            observed,
+        });
         Self {
+            config,
             snipe_exposed: p.get("snipe_exposed").is_none_or(truth),
             snipe_mode: snipe_mode.to_owned(),
             snipe_log: p
@@ -490,41 +549,19 @@ impl AttackPlan {
                         .collect()
                 }),
             angle: p.at("angle").f64(),
-            town_hall: p.at("town_hall").i64(),
-            strength: p.at("strength").f64(),
-            ground: p.at("ground").bool(),
-            warden_mode: p
-                .get("warden_mode")
-                .and_then(Json::opt_str)
-                .map(str::to_owned),
-            loadouts: p
-                .at("loadouts")
-                .obj()
-                .iter()
-                .map(|(name, v)| {
-                    (
-                        name.clone(),
-                        HeroLoadout {
-                            hero: v.at("hero").str().to_owned(),
-                            equipment: v
-                                .at("equipment")
-                                .arr()
-                                .iter()
-                                .map(|s| s.str().to_owned())
-                                .collect(),
-                            pet: v.at("pet").opt_str().map(str::to_owned),
-                        },
-                    )
-                })
-                .collect(),
-            troop_levels: levels(p, "troop_levels").into(),
+            town_hall,
+            strength,
+            ground,
+            warden_mode,
+            loadouts: loadouts_vec.into(),
+            troop_levels: troop_levels_vec.into(),
             hero_levels: levels(p, "hero_levels").into(),
-            equipment_levels: levels(p, "equipment_levels").into(),
-            account_equipment: flag(p, "account_equipment"),
-            pet_levels: levels(p, "pet_levels").into(),
-            spell_levels: levels(p, "spell_levels").into(),
-            auto_ability_on_ko: p.at("auto_ability_on_ko").bool(),
-            observed: flag(p, "observed"),
+            equipment_levels: equipment_levels_vec.into(),
+            account_equipment,
+            pet_levels: pet_levels_vec.into(),
+            spell_levels: spell_levels_vec.into(),
+            auto_ability_on_ko,
+            observed,
             spells: counts(p, "spells").into(),
             cc_spells: counts(p, "cc_spells").into(),
             stock: stock.into(),
@@ -557,7 +594,7 @@ impl AttackPlan {
                         .collect()
                 }),
             cc_released: flag(p, "_cc_released"),
-            siege_donated: flag(p, "siege_donated"),
+            siege_donated,
             siege: p.get("siege").and_then(Json::opt_str).map(str::to_owned),
             supported_cargo: supported_cargo(p),
             cargo_wait_since: p.get("_cargo_wait_since").map(Json::f64),
@@ -972,6 +1009,16 @@ impl AttackPlan {
         have: &impl Fn(&Self, &str) -> bool,
         single_cast: bool,
     ) {
+        self.revive_knocked_out_if(battle, have, |_, _| true, single_cast);
+    }
+
+    pub fn revive_knocked_out_if(
+        &mut self,
+        battle: &mut Battle,
+        have: &impl Fn(&Self, &str) -> bool,
+        eligible: impl Fn(&Battle, UnitRef) -> bool,
+        single_cast: bool,
+    ) {
         if !self.auto_revive {
             return;
         }
@@ -987,6 +1034,7 @@ impl AttackPlan {
                 && hero.extra.revivable
                 && have(self, "revive")
                 && battle.t >= hero.extra.ko_at.expect("KO time") + delay
+                && eligible(battle, reference)
             {
                 let (x, y) = (hero.x, hero.y);
                 self.use_spell(battle, "revive", x, y);
@@ -1248,7 +1296,8 @@ impl AttackPlan {
         self.phase = "support".to_owned();
     }
 
-    // plans.py:551-568: Invisibility precedes Recall on the same brain tick.
+    // Closed-loop charge micro: Spirit Fox cloak sync, behind-target Invis offset,
+    // and reactive auto-Recall on low HP, CC/core overwhelm, or Tornado stall.
     fn charge_spells(&mut self, battle: &mut Battle, charge: &[UnitRef]) {
         if battle.t < self.busy_until {
             return;
@@ -1262,31 +1311,49 @@ impl AttackPlan {
         };
         let hero = battle.unit(reference);
         let frac = hero.hp / 1.0_f64.max(hero.max_hp);
-        let (x, y, invisible_until) = (hero.x, hero.y, hero.invisible_until);
-        let locked = battle.visible_buildings().any(|b| {
-            b.alive
-                && b.weapon
-                    .as_ref()
-                    .is_some_and(|w| w.target == Some(reference))
-                && threat(&b.key, 0.0) >= 4.0
-        });
+        let (x, y) = (hero.x, hero.y);
+        let invis_left = count(&self.spells, "invis");
         let t = battle.t;
-        if self.have("invis")
-            && t - self.last("invis") > self.p("invis_gap")
-            && t >= invisible_until
-            && (locked || frac < 0.6)
-        {
-            self.use_spell(battle, "invis", x, y);
-            return;
-        }
-        let done = t - self.charge_at > self.charge_len;
+
+        // Emergency Recall precedes wasting a late Invis when hero is already at critical
+        // HP, overwhelmed by emerged CC/core without Invis, or stalled in a Tornado trap.
         if self.have("recall")
             && self.last("recall_charge") < 0.0
-            && (frac < self.charge_recall_hp || done)
+            && should_auto_recall_charge(
+                battle,
+                reference,
+                self.charge_at,
+                self.charge_len,
+                self.charge_recall_hp,
+                invis_left,
+            )
         {
             self.use_spell(battle, "recall", x, y);
             self.cast_log
                 .push((round_decimal(t, 1), "recall_charge".to_owned()));
+            return;
+        }
+
+        let cloak = rc_cloak_status(battle, reference);
+        let locked = battle.visible_buildings().any(|b| {
+            b.alive
+                && b.weapon
+                    .as_ref()
+                    .is_some_and(|w| w.target == Some(reference) || w.multi.contains(&reference))
+                && (threat(&b.key, 0.0) >= 4.0 || (b.hidden_tesla && b.revealed))
+        });
+        let cc_near = battle.defenders_pool().any(|d| {
+            d.alive && t >= d.active_at && d.dist(x, y) <= 7.5 && (d.kind == Tag::Cc || d.is_hero)
+        });
+        let min_gap = (self.p("invis_gap") - 1.5).clamp(2.0, self.p("invis_gap"));
+        if self.have("invis")
+            && cloak.needs_invis_now
+            && t - self.last("invis") >= min_gap
+            && (locked || cc_near || frac < 0.72)
+        {
+            let invis_r = invis_spell_radius(battle);
+            let (ix, iy) = invis_behind_target_point(battle, reference, invis_r);
+            self.use_spell(battle, "invis", ix, iy);
         }
     }
 
@@ -1396,7 +1463,7 @@ impl AttackPlan {
             }
         }
         if t >= self.next_brain && t >= self.busy_until {
-            self.next_brain = t + battle.params.reaction_delay;
+            self.next_brain = t + effective_reaction_delay(battle);
             self.hero_abilities(battle);
             if self.charge_hero.is_some() && self.last("recall_charge") < 0.0 {
                 let charge = main_units(battle, "charge");
@@ -1558,24 +1625,28 @@ impl AttackPlan {
                     fire = frac < 0.35;
                 }
             } else if u.name_id == Name::GrandWarden {
-                let near: Vec<_> = battle
-                    .attackers_near(u.x, u.y, 7.0)
-                    .into_iter()
-                    .filter(|r| {
-                        let a = battle.unit(*r);
-                        a.name_id != Name::Totem && !a.is_hero
-                    })
-                    .collect();
-                let hurt = near
-                    .iter()
-                    .filter(|r| {
-                        let a = battle.unit(**r);
-                        a.hp < 0.55 * a.max_hp
-                    })
-                    .count();
-                fire = near.len() >= 5
-                    && hurt as i64 >= (near.len() as f64 * self.p("warden_hurt") + 1e-9) as i64
-                    || frac < self.p("warden_hp");
+                if predictive_warden_tome_reason(battle, reference).is_some() {
+                    fire = true;
+                } else {
+                    let near: Vec<_> = battle
+                        .attackers_near(u.x, u.y, 7.0)
+                        .into_iter()
+                        .filter(|r| {
+                            let a = battle.unit(*r);
+                            a.name_id != Name::Totem && !a.is_hero
+                        })
+                        .collect();
+                    let hurt = near
+                        .iter()
+                        .filter(|r| {
+                            let a = battle.unit(**r);
+                            a.hp < 0.55 * a.max_hp
+                        })
+                        .count();
+                    fire = near.len() >= 5
+                        && hurt as i64 >= (near.len() as f64 * self.p("warden_hurt") + 1e-9) as i64
+                        || frac < self.p("warden_hp");
+                }
                 if !fire && kit.has("Fireball") {
                     self.cluster_ability(battle, reference, false);
                     continue;
@@ -1583,8 +1654,21 @@ impl AttackPlan {
             } else if u.name_id == Name::RoyalChampion
                 && (kit.has("Rocket Spear") || kit.has("Seeking Shield"))
             {
-                self.cluster_ability(battle, reference, frac < self.p("hero_hp"));
-                continue;
+                // Save Rocket Spear during an active RC Invis charge so she keeps walking
+                // with Electro Boots aura instead of stopping at 10-tile range mid-charge.
+                let in_invis_charge = u.group == "charge"
+                    && kit.has("Rocket Spear")
+                    && (count(&self.spells, "invis") > 0 || t < u.invisible_until);
+                if in_invis_charge {
+                    if frac < 0.35 {
+                        fire = true;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    self.cluster_ability(battle, reference, frac < self.p("hero_hp"));
+                    continue;
+                }
             } else if kit.has("Giant Arrow") {
                 self.line_ability(battle, reference, frac < self.p("hero_hp"), None);
                 continue;
@@ -1602,6 +1686,15 @@ impl AttackPlan {
             }
             if fire {
                 heroes::activate(battle, reference, false);
+                if battle.unit(reference).ability_used && !battle.params.execution.is_perfect() {
+                    self.busy_until = self.busy_until.max(
+                        t + crate::playbook::action_time(
+                            battle,
+                            crate::playbook::Action::Ability,
+                            1,
+                        ),
+                    );
+                }
             }
         }
     }
@@ -1929,81 +2022,106 @@ impl AttackPlan {
                 return;
             }
         }
-        let (cx, cy) = centroid(battle, units);
-        let avg_hp = units
-            .iter()
-            .map(|r| {
-                let u = battle.unit(*r);
-                u.hp / u.max_hp
-            })
-            .sum::<f64>()
-            / units.len() as f64;
-        let engaged = units
-            .iter()
-            .filter(|r| {
-                let u = battle.unit(**r);
-                u.target.is_some() && u.cooldown > 0.0
-            })
-            .count();
-        if have(self, "freeze") {
-            let priority = |key: &str| {
-                self.freeze_first
-                    .iter()
-                    .position(|k| k == key)
-                    .map(|i| 100.0 - i as f64)
-            };
-            let mut threats = threats_near(battle, cx, cy, 12.0);
-            threats.sort_by(|(a, _), (b, _)| {
-                let a = &battle.building(*a).key;
-                let b = &battle.building(*b).key;
-                let pa = priority(a)
-                    .filter(|v| *v != 0.0)
-                    .unwrap_or_else(|| threat(a, 1.0));
-                let pb = priority(b)
-                    .filter(|v| *v != 0.0)
-                    .unwrap_or_else(|| threat(b, 1.0));
-                pb.total_cmp(&pa)
-            });
-            for (id, d) in threats {
-                let b = battle.building(id);
-                // local/research/usage/freeze-spell.md: overlapping Freezes
-                // do not stack. Include bottles awaiting their landing tick.
-                // https://houseofclashers.com/home-village/spells-elixir/freeze-spell
-                if battle.fields.iter().any(|field| {
-                    field.kind == Tag::Freeze
-                        && field.team == Team::Atk
-                        && b.edge_distance(field.x, field.y) <= field.radius
-                }) {
-                    continue;
+        // Spatial dominant-housing clustering: never target dead space between split halves.
+        let Some(cluster) = dominant_unit_cluster(battle, units, 5.5, 2.0, false) else {
+            return;
+        };
+        let (cx, cy) = (cluster.cx, cluster.cy);
+        let (lead_x, lead_y) = (cluster.lead_x, cluster.lead_y);
+        let avg_hp = cluster.avg_hp;
+        let engaged = cluster.engaged;
+        let cluster_len = cluster.members.len();
+
+        // Reactive Headhunter deployment when an enemy defending hero engages our push.
+        let avail_hh = if let Some(stock) = inventory.as_deref() {
+            count(stock, "Headhunter")
+        } else {
+            count(&self.cleanup, "Headhunter") + count(&self.breakers, "Headhunter")
+        };
+        if let Some((hx, hy, n)) =
+            reactive_headhunter_drop(battle, (cx, cy), avail_hh, self.last("hh_react"))
+        {
+            let mut rem = n;
+            if let Some(stock) = inventory.as_deref_mut() {
+                let left = count(stock, "Headhunter");
+                let take = left.min(rem);
+                if take > 0 {
+                    set(stock, "Headhunter".to_owned(), left - take);
+                    rem -= take;
                 }
-                let w = b.weapon.as_ref().expect("weapon");
-                if (priority(&b.key).is_some()
-                    || threat(&b.key, 0.0) >= self.p("freeze_min_threat"))
-                    && d <= w.range + self.p("freeze_reach")
-                    && (w.target.is_some() || !w.multi.is_empty())
-                {
-                    if self.p("freeze_min_units") > 0.0 {
-                        let in_range = units
-                            .iter()
-                            .filter(|r| battle.unit(**r).dist(b.x, b.y) <= w.range)
-                            .count();
-                        if (in_range as f64) < self.p("freeze_min_units") {
-                            continue;
-                        }
+            } else {
+                for pool in [&mut self.cleanup, &mut self.breakers] {
+                    if rem <= 0 {
+                        break;
                     }
-                    let (x, y) = (b.x, b.y);
-                    self.use_spell(battle, "freeze", x, y);
-                    if single_cast {
-                        return;
+                    let left = count(pool, "Headhunter");
+                    let take = left.min(rem);
+                    if take > 0 {
+                        set(pool, "Headhunter".to_owned(), left - take);
+                        rem -= take;
                     }
-                    break;
+                }
+            }
+            let deployed = n - rem;
+            if deployed > 0 {
+                let tap = battle.pace_tap * battle.pace;
+                for i in 0..deployed {
+                    self.drop_at(
+                        battle,
+                        "Headhunter",
+                        hx,
+                        hy,
+                        "main",
+                        battle.params.cleanup_jitter,
+                        t + i as f64 * tap,
+                    );
+                }
+                self.busy_until = self.busy_until.max(
+                    t + crate::playbook::action_time(
+                        battle,
+                        crate::playbook::Action::Deploy,
+                        deployed,
+                    ),
+                );
+                self.cast_log
+                    .push((round_decimal(t, 1), "hh_react".to_owned()));
+                if single_cast {
+                    return;
+                }
+            }
+        }
+
+        // Reactive velocity-led Poison on emerged CC / defending heroes.
+        if have(self, "poison") {
+            if let Some((px, py)) = lead_poison_point(battle, (cx, cy), self.p("poison_min")) {
+                self.use_spell(battle, "poison", px, py);
+                if single_cast {
+                    return;
+                }
+            }
+        }
+
+        // Weighted set-cover Freeze across active visible defenses + high-DPS emerged CC.
+        if have(self, "freeze") {
+            if let Some(cand) = best_freeze_cluster(
+                battle,
+                units,
+                (cx, cy),
+                &self.freeze_first,
+                self.p("freeze_min_threat"),
+                self.p("freeze_reach"),
+                self.p("freeze_min_units"),
+            ) {
+                self.use_spell(battle, "freeze", cand.x, cand.y);
+                if single_cast {
+                    return;
                 }
             }
         }
         if have(self, "totem") && t - self.last("totem") > self.p("totem_gap") {
-            let hot = threats_near(battle, cx, cy, 10.0);
+            let hot = threats_near(battle, lead_x, lead_y, 10.0);
             if hot.len() as f64 >= self.p("totem_min_threats") {
-                // plans.py:1324-1330: max(score, -distance), first complete tie.
+                // Place Totem ahead of the dominant cluster covering the top uncovered threat cluster.
                 let mut best: Option<(BuildingId, f64, f64)> = None;
                 for target in self.totem_targets(battle, &hot) {
                     if best.is_none_or(|previous| (target.2, -target.1) > (previous.2, -previous.1))
@@ -2013,7 +2131,16 @@ impl AttackPlan {
                 }
                 if let Some((id, _, _)) = best {
                     let building = battle.building(id);
-                    let (x, y) = (building.x, building.y);
+                    let radius = totem_radius(battle);
+                    // Bias cast slightly toward the dominant cluster's heading while keeping
+                    // the target defense strictly inside the Totem aggro radius.
+                    let mx = building.x * 0.65 + lead_x * 0.35;
+                    let my = building.y * 0.65 + lead_y * 0.35;
+                    let (x, y) = if py_hypot(building.x - mx, building.y - my) <= radius - 0.5 {
+                        (mx, my)
+                    } else {
+                        (building.x, building.y)
+                    };
                     self.use_spell(battle, "totem", x, y);
                     if single_cast {
                         return;
@@ -2048,18 +2175,22 @@ impl AttackPlan {
             }
         }
         if have(self, "rage")
-            && engaged >= 2.max((units.len() as f64 * self.p("rage_engaged")) as usize)
+            && engaged >= 2.max((cluster_len as f64 * self.p("rage_engaged")) as usize)
             && t - self.last("rage") > self.p("rage_gap")
         {
-            self.use_spell(battle, "rage", cx, cy);
+            self.use_spell(battle, "rage", lead_x, lead_y);
             if single_cast {
                 return;
             }
         }
-        if have(self, "heal") && avg_hp < self.p("heal_hp") && t - self.last("heal") > 6.0 {
-            self.use_spell(battle, "heal", cx, cy);
-            if single_cast {
-                return;
+        if have(self, "heal") && t - self.last("heal") > 6.0 {
+            if let Some(hurt_cluster) = dominant_unit_cluster(battle, units, 5.5, 1.5, true) {
+                if hurt_cluster.avg_hp < self.p("heal_hp") {
+                    self.use_spell(battle, "heal", hurt_cluster.lead_x, hurt_cluster.lead_y);
+                    if single_cast {
+                        return;
+                    }
+                }
             }
         }
         if have(self, "invis")
@@ -2078,13 +2209,58 @@ impl AttackPlan {
                 || avg_hp < self.p("invis_hp")
                 || hot as f64 >= self.p("invis_hot")
             {
-                let (x, y) = cargo
-                    .as_ref()
-                    .filter(|units| !units.is_empty())
-                    .map_or((cx, cy), |units| centroid(battle, units));
-                self.use_spell(battle, "invis", x, y);
-                if single_cast {
-                    return;
+                let invis_r = invis_spell_radius(battle);
+                let cloaks_defense = |ix: f64, iy: f64| -> bool {
+                    battle.visible_buildings().any(|b| {
+                        b.alive
+                            && b.is_defense
+                            && battle.building_targetable(b.id)
+                            && (b.dist(ix, iy) <= invis_r + 0.1
+                                || b.edge_distance(ix, iy) <= invis_r)
+                    })
+                };
+                let point = if let Some(cargo_units) =
+                    cargo.as_ref().filter(|units| !units.is_empty())
+                {
+                    let (x, y) = dominant_unit_cluster(battle, cargo_units, 4.5, 0.0, false)
+                        .map_or_else(|| centroid(battle, cargo_units), |c| (c.cx, c.cy));
+                    Some((x, y))
+                } else if !cloaks_defense(cx, cy) {
+                    Some((cx, cy))
+                } else {
+                    // Never cloak enemy core defenses in front of a melee blob; only cast behind
+                    // a targeted hero if the target defense and visible defenses stay strictly outside invis_r.
+                    let hero = units
+                        .iter()
+                        .copied()
+                        .filter(|r| {
+                            let u = battle.unit(*r);
+                            u.alive && u.is_hero && u.hp / u.max_hp.max(1.0) < 0.70
+                        })
+                        .min_by(|a, b| {
+                            let ua = battle.unit(*a);
+                            let ub = battle.unit(*b);
+                            (ua.hp / ua.max_hp.max(1.0)).total_cmp(&(ub.hp / ub.max_hp.max(1.0)))
+                        });
+                    hero.and_then(|hero_ref| {
+                        let (ix, iy) = invis_behind_target_point(battle, hero_ref, invis_r);
+                        let hero_u = battle.unit(hero_ref);
+                        let covers_hero = hero_u.dist(ix, iy) <= invis_r - 0.2;
+                        let target_safe = match hero_u.target {
+                            Some(EntityRef::Building(id)) => {
+                                let b = battle.building(id);
+                                b.dist(ix, iy) > invis_r + 0.1 && b.edge_distance(ix, iy) > invis_r
+                            }
+                            _ => true,
+                        };
+                        (covers_hero && target_safe && !cloaks_defense(ix, iy)).then_some((ix, iy))
+                    })
+                };
+                if let Some((x, y)) = point {
+                    self.use_spell(battle, "invis", x, y);
+                    if single_cast {
+                        return;
+                    }
                 }
             }
         }
@@ -2095,7 +2271,7 @@ impl AttackPlan {
             let work = battle
                 .visible_buildings()
                 .any(|b| b.alive && b.counted && b.edge_distance(cx, cy) < 7.0);
-            if units.len() >= 6 && (!work || avg_hp < self.p("recall_hp")) {
+            if cluster_len >= 6 && (!work || avg_hp < self.p("recall_hp")) {
                 self.use_spell(battle, "recall", cx, cy);
                 if single_cast {
                     return;
@@ -2114,7 +2290,8 @@ impl AttackPlan {
                 })
                 .collect();
             if !big.is_empty() {
-                let (x, y) = centroid(battle, &big);
+                let (x, y) = dominant_unit_cluster(battle, &big, 4.5, 0.5, false)
+                    .map_or_else(|| centroid(battle, &big), |c| (c.lead_x, c.lead_y));
                 self.use_spell(battle, "clone", x, y);
                 if single_cast {
                     return;
@@ -2125,29 +2302,110 @@ impl AttackPlan {
             && t - self.main_at > self.p("haste_after")
             && t - self.last("haste") > self.p("haste_gap")
         {
-            self.use_spell(battle, "haste", cx, cy);
+            self.use_spell(battle, "haste", lead_x, lead_y);
             if single_cast {
                 return;
             }
         }
-        if have(self, "iceblock") && avg_hp < 0.45 && t - self.last("iceblock") > 8.0 {
-            self.use_spell(battle, "iceblock", cx, cy);
-            if single_cast {
-                return;
-            }
-        }
-        if have(self, "poison") {
-            let foes: Vec<_> = battle
-                .defenders_pool()
-                .filter(|d| d.alive && t >= d.active_at && d.dist(cx, cy) < 7.0)
+        if have(self, "iceblock") && t - self.last("iceblock") > 8.0 {
+            const ICEBLOCK_RADIUS: f64 = 5.0;
+            let world = battle.catalog.world as f64;
+            let live_dps: Vec<UnitRef> = battle
+                .attackers_pool()
+                .filter(|u| {
+                    u.alive
+                        && u.name_id != Name::Totem
+                        && u.name_id != Name::Healer
+                        && !matches!(u.kind, Tag::Pet | Tag::SiegeIdle)
+                })
                 .map(Unit::reference)
                 .collect();
-            if foes.len() as f64 >= self.p("poison_min")
-                || foes.iter().any(|r| battle.unit(*r).is_hero)
-            {
-                let x = foes.iter().map(|r| battle.unit(*r).x).sum::<f64>() / foes.len() as f64;
-                let y = foes.iter().map(|r| battle.unit(*r).y).sum::<f64>() / foes.len() as f64;
-                self.use_spell(battle, "poison", x, y);
+            let mut best_cast: Option<(f64, (f64, f64))> = None;
+            for &tank_ref in units {
+                let tank = battle.unit(tank_ref);
+                if !tank.alive || t < tank.frozen_until {
+                    continue;
+                }
+                let is_frontline = tank.is_hero
+                    || is_tank(&tank.name)
+                    || matches!(
+                        tank.name.as_str(),
+                        "Root Rider" | "Super Yeti" | "Yeti" | "Electro Titan" | "Meteor Golem"
+                    );
+                let frac = tank.hp / tank.max_hp.max(1.0);
+                if !is_frontline || frac >= 0.50 {
+                    continue;
+                }
+                let mut heavy_lock = false;
+                let mut total_locks = 0_usize;
+                let mut lock_x = 0.0;
+                let mut lock_y = 0.0;
+                for b in battle.visible_buildings() {
+                    if !b.alive {
+                        continue;
+                    }
+                    let Some(w) = &b.weapon else {
+                        continue;
+                    };
+                    if w.target != Some(tank_ref) && !w.multi.contains(&tank_ref) {
+                        continue;
+                    }
+                    total_locks += 1;
+                    lock_x += b.x;
+                    lock_y += b.y;
+                    if matches!(b.key.as_str(), "mono" | "scatter" | "revenge" | "th")
+                        || (b.key == "inferno" && b.mode.as_deref() != Some("multi"))
+                    {
+                        heavy_lock = true;
+                    }
+                }
+                if !heavy_lock && total_locks < 2 {
+                    continue;
+                }
+                // Try direct cast on tank, and also a forward-shifted center toward locking
+                // defenses so backline DPS stays outside the 5.0-tile freeze circle.
+                let mut candidates = vec![(tank.x, tank.y)];
+                if total_locks > 0 {
+                    let dx = lock_x / total_locks as f64 - tank.x;
+                    let dy = lock_y / total_locks as f64 - tank.y;
+                    let d = py_hypot(dx, dy);
+                    if d > 1e-6 {
+                        let shift = 3.8_f64.min(d);
+                        candidates.push((
+                            (tank.x + (dx / d) * shift).clamp(0.6, world - 0.6),
+                            (tank.y + (dy / d) * shift).clamp(0.6, world - 0.6),
+                        ));
+                    }
+                }
+                for (ix, iy) in candidates {
+                    if tank.dist(ix, iy) > ICEBLOCK_RADIUS - 0.3 {
+                        continue;
+                    }
+                    let mut unfrozen_dps_count = 0_usize;
+                    let mut unfrozen_dps_housing = 0_i64;
+                    for &ally_ref in &live_dps {
+                        if ally_ref == tank_ref {
+                            continue;
+                        }
+                        let ally = battle.unit(ally_ref);
+                        if t < ally.frozen_until {
+                            continue;
+                        }
+                        if ally.dist(ix, iy) > ICEBLOCK_RADIUS + 0.1 {
+                            unfrozen_dps_count += 1;
+                            unfrozen_dps_housing += unit_cluster_weight(ally);
+                        }
+                    }
+                    if unfrozen_dps_count >= 2 || unfrozen_dps_housing >= 30 {
+                        let score = (unfrozen_dps_housing as f64) + (1.0 - frac) * 20.0;
+                        if best_cast.is_none_or(|(prev, _)| score > prev) {
+                            best_cast = Some((score, (ix, iy)));
+                        }
+                    }
+                }
+            }
+            if let Some((_, (ix, iy))) = best_cast {
+                self.use_spell(battle, "iceblock", ix, iy);
                 if single_cast {
                     return;
                 }
@@ -2363,13 +2621,8 @@ pub fn centroid(battle: &Battle, units: &[UnitRef]) -> (f64, f64) {
 pub fn totem_radius(battle: &Battle) -> f64 {
     let level = battle
         .plan
-        .attack()
-        .and_then(|plan| {
-            plan.spell_levels
-                .iter()
-                .find(|(name, _)| name == "Totem Spell")
-                .and_then(|(_, level)| level.clone())
-        })
+        .spell_level("Totem Spell")
+        .cloned()
         .filter(|level| match level {
             Level::Int(value) => *value != 0,
             Level::Text(value) => !value.is_empty(),
@@ -2399,10 +2652,7 @@ pub fn threats_near(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<(Buildi
             if !b.alive
                 || b.weapon.is_none()
                 || b.disabled(battle.t)
-                || battle
-                    .plan
-                    .attack()
-                    .is_some_and(|plan| plan.snipe_claimed.contains(&b.id))
+                || battle.plan.snipe_claimed_contains(b.id)
             {
                 return None;
             }
@@ -2414,4 +2664,5 @@ pub fn threats_near(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<(Buildi
 
 pub fn entity_is_defense(battle: &Battle, target: EntityRef) -> bool {
     matches!(target, EntityRef::Building(id) if battle.building(id).is_defense)
+        || matches!(target, EntityRef::Unit(id) if Battle::is_defending_warden_statue(battle.unit(id)))
 }

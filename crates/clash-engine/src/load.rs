@@ -39,6 +39,17 @@ pub fn flyer_range(env: &Json) -> String {
 }
 
 fn status_source(key: &str) -> StatusSource {
+    if key == "poison" {
+        return StatusSource::Static("poison");
+    }
+    if key == "innate" {
+        return StatusSource::Static("innate");
+    }
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = key.parse::<usize>() {
+            return StatusSource::Unit(UnitId(id));
+        }
+    }
     if let Ok(Json::Arr(parts)) = json::parse(key) {
         if parts.len() == 2 && parts[0].str() == "field" {
             return StatusSource::Field(parts[1].i64());
@@ -1145,6 +1156,7 @@ impl Resolver {
             burst_left: n.field("burst_left").integer(),
             ammunition: n.field("ammunition").optional_integer(),
             ammo_time: n.field("ammo_time").number(),
+            cache: WeaponCache::default(),
         };
         result
     }
@@ -1324,6 +1336,7 @@ impl Resolver {
             extra: self.unit_extra(n.field("extra")),
             damage_dealt: n.field("damage_dealt").number(),
             in_pool: true,
+            cache: UnitCache::default(),
         };
         result
     }
@@ -1451,6 +1464,8 @@ impl Resolver {
             rage_until: n.field("rage_until").number(),
             rage_speed: n.field("rage_speed").number(),
             repair_boost: n.field("repair_boost").number(),
+            speed: 0.0,
+            repair_per_hit: 0.0,
         };
         result
     }
@@ -1873,6 +1888,10 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
         wall_tiles_standard,
         target_pool_scratch: Vec::new(),
         actor_scratch: Vec::new(),
+        sep_units_scratch: Vec::new(),
+        sep_neighbors_scratch: Vec::new(),
+        defense_scratch: Vec::new(),
+        fields_keep_scratch: Vec::new(),
         entity_scratch: Vec::new(),
         wall_contact_scratch: Vec::new(),
         spare_bucket_members: Vec::new(),
@@ -2013,7 +2032,10 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
         banner_tiles: tiles(s.field("_banner_tiles")),
         nd_version,
         nd_cache: no_deploy.clone(),
+        nd_bitmap_version: None,
+        nd_oob_cache: std::collections::HashSet::new(),
         nd_bitmap: Vec::new(),
+        initial_nd_bitmap: Vec::new(),
         no_deploy,
         dt_version: None,
         // set from _dt_version after construction (cache rebuilt there)
@@ -2055,13 +2077,30 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
             indices
         },
         buckets: Vec::new(),
+        bucket_grid: [crate::battle::NO_BUCKET; 169],
         bucket_indices: HashMap::default(),
         buckets_initialized: false,
+        buckets_dirty: true,
+        aura_sources: Vec::new(),
+        has_crown: false,
+        any_active_aura: false,
         guardian: s
             .optional("guardian")
             .and_then(|n| resolver.optional_unit_ref(n)),
+        spatial: Arc::new(crate::compiled::StaticSpatialGrid::default()),
+        spatial_scratch: Vec::new(),
+        aura_dense_scratch: Vec::new(),
+        min_pending_at: f64::INFINITY,
+        pending_seq: 0,
+        replay: None,
+        telemetry: None,
         unknown_scalars: Vec::new(),
     };
+    battle.min_pending_at = battle
+        .pending
+        .iter()
+        .map(|p| p.at)
+        .fold(f64::INFINITY, f64::min);
     let known_scalars = &[
         "modifier",
         "def_mult",
@@ -2130,6 +2169,7 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
     if battle.nd_version != Some(battle.grid.version) {
         battle.nd_version = None;
     }
+    battle.populate_runtime_caches();
     if dt_version == Some(battle.grid.version) {
         battle.deploy_tiles();
     }
@@ -2147,9 +2187,16 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
             .fail("shared unit counter precedes an exported unit id");
     }
     if let Plan::Playbook(plan) = &battle.plan {
-        let mut loaded = (**plan).clone();
-        loaded.sync_scouting(&battle);
-        battle.plan = Plan::Playbook(Box::new(loaded));
+        let placeholder = Plan::Running(RunningPlan {
+            config: Arc::clone(&plan.attack.config),
+            snipe_claimed: plan.attack.snipe_claimed.clone(),
+            cc_released: plan.attack.cc_released,
+        });
+        let mut active = std::mem::replace(&mut battle.plan, placeholder);
+        if let Plan::Playbook(loaded) = &mut active {
+            loaded.sync_scouting(&battle);
+        }
+        battle.plan = active;
     }
     battle
 }

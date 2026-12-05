@@ -23,11 +23,49 @@ const NEIGHBORS: [(isize, isize); 8] = [
 const NO_NEIGHBOR: u32 = u32::MAX;
 const BLOCKED: u8 = 1;
 const WALL: u8 = 2;
-// Bound distance/frontier storage independently of Python's observable cache.
-// At 100 x 100 cells, 64 distance arrays contain 2.44 MiB of f32 values.
+// Bound distance/frontier storage for L3-cache locality across parallel workers.
+// At 100 x 100 cells, 64 distance arrays contain ~2.44 MiB of f32 values.
 const MAX_STORED_FIELDS: usize = 64;
 // pathing.py:96-99: check [ci, nj] before [ni, cj] for each diagonal.
 const DIAGONAL_CORNERS: [(usize, usize); 4] = [(2, 0), (3, 0), (2, 1), (3, 1)];
+
+/// Symmetric, decrease-only wall traversal cost that keeps diagonal wall entry/exit
+/// consistent with cardinal thickness while matching CoC's passable diagonal wall seams.
+#[inline]
+fn wall_step_cost(
+    from: usize,
+    to: usize,
+    q: usize,
+    wall_cell: usize,
+    cell_flags: &[u8],
+    neighbors: &[u32; 8],
+    wall_extra: f64,
+) -> f64 {
+    if wall_extra == 0.0 {
+        return 0.0;
+    }
+    let to_wall = cell_flags[wall_cell] & WALL != 0;
+    let mut extra = if to_wall { wall_extra } else { 0.0 };
+    if q >= 4 {
+        let (along_y, along_x) = DIAGONAL_CORNERS[q - 4];
+        let c1_wall = cell_flags[neighbors[along_y] as usize] & WALL != 0;
+        let c2_wall = cell_flags[neighbors[along_x] as usize] & WALL != 0;
+        if (c1_wall || c2_wall) && ((cell_flags[from] & WALL != 0) != (cell_flags[to] & WALL != 0))
+        {
+            // Entering/exiting a 1x1 wall diagonally pays 0.5*wall_extra on each edge
+            // so total diagonal traversal matches cardinal 2*wall_extra thickness.
+            extra += 0.5 * wall_extra;
+        }
+    }
+    extra
+}
+
+#[inline]
+fn cell_in_spans(spans: &[GoalSpan], cell: usize) -> bool {
+    spans
+        .iter()
+        .any(|span| cell >= span.start && cell < span.end)
+}
 
 // Cache indices remain valid until the next prune.
 #[derive(Clone, Copy)]
@@ -182,6 +220,19 @@ impl CacheKey {
         match identity {
             TargetIdentity::Breaker(building) => return Self::Breaker(building),
             TargetIdentity::Rubble(building) => return Self::Rubble(building, float_key(reach)),
+            TargetIdentity::Unit(_) => {
+                // Quantize moving-unit chase targets to half-tile cell centers so
+                // consecutive ticks while the target stays in one cell reuse cached fields.
+                let qx = (cx * RES as f64).floor() / RES as f64;
+                let qy = (cy * RES as f64).floor() / RES as f64;
+                return Self::Target {
+                    identity,
+                    x: float_key(qx),
+                    y: float_key(qy),
+                    reach: float_key(reach),
+                    wall_extra: float_key(wall_extra),
+                };
+            }
             _ => {}
         }
         Self::Target {
@@ -628,7 +679,15 @@ impl Grid {
         let geometry = (cx.to_bits(), cy.to_bits(), half.to_bits(), reach.to_bits());
         if inserted || entry.goal_geometry != geometry {
             let mut goals = Vec::new();
-            for_each_goal_cell(self.n, cx, cy, half, reach, |cell| goals.push(cell));
+            if !matches!(identity, TargetIdentity::Unit(_)) {
+                let goal_index = self.building_goal_index(cx, cy, half, reach);
+                for span in &self.building_goals[goal_index] {
+                    goals.extend(span.start..span.end);
+                }
+            } else {
+                for_each_goal_cell(self.n, cx, cy, half, reach, |cell| goals.push(cell));
+            }
+            let entry = &mut self.cache[field.0];
             same_goals = !inserted && same_cost && entry.goals == goals;
             entry.goals = goals;
             entry.goal_geometry = geometry;
@@ -705,32 +764,42 @@ impl Grid {
         self.pool_geometry.clear();
         self.pool_geometry.extend_from_slice(geometry);
         self.pool_reach = Some(float_key(reach));
-        self.pool_goals.clear();
-        self.pool_spans.clear();
         if self.pool_goal_mask.is_empty() {
             self.pool_goal_mask.resize(self.n * self.n, false);
         } else {
-            self.pool_goal_mask.fill(false);
+            for span in &self.pool_spans {
+                self.pool_goal_mask[span.start..span.end].fill(false);
+            }
         }
+        self.pool_goals.clear();
+        self.pool_spans.clear();
+        let mut min_cell = self.pool_goal_mask.len();
+        let mut max_cell = 0;
         for &(cx, cy, half) in geometry {
             let index = self.building_goal_index(cx, cy, half, reach);
             self.pool_goals.push(index);
             for span in &self.building_goals[index] {
+                if span.start < min_cell {
+                    min_cell = span.start;
+                }
+                if span.end > max_cell {
+                    max_cell = span.end;
+                }
                 self.pool_goal_mask[span.start..span.end].fill(true);
             }
         }
         // Cache the union as well as each building's ordered goals. Only the
         // global minimum and membership use this union, so overlap/order has
         // no effect on costs or first-argmin ties. Repairs use separate marks.
-        // Build runs in one grid scan rather than sorting all building spans.
-        let mut start = 0;
-        while start < self.pool_goal_mask.len() {
+        // Build runs in one bounded scan rather than scanning the full grid.
+        let mut start = min_cell;
+        while start < max_cell {
             if !self.pool_goal_mask[start] {
                 start += 1;
                 continue;
             }
             let mut end = start + 1;
-            while end < self.pool_goal_mask.len() && self.pool_goal_mask[end] {
+            while end < max_cell && self.pool_goal_mask[end] {
                 end += 1;
             }
             self.pool_spans.push(GoalSpan { start, end });
@@ -738,9 +807,9 @@ impl Grid {
         }
     }
 
-    /// Settle each candidate independently. `building_costs` deliberately stops
-    /// at the cheapest goal in the union and returns INF for more costly goals;
-    /// those sentinels must not be interpreted as unreachable by list ranking.
+    /// Settle all candidate buildings in a SINGLE bounded Dijkstra expansion from
+    /// `(x, y)`, stopping as soon as every candidate's minimum cost is below the
+    /// frontier minimum.
     pub fn exact_building_costs(
         &mut self,
         x: f64,
@@ -749,12 +818,140 @@ impl Grid {
         geometry: &[(f64, f64, f64)],
         reach: f64,
     ) -> Vec<f64> {
-        geometry
-            .iter()
-            .map(|&building| {
-                f64::from(self.building_costs(x, y, wall_extra, &[building], reach)[0])
-            })
-            .collect()
+        if geometry.is_empty() {
+            return Vec::new();
+        }
+        let _profile = self.profile_span("source");
+        self.prepare_building_goals(geometry, reach);
+        let field = self.source_field(x, y, wall_extra);
+        let storage = self.cache[field.0].storage.expect("source field storage");
+        let entry = &mut self.field_storage[storage];
+        let count = self.pool_goals.len();
+        let mut bests = vec![INF; count];
+        let mut threshold = 0.0_f32;
+        for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
+            let mut best = INF;
+            for span in &self.building_goals[goal_idx] {
+                for &distance in &entry.distances[span.start..span.end] {
+                    if distance < best {
+                        best = distance;
+                    }
+                }
+            }
+            bests[idx] = best;
+            if best > threshold {
+                threshold = best;
+            }
+        }
+        let mut pops = 0_u64;
+        while let Some(key) = entry.frontier.min_key() {
+            if f32::from_bits(key) > threshold {
+                break;
+            }
+            if self.profile_enabled {
+                pops += 1;
+            }
+            if let Some((distance, cell)) =
+                entry.expand(&self.cell_flags, &self.move_masks, &self.neighbors)
+            {
+                if self.pool_goal_mask[cell] {
+                    let mut new_max = 0.0_f32;
+                    for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
+                        if distance < bests[idx]
+                            && cell_in_spans(&self.building_goals[goal_idx], cell)
+                        {
+                            bests[idx] = distance;
+                        }
+                        if bests[idx] > new_max {
+                            new_max = bests[idx];
+                        }
+                    }
+                    threshold = new_max;
+                }
+            }
+        }
+        if self.profile_enabled {
+            field_profile::work(self.profile_row("source"), pops, 0);
+        }
+        bests.into_iter().map(f64::from).collect()
+    }
+
+    /// Mathematically exact Rule-of-3 multi-goal expansion: stops the instant
+    /// `frontier.min_key() > min_i(cost_i + extra_penalty_i) + noise`, because
+    /// no unsettled candidate can ever beat the winning candidate's score.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_building_costs_bounded(
+        &mut self,
+        x: f64,
+        y: f64,
+        wall_extra: f64,
+        geometry: &[(f64, f64, f64)],
+        reach: f64,
+        primary: usize,
+        extra_penalty: f64,
+        noise: f64,
+    ) -> &[f32] {
+        self.building_costs.clear();
+        if geometry.is_empty() {
+            return &self.building_costs;
+        }
+        let _profile = self.profile_span("source");
+        self.prepare_building_goals(geometry, reach);
+        let field = self.source_field(x, y, wall_extra);
+        let storage = self.cache[field.0].storage.expect("source field storage");
+        let entry = &mut self.field_storage[storage];
+        let noise_margin = noise as f32 + 1e-3_f32;
+        let mut best_bound = INF;
+        for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
+            let mut best = INF;
+            for span in &self.building_goals[goal_idx] {
+                for &distance in &entry.distances[span.start..span.end] {
+                    if distance < best {
+                        best = distance;
+                    }
+                }
+            }
+            self.building_costs.push(best);
+            if best < INF {
+                let pen = ((idx + 1).saturating_sub(primary) as f64 * extra_penalty) as f32;
+                let bound = best + pen + noise_margin;
+                if bound < best_bound {
+                    best_bound = bound;
+                }
+            }
+        }
+        let mut pops = 0_u64;
+        while let Some(key) = entry.frontier.min_key() {
+            if f32::from_bits(key) > best_bound {
+                break;
+            }
+            if self.profile_enabled {
+                pops += 1;
+            }
+            if let Some((distance, cell)) =
+                entry.expand(&self.cell_flags, &self.move_masks, &self.neighbors)
+            {
+                if self.pool_goal_mask[cell] {
+                    for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
+                        if distance < self.building_costs[idx]
+                            && cell_in_spans(&self.building_goals[goal_idx], cell)
+                        {
+                            self.building_costs[idx] = distance;
+                            let pen =
+                                ((idx + 1).saturating_sub(primary) as f64 * extra_penalty) as f32;
+                            let bound = distance + pen + noise_margin;
+                            if bound < best_bound {
+                                best_bound = bound;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.profile_enabled {
+            field_profile::work(self.profile_row("source"), pops, 0);
+        }
+        &self.building_costs
     }
 
     pub fn building_costs(
@@ -875,21 +1072,29 @@ impl Grid {
         // pathing.py:307-324: preserve neighbor order, f64 step arithmetic
         // and the relaxation's blocked/corner rules.
         let mut moves = self.move_masks[cell];
+        let cell_neighbors = &self.neighbors[cell];
         while moves != 0 {
             let q = moves.trailing_zeros() as usize;
             moves &= moves - 1;
-            let next = self.neighbors[cell][q] as usize;
+            let next = cell_neighbors[q] as usize;
             if distances[next] >= INF {
                 continue;
             }
-            let mut cost = if q < 4 {
+            let base = if q < 4 {
                 0.5
             } else {
                 2.0_f64.sqrt() / RES as f64
             };
-            if self.wall[next] {
-                cost += wall_extra;
-            }
+            let cost = base
+                + wall_step_cost(
+                    cell,
+                    next,
+                    q,
+                    next,
+                    &self.cell_flags,
+                    cell_neighbors,
+                    wall_extra,
+                );
             let distance = f64::from(distances[next]) + cost;
             if distance < best {
                 best = distance;
@@ -1263,11 +1468,18 @@ impl FieldStorage {
             // pathing.py:100-110: source fields charge the entered cell's
             // wall; backward fields charge the current cell's wall. Repairs
             // use this same direction and add wall cost before the distance.
-            let mut cost = if q < 4 { 0.5 } else { diagonal };
+            let base = if q < 4 { 0.5 } else { diagonal };
             let wall_cell = if self.forward { next } else { index };
-            if cell_flags[wall_cell] & WALL != 0 {
-                cost += self.wall_extra;
-            }
+            let cost = base
+                + wall_step_cost(
+                    index,
+                    next,
+                    q,
+                    wall_cell,
+                    cell_flags,
+                    neighbors,
+                    self.wall_extra,
+                );
             let candidate: f64 = f64::from(distance) + cost;
             // Compare in f64 BEFORE either the distance or heap key is
             // rounded to f32. Even an equal rounded value is pushed.

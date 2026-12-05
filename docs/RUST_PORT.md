@@ -1,83 +1,74 @@
-# Rust reference engine (2026-10-25)
+# Rust reference engine and build contract
 
-Rust is the executable reference and supported workflows are Rust only. The
-earlier cleanup inventory is retained in [CLEANUP_G4.md](CLEANUP_G4.md).
-Python parity is retired. Preserve the separate v29
-baseline and its unsupported-content checks.
+Rust is the executable reference and all supported workflows are Rust only.
+Python parity and legacy compatibility forwarder binaries are retired; historical
+cleanup receipts are archived in [history/CLEANUP_G4.md](history/CLEANUP_G4.md)
+and [history/PRIOR_EXPERIMENTS.md](history/PRIOR_EXPERIMENTS.md).
 
-G1/G2 now use the root Cargo workspace. The checked WSL compiler is
-`rustc 1.99.1 (58cf8f9c3 2026-10-13)`; no older MSRV is claimed and no toolchain
-components are downloaded by verification. There is one lockfile and one release
-profile. `cargo tree -p clash-engine --offline` contains only `clash-data` and
-`clash-layout`.
+The root Cargo workspace has one lockfile, one release profile, zero external
+Rust dependencies, and forbids `unsafe` code. `cargo tree -p clash-engine --offline`
+contains only `clash-data` and `clash-layout`.
 
 | Owner | Source paths |
 | --- | --- |
 | Data, parser, catalog, wire/hash helpers, snapshot readers | `crates/clash-data/src/` |
-| Layout model, admission, geometry, runtime rules | `crates/clash-layout/src/` |
+| Layout model, admission, geometry, runtime rules, renderer | `crates/clash-layout/src/` |
 | Battle runtime and attacker executor | `crates/clash-engine/src/`, including `plans/attacker.rs` |
-| Army composition and playbook compilation/fitting | `crates/clash-plans/src/` |
+| Army composition, move registry and playbook compilation/fitting | `crates/clash-plans/src/` |
 | Scoring and scouting | `crates/clash-scoring/src/` |
-| Army/base search, fidelity, video | `crates/clash-{armysearch,basesearch,fidelity,vidmine}/src/` |
-| Catalog construction, battle logs/snapshots and digitization | `crates/clash-dataimport/src/` |
-| Playbook evidence, authoring queues and research jobs | `crates/clash-playbook-tools/src/` |
-| CLI dispatch, jobs, checks and local rule derivation | `crates/clash-cli/src/` |
+| Army and base search | `crates/clash-{armysearch,basesearch}/src/` |
+| Catalog construction, account caps and keyless battle logs | `crates/clash-dataimport/src/` |
+| CLI dispatch, jobs, golden/move checks and local rule derivation | `crates/clash-cli/src/` |
 
-Rule import orchestration stays in CLI. Shared
-share-code parsing and snapshot/hash semantics are data-owned; observed-build
-construction remains fidelity-owned. Engine private tests read frozen synthetic
-prepared plans in `fixtures/playbooks/executor.jsonl`; plans tests separately
-check that compiling those inputs reproduces the same plans.
+Rule import orchestration stays in `clash-cli`. Shared share-code parsing and
+snapshot/hash semantics are `clash-data`-owned. Engine private tests read frozen
+synthetic prepared plans in `fixtures/playbooks/executor.jsonl`; `clash-plans`
+tests separately check that compiling those inputs reproduces the same plans.
 
-The regression gate is the 868-case Rust golden suite, documented in
-[GOLDEN.md](GOLDEN.md). It freezes complete per-tick traces and outcomes against
-committed fixtures and catalog data. Intended changes require reviewed case
-changes and an explicit re-record; matching averages is insufficient.
+The regression gate is the 868-case battle golden suite plus the compiled-plan
+golden suite, documented in [GOLDEN.md](GOLDEN.md). It freezes complete per-tick
+traces and outcomes against committed fixtures and catalog data. Intended
+mechanics or data changes require audited diffs and an explicit re-record note;
+matching averages is insufficient.
 
 ## Build and check
 
-The engine is std-only, forbids unsafe code, and needs no downloads:
+The workspace is std-only, forbids unsafe code, and needs no downloads:
 
 ```sh
-. ~/.cargo/env
 export CARGO_TARGET_DIR=/tmp/clash-target-ws
 export CLASH_CATALOG="$PWD/data/generated/catalog.json"
 cargo build --workspace --all-targets --release --locked --offline --manifest-path Cargo.toml
-/tmp/clash-target-ws/release/clash compile custom:user-rr-oct25 0 123 /tmp/plan.json --root "$PWD"
-/tmp/clash-target-ws/release/clash guardian-check
-/tmp/clash-target-ws/release/clash armysearch-proof --root "$PWD" --out /tmp/armysearch-proof
-/tmp/clash-target-ws/release/clash golden check fixtures/golden/cases.jsonl fixtures/golden/expected.jsonl --threads 4
+"$CARGO_TARGET_DIR/release/clash" compile custom:user-rr-oct25 0 123 /tmp/plan.json --root "$PWD"
+"$CARGO_TARGET_DIR/release/clash" guardian-check
+"$CARGO_TARGET_DIR/release/clash" armysearch-proof --root "$PWD" --out /tmp/armysearch-proof
+"$CARGO_TARGET_DIR/release/clash" golden check fixtures/golden/cases.jsonl fixtures/golden/expected.jsonl --threads 4
 cargo fmt --manifest-path Cargo.toml --all -- --check
 scripts/verify.sh /tmp/clash-target-ws
 ```
 
-The gate can also be invoked from `/tmp` using the absolute script path. It
-passes absolute catalog, fixture, root, account and temporary report paths;
-failing build/test/check commands propagate their exit status directly. Battle
-goldens run at one and four workers. Armysearch checks one/four/sixteen workers;
-the full M2 proof checks one/four/sixteen/one workers. Clippy is strict with
-`-D warnings`; unavailable components and failing checks fail the gate without
-installing anything. Earlier Clippy limitations in G1/G2/G4 receipts are dated
-history, not the current gate policy.
+The gate can also be invoked from outside the repo using the absolute script
+path. It passes absolute catalog, fixture, root, account and temporary report
+paths; failing build/test/check commands propagate their exit status directly.
+Battle goldens run at one and four workers. Armysearch checks one/four/sixteen
+workers; the M2 basesearch proof checks one/four/sixteen/one workers. Clippy is
+strict with `-D warnings`; unavailable components and failing checks fail the
+gate without installing anything.
 
-`clash` exposes `fidelity`, `video`, `dataimport` and `playbook` namespaces.
-`simulate run|trace|jobs|bench`, `plan compile|check`,
-`armysearch run|proof`, and `basesearch proof` are additional aliases. Native
-base search also provides `run`, `smoke` and `proof-completion`. The
-`baselab-engine`, `fidelity`, and `vidmine` binaries simply forward arguments.
-See [RESTRUCTURE_LOG.md](RESTRUCTURE_LOG.md) for the complete rename inventory
-and frozen hashes. No Python source was changed or executed in G1/G2.
+`clash` exposes `dataimport`, `playbook moves`, `simulate`, `plan`,
+`armysearch`, `basesearch`, `layout`, `golden`, `compile`, `score`, `jobs`,
+`trace-job`, `bench-runner`, and `guardian-check`.
 
-On Windows use `target/release/clash.exe` and the same catalog
-and golden files. Both platforms must reproduce the same expectations. A Windows
-mismatch must be investigated, not accepted as another platform baseline.
+On Windows use `release/clash.exe` and the same catalog and golden files. Both
+Windows and Linux/WSL must reproduce identical golden traces; any platform
+mismatch must be investigated rather than accepted as a separate baseline.
 
 ## Runtime contract
 
 - `setup.rs` constructs worker-local battles; `runner.rs` preserves input/result
   order across threads. `compile.rs` builds and validates native plans.
 - Battles use a 0.1-second tick and half-tile, eight-neighbour lazy Dijkstra
-  navigation fields (`grid.rs`). This differs from the preserved v29 engine.
+  navigation fields (`grid.rs`).
 - `detmath.rs` provides fixed musl-derived sin/cos/atan2/pow/exp algorithms.
   `geom.rs` retains compensated hypot and rounding. Use these wrappers, preserve
   arithmetic and iteration order, and avoid platform transcendental functions.
@@ -89,21 +80,19 @@ mismatch must be investigated, not accepted as another platform baseline.
 
 ## Inputs and scoring
 
-`data/generated/catalog.json` supplies resolved game statistics; the minimal sourced
-siege-cap table is `data/generated/clan_castle.json`. Synthetic default search targets
-are committed under `data/generated/target17.json` and `target18.json`. No wiki mirror
-or generated `output/` file is required. Explicit paths, such as `--manifest`,
-`--catalog`, `--account`, score bundles and `BASELAB_CALIBRATION`, remain inputs
-chosen by the caller. Existing tracked account/library defaults are retained;
-new personal profiles must stay outside Git.
+`data/generated/catalog.json` supplies resolved game statistics; the minimal
+sourced siege-cap table is `data/generated/clan_castle.json`. Synthetic default
+search targets are committed under `data/generated/target17.json` and
+`target18.json`. No wiki mirror or generated `output/` file is required.
+Explicit paths, such as `--manifest`, `--catalog`, `--account`, score bundles
+and `BASELAB_CALIBRATION`, remain caller-selected. Personal profiles stay
+outside Git in `private/`.
 
-Army search accepts TH16–18 account snapshots through `--account FILE`; omission
-uses the existing user's TH16 account. Capacities come from the account's actual
-camp/factory/castle levels. A manifest's top-level `modifier` accepts null,
-`legend3`, `legend2`, or `legend1` and follows scenarios, jobs, cache identity,
-replays and reports. Army-search best-of-completed-side estimates remain oracle
-estimates; the scorer's visible policy is documented separately.
+Army search accepts TH16–18 account snapshots through `--account FILE`.
+Capacities come from the account's actual camp/factory/castle levels. A
+manifest's top-level `modifier` accepts null, `legend3`, `legend2`, or `legend1`
+and follows scenarios, jobs, cache identity, replays and reports.
 
-`score` defaults to `scout_policy: "visible"`; `random` and the labelled `oracle`
-upper bound are explicit alternatives. See [SCOUTING.md](SCOUTING.md) for hidden
-priors, independent seeds, budgets and the TH18 development comparison.
+`score` defaults to `scout_policy: "visible"`; `random` and the labelled
+`oracle` upper bound are explicit alternatives. See [SCOUTING.md](SCOUTING.md)
+for hidden priors, independent seeds and budgets.

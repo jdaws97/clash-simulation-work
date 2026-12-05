@@ -1,0 +1,380 @@
+{
+  "source": "https://assets.clashk.ing/static_data.json",
+  "captured_on": "2026-12-04",
+  "sha256": "46c99983b795f99a53039dd5b6469aee445e0438fb893e5af12004247644b5a1",
+  "town_hall": 19,
+  "cc_troop_capacity": 60,
+  "heroes": {
+    "Barbarian King": {
+      "level": 115,
+      "hitpoints": 13975,
+      "dps": 748,
+      "required_town_hall": 19
+    },
+    "Archer Queen": {
+      "level": 115,
+      "hitpoints": 3696,
+      "dps": 825,
+      "required_town_hall": 19
+    },
+    "Grand Warden": {
+      "level": 90,
+      "hitpoints": 2754,
+      "dps": 369,
+      "required_town_hall": 19
+    },
+    "Royal Champion": {
+      "level": 60,
+      "hitpoints": 4428,
+      "dps": 590,
+      "required_town_hall": 19
+    },
+    "Minion Prince": {
+      "level": 100,
+      "hitpoints": 4660,
+      "dps": 780,
+      "required_town_hall": 19
+    },
+    "Dragon Duke": {
+      "level": 30,
+      "hitpoints": 11275,
+      "dps": 420,
+      "required_town_hall": 19
+    }
+  },
+  "troops": {
+    "Barbarian": {
+      "level": 14,
+      "hitpoints": 330,
+      "dps": 54,
+      "required_town_hall": 19
+    },
+    "Archer": {
+      "level": 15,
+      "hitpoints": 80,
+      "dps": 49,
+      "required_town_hall": 19
+    },
+    "Goblin": {
+      "level": 11,
+      "hitpoints": 186,
+      "dps": 92,
+      "required_town_hall": 19
+    },
+    "Giant": {
+      "level": 15,
+      "hitpoints": 3600,
+      "dps": 124,
+      "required_town_hall": 19
+    },
+    "Wall Breaker": {
+      "level": 15,
+      "hitpoints": 180,
+      "dps": 134,
+      "required_town_hall": 19
+    },
+    "Balloon": {
+      "level": 14,
+      "hitpoints": 1600,
+      "dps": 350,
+      "required_town_hall": 19
+    },
+    "Wizard": {
+      "level": 15,
+      "hitpoints": 350,
+      "dps": 330,
+      "required_town_hall": 19
+    },
+    "Healer": {
+      "level": 12,
+      "hitpoints": 2200,
+      "dps": -84,
+      "required_town_hall": 19
+    },
+    "Dragon": {
+      "level": 14,
+      "hitpoints": 6300,
+      "dps": 450,
+      "required_town_hall": 19
+    },
+    "P.E.K.K.A": {
+      "level": 14,
+      "hitpoints": 10000,
+      "dps": 1100,
+      "required_town_hall": 19
+    },
+    "Minion": {
+      "level": 15,
+      "hitpoints": 150,
+      "dps": 100,
+      "required_town_hall": 19
+    },
+    "Hog Rider": {
+      "level": 16,
+      "hitpoints": 2150,
+      "dps": 275,
+      "required_town_hall": 19
+    },
+    "Valkyrie": {
+      "level": 13,
+      "hitpoints": 3400,
+      "dps": 272,
+      "required_town_hall": 19
+    },
+    "Golem": {
+      "level": 16,
+      "hitpoints": 11800,
+      "dps": 140,
+      "required_town_hall": 19
+    },
+    "Witch": {
+      "level": 9,
+      "hitpoints": 750,
+      "dps": 300,
+      "required_town_hall": 19
+    },
+    "Lava Hound": {
+      "level": 9,
+      "hitpoints": 11000,
+      "dps": 26,
+      "required_town_hall": 19
+    },
+    "Bowler": {
+      "level": 11,
+      "hitpoints": 1050,
+      "dps": 180,
+      "required_town_hall": 19
+    },
+    "Baby Dragon": {
+      "level": 13,
+      "hitpoints": 2500,
+      "dps": 195,
+      "required_town_hall": 19
+    },
+    "Miner": {
+      "level": 13,
+      "hitpoints": 2350,
+      "dps": 215,
+      "required_town_hall": 19
+    },
+    "Super Barbarian": {
+      "level": 10,
+      "hitpoints": 1550,
+      "dps": 290,
+      "required_town_hall": 19
+    },
+    "Super Archer": {
+      "level": 11,
+      "hitpoints": 765,
+      "dps": 174,
+      "required_town_hall": 19
+    },
+    "Super Wall Breaker": {
+      "level": 11,
+      "hitpoints": 600,
+      "dps": 180,
+      "required_town_hall": 19
+    },
+    "Super Giant": {
+      "level": 11,
+      "hitpoints": 6300,
+      "dps": 235,
+      "required_town_hall": 19
+    },
+    "Yeti": {
+      "level": 9,
+      "hitpoints": 5300,
+      "dps": 410,
+      "required_town_hall": 19
+    },
+    "Sneaky Goblin": {
+      "level": 7,
+      "hitpoints": 410,
+      "dps": 200,
+      "required_town_hall": 19
+    },
+    "Super Miner": {
+      "level": 13,
+      "hitpoints": 5600,
+      "dps": 285,
+      "required_town_hall": 19
+    },
+    "Rocket Balloon": {
+      "level": 10,
+      "hitpoints": 1500,
+      "dps": 350,
+      "required_town_hall": 19
+    },
+    "Electro Dragon": {
+      "level": 10,
+      "hitpoints": 8000,
+      "dps": 545,
+      "required_town_hall": 19
+    },
+    "Inferno Dragon": {
+      "level": 13,
+      "hitpoints": 2900,
+      "dps": 93,
+      "required_town_hall": 19
+    },
+    "Super Valkyrie": {
+      "level": 13,
+      "hitpoints": 5100,
+      "dps": 435,
+      "required_town_hall": 19
+    },
+    "Dragon Rider": {
+      "level": 7,
+      "hitpoints": 6200,
+      "dps": 510,
+      "required_town_hall": 19
+    },
+    "Super Witch": {
+      "level": 9,
+      "hitpoints": 4450,
+      "dps": 510,
+      "required_town_hall": 19
+    },
+    "Ice Hound": {
+      "level": 9,
+      "hitpoints": 12500,
+      "dps": 30,
+      "required_town_hall": 19
+    },
+    "Super Bowler": {
+      "level": 11,
+      "hitpoints": 4000,
+      "dps": 330,
+      "required_town_hall": 19
+    },
+    "Super Dragon": {
+      "level": 12,
+      "hitpoints": 8800,
+      "dps": 557,
+      "required_town_hall": 19
+    },
+    "Headhunter": {
+      "level": 5,
+      "hitpoints": 560,
+      "dps": 145,
+      "required_town_hall": 19
+    },
+    "Super Wizard": {
+      "level": 11,
+      "hitpoints": 980,
+      "dps": 365,
+      "required_town_hall": 19
+    },
+    "Super Minion": {
+      "level": 12,
+      "hitpoints": 2500,
+      "dps": 415,
+      "required_town_hall": 19
+    },
+    "Flame Flinger": {
+      "level": 6,
+      "hitpoints": 2200,
+      "dps": 210,
+      "required_town_hall": 19
+    },
+    "Electro Titan": {
+      "level": 6,
+      "hitpoints": 10000,
+      "dps": 300,
+      "required_town_hall": 19
+    },
+    "Super Hog Rider": {
+      "level": 13,
+      "hitpoints": 2750,
+      "dps": 330,
+      "required_town_hall": 19
+    },
+    "Ruin Witch": {
+      "level": 5,
+      "hitpoints": 3300,
+      "dps": 29,
+      "required_town_hall": 19
+    },
+    "Root Rider": {
+      "level": 5,
+      "hitpoints": 6900,
+      "dps": 135,
+      "required_town_hall": 19
+    },
+    "Druid": {
+      "level": 7,
+      "hitpoints": 2000,
+      "dps": -125,
+      "required_town_hall": 19
+    },
+    "Thrower": {
+      "level": 5,
+      "hitpoints": 2800,
+      "dps": 240,
+      "required_town_hall": 19
+    },
+    "Super Yeti": {
+      "level": 9,
+      "hitpoints": 7600,
+      "dps": 560,
+      "required_town_hall": 19
+    },
+    "Meteor Golem": {
+      "level": 4,
+      "hitpoints": 20000,
+      "dps": 630,
+      "required_town_hall": 19
+    }
+  },
+  "spells": {
+    "Lightning Spell": {
+      "level": 14,
+      "damage": 760,
+      "duration": 0,
+      "radius": 2.0,
+      "required_town_hall": 19
+    },
+    "Healing Spell": {
+      "level": 13,
+      "damage": -85,
+      "duration": 12,
+      "radius": 5.0,
+      "required_town_hall": 19
+    },
+    "Poison Spell": {
+      "level": 13,
+      "damage": 400,
+      "duration": 0,
+      "radius": 4.0,
+      "required_town_hall": 19
+    },
+    "Haste Spell": {
+      "level": 8,
+      "damage": 0,
+      "duration": 0,
+      "radius": 5.0,
+      "required_town_hall": 19
+    },
+    "Bat Spell": {
+      "level": 9,
+      "damage": 0,
+      "duration": 0,
+      "radius": 2.2,
+      "required_town_hall": 19
+    },
+    "Totem Spell": {
+      "level": 5,
+      "damage": 0,
+      "duration": 0,
+      "radius": 5.0,
+      "required_town_hall": 19
+    },
+    "Heroic Spell": {
+      "level": 4,
+      "damage": 0,
+      "duration": 0,
+      "radius": 5.0,
+      "required_town_hall": 19
+    }
+  }
+}

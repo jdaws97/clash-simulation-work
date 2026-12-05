@@ -17,19 +17,21 @@ impl PyRandom {
     /// 32-bit words, least significant first (a zero seed gives the key [0]).
     pub fn new(seed: i64) -> Self {
         let mut value = seed.unsigned_abs();
-        let mut key = Vec::new();
+        let mut key = [0_u32; 2];
+        let mut len = 0;
         while value > 0 {
-            key.push(value as u32);
+            key[len] = value as u32;
+            len += 1;
             value >>= 32;
         }
-        if key.is_empty() {
-            key.push(0);
+        if len == 0 {
+            len = 1;
         }
         let mut rng = Self {
             mt: [0; N],
             index: N,
         };
-        rng.init_by_array(&key);
+        rng.init_by_array(&key[..len]);
         rng
     }
 

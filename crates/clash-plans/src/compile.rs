@@ -2456,16 +2456,20 @@ impl Compiler<'_> {
             0.0
         };
         let cc_capacity = if plan.at("clan_castle_level").is_null() {
-            55
+            if plan.at("town_hall").i64() <= 16 {
+                50
+            } else {
+                55
+            }
         } else if castle > 0 {
             self.get("Clan Castle", castle, "Troop Capacity") as i64
         } else {
             0
         };
-        let camp_cap = if plan.at("town_hall").i64() == 16 {
-            340
-        } else {
-            352
+        let camp_cap = match plan.at("town_hall").i64() {
+            ..=16 => 320,
+            17 => 340,
+            _ => 352,
         };
         Ok(Json::Obj(vec![
             ("camp".to_owned(), Json::Num(camp as f64)),
@@ -2768,10 +2772,20 @@ impl Compiler<'_> {
     // plans.py:841-928: an observed flag cannot grant a replay exception. Require
     // the logged recipe and its loadouts/stock to match the constructed plan.
     fn logged_exception(&self, plan: &Json, problem: &str) -> bool {
-        if !matches!(
-            problem,
-            "cc_spells 4 > 3.0" | "Greedy Raven is unavailable at Town Hall 17"
-        ) || !flag(plan, "observed")
+        // Observed TH17 defense replays include TH18 attackers (camp up to 352,
+        // 4 CC spells, Greedy Raven). Permit documented exact-matched logged replays
+        // while keeping strict TH17=340 enforcement on all non-logged/account plans.
+        let logged_th18_camp_at_th17 = problem
+            .strip_prefix("camp ")
+            .and_then(|rest| rest.strip_suffix(" > 340"))
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|camp| camp <= 352);
+        if !(logged_th18_camp_at_th17
+            || matches!(
+                problem,
+                "cc_spells 4 > 3.0" | "Greedy Raven is unavailable at Town Hall 17"
+            ))
+            || !flag(plan, "observed")
         {
             return false;
         }

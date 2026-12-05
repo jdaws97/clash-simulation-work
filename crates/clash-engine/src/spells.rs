@@ -44,43 +44,70 @@ fn affected(unit: &Unit) -> bool {
 
 // spells.py:258-280: snapshot original fields, preserve fields appended mid-tick.
 pub fn tick(battle: &mut Battle) {
-    let t = battle.t;
-    for field in &mut battle.fields {
-        if field.identity == 0 {
-            battle.field_identity += 1;
-            field.identity = battle.field_identity;
+    if !battle.fields.is_empty() {
+        let t = battle.t;
+        for field in &mut battle.fields {
+            if field.identity == 0 {
+                battle.field_identity += 1;
+                field.identity = battle.field_identity;
+            }
         }
-    }
-    // spells.py:270-287,765-783: tuple snapshots preserve object identity.
-    // A later Ice Block may update an already processed summon, so keep the
-    // live field slots until all callbacks have finished, then filter by index.
-    let count = battle.fields.len();
-    let mut keep = vec![false; count];
-    for (index, keep_field) in keep.iter_mut().enumerate() {
-        let mut field = battle.fields[index].clone();
-        if t < field.started {
-            *keep_field = true;
-            continue;
-        }
-        if field.kind == Tag::Tornado && t >= field.until {
-            traps::tornado_tick(battle, &mut field);
-            expire(battle, &field);
+        // spells.py:270-287,765-783: tuple snapshots preserve object identity.
+        // A later Ice Block may update an already processed summon, so keep the
+        // live field slots until all callbacks have finished, then filter by index.
+        let count = battle.fields.len();
+        let mut keep = std::mem::take(&mut battle.fields_keep_scratch);
+        keep.clear();
+        keep.resize(count, false);
+        for (index, keep_field) in keep.iter_mut().enumerate() {
+            if t < battle.fields[index].started {
+                *keep_field = true;
+                continue;
+            }
+            if battle.fields[index].kind == Tag::Burn
+                && battle.fields[index].extra.burn_tick == Some(t)
+            {
+                *keep_field = t < battle.fields[index].until;
+                if !*keep_field {
+                    let field = std::mem::replace(&mut battle.fields[index], Field::placeholder());
+                    expire(battle, &field);
+                    battle.fields[index] = field;
+                }
+                continue;
+            }
+            let clone_needed = matches!(
+                battle.fields[index].kind,
+                Tag::Burn | Tag::DefBurn | Tag::Jump
+            );
+            let mut field = if clone_needed {
+                battle.fields[index].clone()
+            } else {
+                std::mem::replace(&mut battle.fields[index], Field::placeholder())
+            };
+            if field.kind == Tag::Tornado && t >= field.until {
+                traps::tornado_tick(battle, &mut field);
+                expire(battle, &field);
+                battle.fields[index] = field;
+                continue;
+            }
+            let alive = apply(battle, &mut field);
+            *keep_field = alive && t < field.until;
+            if !*keep_field {
+                expire(battle, &field);
+            }
             battle.fields[index] = field;
-            continue;
         }
-        let alive = apply(battle, &mut field);
-        *keep_field = alive && t < field.until;
-        if !*keep_field {
-            expire(battle, &field);
+        if keep.iter().any(|&k| !k) {
+            let mut idx = 0;
+            battle.fields.retain(|_| {
+                let keep_this = idx >= count || keep[idx];
+                idx += 1;
+                keep_this
+            });
         }
-        battle.fields[index] = field;
+        keep.clear();
+        battle.fields_keep_scratch = keep;
     }
-    battle.fields = std::mem::take(&mut battle.fields)
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| *index >= count || keep[*index])
-        .map(|(_, field)| field)
-        .collect();
     poison_states(battle);
     clone_expiry(battle);
 }
@@ -141,9 +168,17 @@ pub fn apply(battle: &mut Battle, f: &mut Field) -> bool {
         Tag::Burn => burn(battle, f),
         // spells.py:465-494: pool damage does not stack or gain defense difficulty.
         Tag::DefBurn => {
+            let hits_unit = |field: &Field, u: &Unit| -> bool {
+                if u.flying {
+                    field.extra.hits_air || field.extra.src.is_none()
+                } else {
+                    field.extra.hits_ground || field.extra.src.is_none()
+                }
+            };
             if !f.extra.has_pulses || !pulses(f, t).is_empty() {
                 f.extra.victims = battle
                     .attackers_near_iter(f.x, f.y, f.radius)
+                    .filter(|reference| hits_unit(f, battle.unit(*reference)))
                     .map(|unit| unit.id)
                     .collect();
             }
@@ -153,29 +188,29 @@ pub fn apply(battle: &mut Battle, f: &mut Field) -> bool {
                     || u.underground
                     || u.extra.burn_tick == Some(t)
                     || !f.extra.victims.contains(&u.id)
+                    || !hits_unit(f, u)
                 {
                     continue;
                 }
-                let mut damage = None;
+                let mut best_damage: Option<f64> = None;
+                let mut best_src: Option<Source> = None;
                 for field in &battle.fields {
                     if field.kind == Tag::DefBurn
                         && field.started <= t
                         && t < field.until
+                        && hits_unit(field, u)
                         && u.dist(field.x, field.y) <= field.radius
+                        && best_damage.is_none_or(|previous| field.value > previous)
                     {
-                        damage = Some(
-                            damage.map_or(field.value, |previous: f64| previous.max(field.value)),
-                        );
+                        best_damage = Some(field.value);
+                        best_src = field.extra.src.clone();
                     }
                 }
+                let damage = best_damage.unwrap_or(f.value);
+                let src = best_src.or_else(|| f.extra.src.clone());
+                let src_str = src.as_ref().map_or("th", Source::as_str);
                 battle.unit_mut(reference).extra.burn_tick = Some(t);
-                battle.hit_unit(
-                    reference,
-                    damage.unwrap_or(f.value) * dt,
-                    Some("th"),
-                    "normal",
-                    None,
-                );
+                battle.hit_unit(reference, damage * dt, Some(src_str), "normal", None);
             }
             true
         }
@@ -186,9 +221,8 @@ pub fn apply(battle: &mut Battle, f: &mut Field) -> bool {
         // spells.py:500-517: defense rage does not stack with itself.
         Tag::DefRage => {
             // spells.py:516-527: each 300-ms pulse lasts a full second.
-            let row = battle.catalog.game_data("spells", "Spell Tower Rage", None);
-            let gap = game_int(row, "TimeBetweenHitsMS", 0) as f64 / 1000.0;
-            let boost_time = game_int(row, "BoostTimeMS", 0) as f64 / 1000.0;
+            let gap = battle.catalog.hot.def_rage_gap;
+            let boost_time = battle.catalog.hot.def_rage_boost_time;
             let Some(pulse) = application(f, t, gap) else {
                 return true;
             };
@@ -575,6 +609,9 @@ pub fn poison(
 
 // spells.py:913-959: first insertion controls the active damage origin on ties.
 pub fn poison_states(battle: &mut Battle) {
+    if battle.poison.is_empty() {
+        return;
+    }
     let t = battle.t;
     let mut dead = Vec::new();
     let mut live = Vec::new();
@@ -643,7 +680,7 @@ pub fn poison_states(battle: &mut Battle) {
         let until = t + 2.0 * battle.dt;
         effects::add_slow(
             battle.unit_mut(unit),
-            StatusSource::Name("poison".to_owned()),
+            StatusSource::Static("poison"),
             1.0 - movement,
             1.0 - attack,
             until,
@@ -780,6 +817,16 @@ pub fn escape_poison(battle: &mut Battle, reference: UnitRef) -> bool {
         return false;
     }
     let (ux, uy, flying) = (u.x, u.y, u.flying);
+    let has_poison = battle
+        .fields
+        .iter()
+        .any(|f| f.kind == Tag::Poison && f.started <= battle.t && battle.t < f.until);
+    if !has_poison {
+        if u.extra.poison_exit.is_some() {
+            battle.unit_mut(reference).extra.poison_exit = None;
+        }
+        return false;
+    }
     let saved = u.extra.poison_exit.clone();
     let clouds: Vec<_> = battle
         .fields
@@ -791,7 +838,9 @@ pub fn escape_poison(battle: &mut Battle, reference: UnitRef) -> bool {
         .iter()
         .any(|(_, x, y, radius)| py_hypot(ux - x, uy - y) <= *radius)
     {
-        battle.unit_mut(reference).extra.poison_exit = None;
+        if saved.is_some() {
+            battle.unit_mut(reference).extra.poison_exit = None;
+        }
         return false;
     }
     let identities: Vec<_> = clouds.iter().map(|(id, _, _, _)| *id).collect();
@@ -803,32 +852,51 @@ pub fn escape_poison(battle: &mut Battle, reference: UnitRef) -> bool {
         point
     } else {
         let costs = (!flying).then(|| grid.source_field(ux, uy, 0.0));
+        // Search a tight bounding box around the poison cloud(s) first (typically
+        // ~16x16 cells instead of all 10,000), falling back to full grid if blocked.
+        let (mut min_x, mut max_x) = (ux, ux);
+        let (mut min_y, mut max_y) = (uy, uy);
+        for &(_, cx, cy, r) in &clouds {
+            min_x = min_x.min(cx - r - 2.0);
+            max_x = max_x.max(cx + r + 2.0);
+            min_y = min_y.min(cy - r - 2.0);
+            max_y = max_y.max(cy + r + 2.0);
+        }
+        let i0 = ((min_x * RES as f64).floor() as isize).clamp(0, grid.n as isize) as usize;
+        let i1 = ((max_x * RES as f64).ceil() as isize).clamp(0, grid.n as isize) as usize;
+        let j0 = ((min_y * RES as f64).floor() as isize).clamp(0, grid.n as isize) as usize;
+        let j1 = ((max_y * RES as f64).ceil() as isize).clamp(0, grid.n as isize) as usize;
         let mut best: Option<(f64, f64, f64)> = None;
-        for i in 0..grid.n {
-            for j in 0..grid.n {
-                let cell = grid.index(i, j);
-                let cost = if let Some(costs) = costs {
-                    if grid.blocked[cell] {
-                        continue;
-                    }
-                    let cost = grid.distance(costs, cell);
-                    if cost >= INF {
-                        continue;
-                    }
-                    Some(cost as f64)
-                } else {
-                    None
-                };
-                let (x, y) = ((i as f64 + 0.5) / RES as f64, (j as f64 + 0.5) / RES as f64);
-                if clouds
-                    .iter()
-                    .all(|(_, cx, cy, radius)| py_hypot(x - cx, y - cy) > *radius)
-                {
-                    let candidate = (cost.unwrap_or_else(|| py_hypot(ux - x, uy - y)), x, y);
-                    if best.is_none_or(|previous| candidate < previous) {
-                        best = Some(candidate);
+        for (ri0, ri1, rj0, rj1) in [(i0, i1, j0, j1), (0, grid.n, 0, grid.n)] {
+            for i in ri0..ri1 {
+                for j in rj0..rj1 {
+                    let cell = grid.index(i, j);
+                    let cost = if let Some(costs) = costs {
+                        if grid.blocked[cell] {
+                            continue;
+                        }
+                        let cost = grid.distance(costs, cell);
+                        if cost >= INF {
+                            continue;
+                        }
+                        Some(cost as f64)
+                    } else {
+                        None
+                    };
+                    let (x, y) = ((i as f64 + 0.5) / RES as f64, (j as f64 + 0.5) / RES as f64);
+                    if clouds
+                        .iter()
+                        .all(|(_, cx, cy, radius)| !crate::geom::within(x, y, *cx, *cy, *radius))
+                    {
+                        let candidate = (cost.unwrap_or_else(|| py_hypot(ux - x, uy - y)), x, y);
+                        if best.is_none_or(|previous| candidate < previous) {
+                            best = Some(candidate);
+                        }
                     }
                 }
+            }
+            if best.is_some() {
+                break;
             }
         }
         let Some((_, x, y)) = best else {
@@ -853,6 +921,9 @@ pub fn clone_expiry(battle: &mut Battle) {
             keep.push(reference);
         } else if u.alive && battle.t >= u.extra.expire_at {
             battle.unit_mut(reference).alive = false;
+            if reference.team == Team::Atk {
+                battle.buckets_dirty = true;
+            }
         } else if u.alive
             || battle.portal_stash.iter().any(
                 |value| matches!(value, Value::Ref(EntityRef::Unit(unit)) if *unit == reference),
@@ -875,16 +946,7 @@ pub fn cast_effect(
     use crate::stats::{self, Level};
     let level = level
         .filter(|lv| *lv != Level::Int(0))
-        .or_else(|| {
-            if let Some(p) = battle.plan.attack() {
-                p.spell_levels
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .and_then(|(_, lv)| lv.clone())
-            } else {
-                None
-            }
-        })
+        .or_else(|| battle.plan.spell_level(name).cloned())
         .unwrap_or_else(|| {
             Level::Int(
                 battle
@@ -895,14 +957,34 @@ pub fn cast_effect(
             )
         });
     battle.start_battle();
+    if battle.telemetry.is_some() {
+        let dest = battle.destruction();
+        if let Some(tel) = &mut battle.telemetry {
+            tel.on_spell_cast(dest);
+        }
+    }
     if battle.first_deploy_t.is_none() {
         battle.first_deploy_t = Some(battle.t);
     }
+    // Apply deterministic seeded spell placement error from ExecutionProfile (zero stat-fudging).
+    let sigma = battle.params.execution.spell_sigma;
+    let (x, y) = if sigma > 0.0 && battle.rng.is_some() {
+        let world = battle.catalog.world as f64;
+        let dx = battle.rng_mut().uniform(-sigma, sigma);
+        let dy = battle.rng_mut().uniform(-sigma, sigma);
+        (
+            (x + dx).clamp(0.5, world - 0.5),
+            (y + dy).clamp(0.5, world - 0.5),
+        )
+    } else {
+        (x, y)
+    };
     let t = if name == "Revive Spell" {
         battle.t
     } else {
         battle.t + battle.params.spell_landing_delay
     };
+    battle.record_replay_event("spell", x, y, name);
     battle.log_event(vec![
         round_decimal(battle.t, 1).into(),
         "spell".into(),
@@ -1333,8 +1415,7 @@ fn jump(battle: &mut Battle, f: &mut Field) -> bool {
         return true;
     };
     // spells.py:561-563: JumpBoostMS=400, rather than a one-second tail.
-    let row = battle.catalog.game_data("spells", "Jump", None);
-    let boost_time = game_int(row, "JumpBoostMS", 0) as f64 / 1000.0;
+    let boost_time = battle.catalog.hot.jump_boost_time;
     let until = pulse + boost_time;
     for reference in battle.attackers_near(f.x, f.y, f.radius) {
         let u = battle.unit_mut(reference);
@@ -1346,24 +1427,47 @@ fn jump(battle: &mut Battle, f: &mut Field) -> bool {
     true
 }
 
-// spells.py:542-551.
+// spells.csv: FreezeOuterTimeMS = 0.9 * FreezeTimeMS (outer ring thaws 10% earlier).
 fn freeze(battle: &mut Battle, f: &mut Field) -> bool {
-    let until = battle.t + f.value;
-    for b in &mut battle.buildings {
-        if b.alive
-            && b.weapon.is_some()
-            && b.edge_distance(f.x, f.y) <= f.radius
-            && !(b.key == "tesla" && !b.revealed)
-        {
-            b.frozen_until = b.frozen_until.max(until);
+    let inner_until = battle.t + f.value;
+    let outer_until = battle.t + f.value * 0.9;
+    let inner_radius = f.radius * 0.75;
+    let mut nearby = std::mem::take(&mut battle.spatial_scratch);
+    battle.spatial.buildings_in_box(
+        f.x - f.radius,
+        f.y - f.radius,
+        f.x + f.radius,
+        f.y + f.radius,
+        &mut nearby,
+    );
+    for &idx in &nearby {
+        let b = &mut battle.buildings[idx];
+        if b.alive && b.weapon.is_some() && !(b.key == "tesla" && !b.revealed) {
+            let d = b.edge_distance(f.x, f.y);
+            if d <= f.radius {
+                let until = if d <= inner_radius {
+                    inner_until
+                } else {
+                    outer_until
+                };
+                b.frozen_until = b.frozen_until.max(until);
+            }
         }
     }
+    nearby.clear();
+    battle.spatial_scratch = nearby;
     for reference in battle.defenders_near(f.x, f.y, f.radius) {
+        let d = battle.unit(reference).dist(f.x, f.y);
+        let until = if d <= inner_radius {
+            inner_until
+        } else {
+            outer_until
+        };
         let u = battle.unit_mut(reference);
         u.frozen_until = u.frozen_until.max(until);
     }
     f.kind = Tag::TeslaFreeze;
-    f.until = until;
+    f.until = inner_until;
     true
 }
 
@@ -1644,7 +1748,7 @@ fn clone_field(battle: &mut Battle, f: &mut Field) -> bool {
             if u.spec.has_special(Special::StartRage) {
                 u.extra
                     .rage_effects
-                    .retain(|(source, _)| *source != StatusSource::Name("innate".to_owned()));
+                    .retain(|(source, _)| *source != StatusSource::Static("innate"));
             }
             battle.clones.push(child);
         }
@@ -1925,6 +2029,9 @@ fn revive(battle: &mut Battle, hero: UnitRef, percentage: f64) {
     // spells.py:1302-1311: clear stale aura health, then recompute living coverage.
     effects::health_aura(battle.unit_mut(hero), 0.0, 0.0);
     battle.unit_mut(hero).alive = true;
+    if hero.team == Team::Atk {
+        battle.buckets_dirty = true;
+    }
     crate::heroes::apply_auras(battle);
     let u = battle.unit_mut(hero);
     u.extra.revivable = false;
@@ -2039,6 +2146,7 @@ fn totem(battle: &mut Battle, f: &Field) -> bool {
         extra: UnitExtra::default(),
         damage_dealt: 0.0,
         in_pool: true,
+        cache: UnitCache::default(),
     };
 
     let reference = unit.reference();
@@ -2046,6 +2154,7 @@ fn totem(battle: &mut Battle, f: &Field) -> bool {
     battle.monolith_housing += unit.housing;
     battle.attackers.push(unit);
     battle.attacker_order.push(reference);
+    battle.buckets_dirty = true;
     let until = battle.t + 0.2;
     for index in 0..battle.buildings.len() {
         let b = &mut battle.buildings[index];

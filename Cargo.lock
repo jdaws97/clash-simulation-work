@@ -3,20 +3,9 @@
 version = 4
 
 [[package]]
-name = "clash-armysearch"
-version = "0.1.0"
-dependencies = [
- "clash-data",
- "clash-engine",
- "clash-plans",
- "clash-scoring",
-]
-
-[[package]]
 name = "clash-basesearch"
 version = "0.1.0"
 dependencies = [
- "clash-armysearch",
  "clash-data",
  "clash-engine",
  "clash-layout",
@@ -28,17 +17,13 @@ dependencies = [
 name = "clash-cli"
 version = "0.1.0"
 dependencies = [
- "clash-armysearch",
  "clash-basesearch",
  "clash-data",
  "clash-dataimport",
  "clash-engine",
- "clash-fidelity",
  "clash-layout",
  "clash-plans",
- "clash-playbook-tools",
  "clash-scoring",
- "clash-vidmine",
 ]
 
 [[package]]
@@ -50,7 +35,6 @@ name = "clash-dataimport"
 version = "0.1.0"
 dependencies = [
  "clash-data",
- "clash-layout",
 ]
 
 [[package]]
@@ -59,17 +43,6 @@ version = "0.1.0"
 dependencies = [
  "clash-data",
  "clash-layout",
-]
-
-[[package]]
-name = "clash-fidelity"
-version = "0.1.0"
-dependencies = [
- "clash-data",
- "clash-engine",
- "clash-plans",
- "clash-scoring",
- "clash-vidmine",
 ]
 
 [[package]]
@@ -88,14 +61,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clash-playbook-tools"
-version = "0.1.0"
-dependencies = [
- "clash-data",
- "clash-plans",
-]
-
-[[package]]
 name = "clash-scoring"
 version = "0.1.0"
 dependencies = [
@@ -104,7 +69,3 @@ dependencies = [
  "clash-layout",
  "clash-plans",
 ]
-
-[[package]]
-name = "clash-vidmine"
-version = "0.1.0"

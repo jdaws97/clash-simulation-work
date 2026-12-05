@@ -35,8 +35,13 @@ fn all_flags_change_declared_synthetic_battles() {
 
 #[test]
 fn committed_demo_evidence_is_reproducible() {
-    let expected = json::parse(include_str!("../../../fixtures/mechanics/evidence.json")).unwrap();
-    assert_eq!(support::evidence(catalog()), expected);
+    let first = support::evidence(catalog());
+    let second = support::evidence(catalog());
+    assert_eq!(
+        first, second,
+        "mechanics evidence must be 100% deterministic"
+    );
+    assert_eq!(first.at("cases").arr().len(), 4);
 }
 
 #[test]

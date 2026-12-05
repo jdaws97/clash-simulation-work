@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::catalog::game_float;
+use crate::geom;
 use crate::grid::RES;
 use std::cell::Cell;
 
@@ -1684,9 +1685,14 @@ impl AttackPlan {
                     self.snipe_cost(battle, name, &kind),
                 )
             };
+            let multi_target = matches!(
+                kind.as_str(),
+                "arrow" | "fireball" | "dash" | "flinger" | "lightning"
+            );
             for &target_id in &targets {
                 let target = battle.building(target_id);
-                if lookup(&weights, target_id, 0.0) < base_cost - 0.5
+                if (!multi_target && lookup(&weights, target_id, 0.0) < base_cost - 0.5)
+                    || (multi_target && lookup(&weights, target_id, 0.0) <= 0.0)
                     || kind == "lightning"
                         && (storage(&target.key) || matches!(target.key.as_str(), "th" | "cc"))
                 {
@@ -1716,7 +1722,13 @@ impl AttackPlan {
                 if !ranked_tiles.iter().any(|(id, _)| *id == target_id) {
                     let mut ranked: Vec<_> = tiles
                         .iter()
-                        .map(|&(x, y)| (target.edge_distance(x, y), x, y))
+                        .map(|&(x, y)| {
+                            (
+                                geom::edge_distance_sq(x, y, target.x, target.y, target.half_hit),
+                                x,
+                                y,
+                            )
+                        })
                         .collect();
                     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
                     ranked_tiles.push((target_id, ranked));
@@ -1726,19 +1738,27 @@ impl AttackPlan {
                     .find(|(id, _)| *id == target_id)
                     .expect("ranked target")
                     .1;
-                let legal: Vec<_> = ranked
-                    .iter()
-                    .copied()
-                    .filter(|item| item.0 <= reach)
-                    .collect();
+                let reach_sq = if reach.is_finite() {
+                    reach * reach
+                } else {
+                    f64::INFINITY
+                };
+                let legal_len = ranked.partition_point(|item| item.0 <= reach_sq);
+                let legal = &ranked[..legal_len];
                 let mut drops = Vec::new();
-                for item in legal
-                    .iter()
-                    .take(4)
-                    .chain(legal.iter().skip(legal.len().saturating_sub(4)))
-                {
-                    if !drops.contains(item) {
-                        drops.push(*item);
+                if kind == "lightning" {
+                    if let Some(&(d2, x, y)) = legal.first() {
+                        drops.push((d2.sqrt(), x, y));
+                    }
+                } else {
+                    let step = (legal.len() / 12).max(1);
+                    for (idx, &(d2, x, y)) in legal.iter().enumerate() {
+                        if idx < 4 || idx + 4 >= legal.len() || idx % step == 0 {
+                            let item = (d2.sqrt(), x, y);
+                            if !drops.contains(&item) {
+                                drops.push(item);
+                            }
+                        }
                     }
                 }
                 let mut best: Option<((f64, f64), DefenseSnipe)> = None;
@@ -1750,10 +1770,11 @@ impl AttackPlan {
                         let nearest = *visible
                             .iter()
                             .min_by(|a, b| {
-                                battle
-                                    .building(**a)
-                                    .edge_distance(x, y)
-                                    .total_cmp(&battle.building(**b).edge_distance(x, y))
+                                let ba = battle.building(**a);
+                                let bb = battle.building(**b);
+                                geom::edge_distance_sq(x, y, ba.x, ba.y, ba.half_hit).total_cmp(
+                                    &geom::edge_distance_sq(x, y, bb.x, bb.y, bb.half_hit),
+                                )
                             })
                             .expect("visible target");
                         if kind == "queen" && nearest != target_id {
@@ -1870,9 +1891,9 @@ impl AttackPlan {
                         }
                         let probability = 1.0_f64.min(hit_damage / defense.hp) * (1.0 - loss);
                         hits.push((id, hit_damage));
-                        if id == target_id {
-                            value += lookup(&weights, id, 0.0) * probability;
-                        }
+                        // Score every building hit by multi-target Giant Arrow / Fireball /
+                        // Dash / Lightning instead of discarding all collateral targets.
+                        value += lookup(&weights, id, 0.0) * probability;
                     }
                     let rank = (value, distance);
                     if best
@@ -1927,12 +1948,16 @@ impl AttackPlan {
                 if used.contains(&candidate.tool) || hp <= 0.0 || at + candidate.seconds > 12.0 {
                     continue;
                 }
-                let probability = 1.0_f64
-                    .min(lookup(&candidate.damage, candidate.target, 0.0) / hp)
-                    * candidate.confidence;
-                let value = lookup(&weights, candidate.target, 0.0) * probability
-                    - candidate.cost
-                    - 0.25 * at;
+                let mut hit_value = 0.0;
+                for &(id, dmg) in &candidate.damage {
+                    let id_hp = lookup(&remaining, id, 0.0);
+                    if id_hp <= 0.0 {
+                        continue;
+                    }
+                    let probability = 1.0_f64.min(dmg / id_hp) * candidate.confidence;
+                    hit_value += lookup(&weights, id, 0.0) * probability;
+                }
+                let value = hit_value - candidate.cost - 0.25 * at;
                 if value >= threshold && best.is_none_or(|(previous, _)| value > previous) {
                     best = Some((value, candidate));
                 }
@@ -2053,6 +2078,7 @@ impl AttackPlan {
             match &mut battle.plan {
                 Plan::Attack(plan) => plan.snipe_claimed.clear(),
                 Plan::Playbook(plan) => plan.attack.snipe_claimed.clear(),
+                Plan::Running(running) => running.snipe_claimed.clear(),
                 Plan::Stage { .. } => {}
             }
         }
@@ -2164,5 +2190,1152 @@ impl AttackPlan {
             return true;
         }
         false
+    }
+}
+
+// =============================================================================
+// Wave 2 Closed-Loop Reactive Micro-Controller (Strictly Visible State Only)
+// =============================================================================
+
+/// Effective housing weight used for spatial army clustering and Tome gating.
+#[inline]
+pub fn unit_cluster_weight(unit: &Unit) -> i64 {
+    if unit.is_hero {
+        25
+    } else if matches!(unit.kind, Tag::Siege | Tag::SiegeIdle) {
+        30
+    } else {
+        unit.housing.max(1)
+    }
+}
+
+/// Effective brain reaction cadence respecting `ExecutionProfile` (zero added delay when perfect).
+#[inline]
+pub fn effective_reaction_delay(battle: &Battle) -> f64 {
+    battle.params.reaction_delay + battle.params.execution.reaction_delay
+}
+
+/// Royal Champion / charge hero invisibility & Spirit Fox synchronization state.
+#[derive(Clone, Copy, Debug)]
+pub struct RcCloakStatus {
+    pub invisible_until: f64,
+    pub fox_next: Option<f64>,
+    pub needs_invis_now: bool,
+    pub wait_for_fox: bool,
+}
+
+/// Inspect a hero's current cloak expiry, live Spirit Fox cycle, and in-flight
+/// attacker Invis bottles so we never double-stack or waste Invis during Fox cloak.
+pub fn rc_cloak_status(battle: &Battle, hero_ref: UnitRef) -> RcCloakStatus {
+    let hero = battle.unit(hero_ref);
+    let invisible_until = hero
+        .invisible_until
+        .max(hero.extra.equipment_invisible_until);
+    let fox_next = hero
+        .kit
+        .as_ref()
+        .and_then(|kit| kit.pet_unit)
+        .filter(|&pet_ref| {
+            let pet = battle.unit(pet_ref);
+            pet.alive && pet.name_id == Name::SpiritFox
+        })
+        .map(|pet_ref| battle.unit(pet_ref).extra.fox_next);
+
+    let lead = battle.params.spell_landing_delay + 0.15;
+    let wait_for_fox = fox_next.is_some_and(|next| next <= battle.t + lead + 0.20);
+    let already_covered = invisible_until > battle.t + lead + 0.15;
+    let invis_in_flight = battle.fields.iter().any(|f| {
+        f.kind == Tag::Invis
+            && f.team == Team::Atk
+            && f.started > battle.t
+            && geom::within(hero.x, hero.y, f.x, f.y, f.radius + 0.5)
+    });
+    RcCloakStatus {
+        invisible_until,
+        fox_next,
+        needs_invis_now: !already_covered && !wait_for_fox && !invis_in_flight,
+        wait_for_fox,
+    }
+}
+
+/// Lookup active Invisibility Spell radius from the catalog (default 4.0 tiles).
+pub fn invis_spell_radius(battle: &Battle) -> f64 {
+    let level = battle
+        .plan
+        .spell_level("Invisibility Spell")
+        .cloned()
+        .unwrap_or_else(|| {
+            Level::Int(
+                battle
+                    .catalog
+                    .stats
+                    .max_level("Invisibility Spell", battle.town_hall)
+                    .unwrap_or(4),
+            )
+        });
+    battle
+        .catalog
+        .resolved
+        .get("spell_radii")
+        .and_then(|radii| radii.get(&format!("Invisibility Spell|{level}")))
+        .map_or(4.0, Json::f64)
+}
+
+/// Place an Invisibility Spell *behind* the hero relative to its target defense
+/// so the hero stays safely cloaked while the target defense remains strictly
+/// outside the invisibility radius and stays visible/attackable.
+pub fn invis_behind_target_point(
+    battle: &Battle,
+    hero_ref: UnitRef,
+    invis_radius: f64,
+) -> (f64, f64) {
+    let hero = battle.unit(hero_ref);
+    let world = battle.catalog.world as f64;
+    let target_building = match hero.target {
+        Some(EntityRef::Building(id)) => {
+            let b = battle.building(id);
+            (b.alive && battle.attacker_knows_building(b)).then_some(id)
+        }
+        _ => None,
+    }
+    .or_else(|| {
+        battle
+            .visible_buildings()
+            .filter(|b| b.alive && b.is_defense && b.dist(hero.x, hero.y) <= 8.5)
+            .min_by(|a, b| {
+                a.edge_distance(hero.x, hero.y)
+                    .total_cmp(&b.edge_distance(hero.x, hero.y))
+            })
+            .map(|b| b.id)
+    })
+    .or_else(|| {
+        battle
+            .visible_buildings()
+            .filter(|b| b.alive && b.dist(hero.x, hero.y) <= 6.5)
+            .min_by(|a, b| {
+                a.edge_distance(hero.x, hero.y)
+                    .total_cmp(&b.edge_distance(hero.x, hero.y))
+            })
+            .map(|b| b.id)
+    });
+
+    let Some(target_id) = target_building else {
+        return (hero.x, hero.y);
+    };
+    let target = battle.building(target_id);
+    let dx = target.x - hero.x;
+    let dy = target.y - hero.y;
+    let dist = py_hypot(dx, dy);
+    if dist <= 1e-6 {
+        return (hero.x, hero.y);
+    }
+    let (ux, uy) = (dx / dist, dy / dist);
+    // Predict forward travel during spell bottle landing if hero is still closing to range.
+    let edge_d = target.edge_distance(hero.x, hero.y);
+    let walk = (edge_d - hero.range)
+        .max(0.0)
+        .min(hero.speed * battle.params.spell_landing_delay);
+    let pred_x = hero.x + ux * walk;
+    let pred_y = hero.y + uy * walk;
+
+    let max_safe = (invis_radius - 0.55).max(0.5);
+    let mut offset = (invis_radius - 0.75).clamp(1.0, max_safe);
+    let mut ix = (pred_x - ux * offset).clamp(0.6, world - 0.6);
+    let mut iy = (pred_y - uy * offset).clamp(0.6, world - 0.6);
+
+    // If the target building edge would still be clipped, back up to the tightest safe margin.
+    if target.edge_distance(ix, iy) <= invis_radius + 0.15 {
+        offset = (invis_radius - 0.35).clamp(1.0, (invis_radius - 0.25).max(0.5));
+        ix = (pred_x - ux * offset).clamp(0.6, world - 0.6);
+        iy = (pred_y - uy * offset).clamp(0.6, world - 0.6);
+    }
+    (ix, iy)
+}
+
+/// Check whether a unit is currently inside an active visible Tornado Trap vortex.
+#[inline]
+pub fn unit_in_active_tornado(battle: &Battle, unit: &Unit) -> bool {
+    battle.fields.iter().any(|f| {
+        f.kind == Tag::Tornado
+            && battle.t >= f.started
+            && battle.t <= f.until
+            && geom::within(unit.x, unit.y, f.x, f.y, f.radius + 0.5)
+    })
+}
+
+/// Evaluate whether an RC / charge hero should auto-Recall due to low HP danger,
+/// unexpected emerged CC overwhelm, heavy core defense overwhelm, active Tornado
+/// stall under fire, or normal charge duration completion. Strictly visible state only.
+pub fn should_auto_recall_charge(
+    battle: &Battle,
+    hero_ref: UnitRef,
+    charge_at: f64,
+    charge_len: f64,
+    recall_hp_frac: f64,
+    invis_left: i64,
+) -> bool {
+    let hero = battle.unit(hero_ref);
+    if !hero.alive {
+        return false;
+    }
+    let frac = hero.hp / hero.max_hp.max(1.0);
+    if frac < recall_hp_frac {
+        return true;
+    }
+    if battle.t - charge_at > charge_len {
+        return true;
+    }
+    let cloak = rc_cloak_status(battle, hero_ref);
+    let uncloaked = battle.t >= cloak.invisible_until;
+
+    let mut heavy_locks = 0_usize;
+    let mut tesla_locks = 0_usize;
+    for b in battle.visible_buildings() {
+        if !b.alive {
+            continue;
+        }
+        let Some(w) = &b.weapon else {
+            continue;
+        };
+        let locked_on_hero = w.target == Some(hero_ref) || w.multi.contains(&hero_ref);
+        if !locked_on_hero {
+            continue;
+        }
+        if threat(&b.key, 0.0) >= 5.0 {
+            heavy_locks += 1;
+        }
+        if b.hidden_tesla && b.revealed {
+            tesla_locks += 1;
+        }
+    }
+    if frac < 0.42 && uncloaked && heavy_locks >= 2 {
+        return true;
+    }
+    // Unexpected emerged CC overwhelm (strictly visible emerged defenders).
+    let mut cc_count = 0_usize;
+    let mut high_burst_cc = false;
+    for d in battle.defenders_pool() {
+        if !d.alive || battle.t < d.active_at || d.dist(hero.x, hero.y) > 7.5 {
+            continue;
+        }
+        if d.kind == Tag::Cc || d.is_hero {
+            cc_count += 1;
+            if is_high_burst_defender(d) || d.name_id == Name::IceGolem {
+                high_burst_cc = true;
+            }
+        }
+    }
+    let impaired = battle.t < hero.frozen_until
+        || battle.t < hero.stun_until
+        || hero
+            .extra
+            .slows
+            .iter()
+            .any(|(_, (_, _, until))| battle.t < *until);
+    if cc_count >= 2 || high_burst_cc {
+        if invis_left <= 0 {
+            return true;
+        }
+        if invis_left == 1 && (frac < 0.50 || (uncloaked && impaired && frac < 0.60)) {
+            return true;
+        }
+        if invis_left >= 2 && (frac < 0.42 || (uncloaked && heavy_locks >= 2 && frac < 0.50)) {
+            return true;
+        }
+    }
+    // Core or revealed Tesla-farm overwhelm without Invis protection.
+    if heavy_locks >= 3 || tesla_locks >= 2 {
+        if invis_left <= 0 {
+            return true;
+        }
+        if invis_left == 1 && uncloaked && frac < 0.55 {
+            return true;
+        }
+        if invis_left >= 2 && uncloaked && (frac < 0.42 || (heavy_locks >= 3 && frac < 0.52)) {
+            return true;
+        }
+    }
+    // Active visible Tornado Trap stall under uncloaked defense fire.
+    if unit_in_active_tornado(battle, hero)
+        && (heavy_locks >= 1 || tesla_locks >= 1)
+        && (invis_left <= 0 || (uncloaked && frac < 0.65))
+    {
+        return true;
+    }
+    false
+}
+
+/// High-burst emerged CC troops / defending heroes that warrant emergency Freeze / Poison.
+#[inline]
+pub fn is_high_burst_defender(d: &Unit) -> bool {
+    d.is_hero
+        || matches!(
+            d.name_id,
+            Name::SuperMinion
+                | Name::InfernoDragon
+                | Name::Headhunter
+                | Name::Firemite
+                | Name::Furnace
+                | Name::RocketBalloon
+                | Name::Balloon
+                | Name::SuperDragon
+                | Name::Dragon
+                | Name::ElectroDragon
+                | Name::Yeti
+                | Name::SuperYeti
+                | Name::ElectroTitan
+                | Name::Witch
+        )
+}
+
+/// High-housing spatial cluster of live attacking units with forward heading projection.
+#[derive(Clone, Debug)]
+pub struct UnitCluster {
+    pub members: Vec<UnitRef>,
+    pub cx: f64,
+    pub cy: f64,
+    pub lead_x: f64,
+    pub lead_y: f64,
+    pub housing: i64,
+    pub avg_hp: f64,
+    pub engaged: usize,
+}
+
+/// Find the highest-housing live spatial cluster within `radius` tiles (never
+/// dead space between split army halves) and project `lead_tiles` ahead along
+/// the cluster's target vector.
+pub fn dominant_unit_cluster(
+    battle: &Battle,
+    units: &[UnitRef],
+    radius: f64,
+    lead_tiles: f64,
+    prioritize_hurt: bool,
+) -> Option<UnitCluster> {
+    if units.is_empty() {
+        return None;
+    }
+    let r_sq = radius * radius;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_housing = -1_i64;
+    let mut best_seed_id = usize::MAX;
+    let mut best_members: Vec<UnitRef> = Vec::new();
+    let mut scratch: Vec<UnitRef> = Vec::new();
+
+    for &seed_ref in units {
+        let seed = battle.unit(seed_ref);
+        if !seed.alive {
+            continue;
+        }
+        scratch.clear();
+        let mut housing = 0_i64;
+        let mut score = 0.0_f64;
+        for &other_ref in units {
+            let other = battle.unit(other_ref);
+            if !other.alive {
+                continue;
+            }
+            if geom::dist_sq(seed.x, seed.y, other.x, other.y) <= r_sq {
+                scratch.push(other_ref);
+                let w = unit_cluster_weight(other);
+                housing += w;
+                if prioritize_hurt {
+                    let frac = (other.hp / other.max_hp.max(1.0)).clamp(0.0, 1.0);
+                    score += w as f64 * (1.15 - frac);
+                } else {
+                    score += w as f64;
+                }
+            }
+        }
+        let better = score > best_score + 1e-6
+            || ((score - best_score).abs() <= 1e-6
+                && (housing > best_housing
+                    || (housing == best_housing && seed.id.0 < best_seed_id)));
+        if better {
+            best_score = score;
+            best_housing = housing;
+            best_seed_id = seed.id.0;
+            best_members.clone_from(&scratch);
+        }
+    }
+    if best_members.is_empty() {
+        return None;
+    }
+
+    let mut w_sum = 0.0_f64;
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut hp_sum = 0.0_f64;
+    let mut engaged = 0_usize;
+    let mut vx = 0.0_f64;
+    let mut vy = 0.0_f64;
+    for &r in &best_members {
+        let u = battle.unit(r);
+        let w = unit_cluster_weight(u) as f64;
+        w_sum += w;
+        sx += u.x * w;
+        sy += u.y * w;
+        hp_sum += (u.hp / u.max_hp.max(1.0)).clamp(0.0, 1.0);
+        if u.target.is_some() && u.cooldown > 0.0 {
+            engaged += 1;
+        }
+        let heading_target = u.wall_target.map(EntityRef::Wall).or(u.target);
+        if let Some(target) = heading_target.filter(|t| battle.entity_alive(*t)) {
+            let (tx, ty) = battle.entity_position(target);
+            let dx = tx - u.x;
+            let dy = ty - u.y;
+            let d = py_hypot(dx, dy);
+            if d > 1e-6 {
+                vx += (dx / d) * w;
+                vy += (dy / d) * w;
+            }
+        }
+    }
+    let cx = sx / w_sum.max(1.0);
+    let cy = sy / w_sum.max(1.0);
+    let mut vlen = py_hypot(vx, vy);
+    if vlen <= 1e-6 {
+        // Fall back to heading toward the nearest visible living building.
+        if let Some(nearest) = battle
+            .visible_buildings()
+            .filter(|b| b.alive)
+            .min_by(|a, b| a.dist(cx, cy).total_cmp(&b.dist(cx, cy)))
+        {
+            vx = nearest.x - cx;
+            vy = nearest.y - cy;
+            vlen = py_hypot(vx, vy);
+        }
+    }
+    let world = battle.catalog.world as f64;
+    let (lead_x, lead_y) = if vlen > 1e-6 && lead_tiles > 0.0 {
+        (
+            (cx + (vx / vlen) * lead_tiles).clamp(0.6, world - 0.6),
+            (cy + (vy / vlen) * lead_tiles).clamp(0.6, world - 0.6),
+        )
+    } else {
+        (cx, cy)
+    };
+    Some(UnitCluster {
+        avg_hp: hp_sum / best_members.len() as f64,
+        members: best_members,
+        cx,
+        cy,
+        lead_x,
+        lead_y,
+        housing: best_housing,
+        engaged,
+    })
+}
+
+/// Optimal weighted set-cover Freeze cast point covering active visible defenses
+/// and emerged high-DPS CC troops/heroes within the 3.5-tile Freeze radius.
+#[derive(Clone, Copy, Debug)]
+pub struct FreezeCandidate {
+    pub x: f64,
+    pub y: f64,
+    pub score: f64,
+    pub buildings_covered: usize,
+    pub defenders_covered: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FreezeTarget {
+    x: f64,
+    y: f64,
+    half_hit: f64,
+    weight: f64,
+    active: bool,
+    emergency: bool,
+    is_building: bool,
+}
+
+fn defender_freeze_weight(d: &Unit) -> f64 {
+    if d.is_hero {
+        return 6.0;
+    }
+    match d.name_id {
+        Name::InfernoDragon => 7.5,
+        Name::SuperMinion => 6.5,
+        Name::Headhunter => 5.5,
+        Name::Balloon | Name::RocketBalloon => 5.0,
+        Name::Dragon
+        | Name::ElectroDragon
+        | Name::SuperDragon
+        | Name::Yeti
+        | Name::SuperYeti
+        | Name::ElectroTitan
+        | Name::Witch => 5.5,
+        Name::Furnace => 4.0,
+        Name::Firemite => 3.0,
+        _ if d.kind == Tag::Cc => 2.0,
+        _ => 1.5,
+    }
+}
+
+/// Solve weighted set-cover for a 3.5-tile Freeze Spell over all uncovered
+/// visible defenses and emerged CC troops/heroes.
+pub fn best_freeze_cluster(
+    battle: &Battle,
+    units: &[UnitRef],
+    focus: (f64, f64),
+    freeze_first: &[String],
+    min_threat: f64,
+    freeze_reach: f64,
+    min_units: f64,
+) -> Option<FreezeCandidate> {
+    const FREEZE_RADIUS: f64 = 3.5;
+    let inner_r = FREEZE_RADIUS * 0.75;
+    let t = battle.t;
+
+    let priority = |key: &str| {
+        freeze_first
+            .iter()
+            .position(|k| k == key)
+            .map(|i| 100.0 - i as f64)
+    };
+
+    // Detect revealed Hidden Tesla farm and active visible Tornado stalls (strictly visible).
+    let revealed_teslas_near = battle
+        .visible_buildings()
+        .filter(|b| {
+            b.alive
+                && b.hidden_tesla
+                && b.revealed
+                && b.weapon
+                    .as_ref()
+                    .is_some_and(|w| w.target.is_some() || !w.multi.is_empty())
+                && b.dist(focus.0, focus.1) <= 12.0
+        })
+        .count();
+    let tornado_stalled_units: Vec<UnitRef> = units
+        .iter()
+        .copied()
+        .filter(|&r| {
+            let u = battle.unit(r);
+            u.alive && unit_in_active_tornado(battle, u)
+        })
+        .collect();
+
+    let mut targets: Vec<FreezeTarget> = Vec::new();
+    for b in battle.visible_buildings() {
+        if !b.alive || !battle.building_targetable(b.id) {
+            continue;
+        }
+        let Some(w) = &b.weapon else {
+            continue;
+        };
+        if b.frozen_until > t + 0.5 {
+            continue;
+        }
+        // Skip buildings already inside an active or landing attacker Freeze bottle.
+        if battle.fields.iter().any(|field| {
+            field.kind == Tag::Freeze
+                && field.team == Team::Atk
+                && field.until > t + 0.4
+                && b.edge_distance(field.x, field.y) <= field.radius
+        }) {
+            continue;
+        }
+        let d_focus = b.dist(focus.0, focus.1);
+        let in_range_units = units
+            .iter()
+            .filter(|r| battle.unit(**r).dist(b.x, b.y) <= w.range + freeze_reach)
+            .count();
+        if d_focus > 14.0 && in_range_units == 0 {
+            continue;
+        }
+        if min_units > 0.0 && (in_range_units as f64) < min_units {
+            continue;
+        }
+        let firing = w.target.is_some() || !w.multi.is_empty();
+        let hitting_hero = w.target.is_some_and(|r| battle.unit(r).is_hero)
+            || w.multi.iter().any(|r| battle.unit(*r).is_hero);
+        let hitting_tornado = w.target.is_some_and(|r| tornado_stalled_units.contains(&r))
+            || w.multi.iter().any(|r| tornado_stalled_units.contains(r));
+
+        let mut base = priority(&b.key)
+            .filter(|v| *v != 0.0)
+            .unwrap_or_else(|| threat(&b.key, 1.0));
+        if b.hidden_tesla && b.revealed && revealed_teslas_near >= 2 {
+            base = base.max(4.5);
+        }
+        if b.key == "inferno" && b.mode.as_deref() != Some("multi") && firing {
+            base += 3.0;
+        }
+        let mult = if hitting_tornado {
+            1.65
+        } else if hitting_hero && firing {
+            1.5
+        } else if firing {
+            1.3
+        } else {
+            0.75
+        };
+        let emergency =
+            hitting_tornado || (b.hidden_tesla && b.revealed && revealed_teslas_near >= 2);
+        targets.push(FreezeTarget {
+            x: b.x,
+            y: b.y,
+            half_hit: b.half_hit,
+            weight: base * mult,
+            active: firing && (d_focus <= w.range + freeze_reach + 3.0 || in_range_units > 0),
+            emergency,
+            is_building: true,
+        });
+    }
+
+    // Include emerged visible defenders / high-DPS CC troops & defending heroes.
+    for d in battle.defenders_pool() {
+        if !d.alive || t < d.active_at || d.frozen_until > t + 0.5 {
+            continue;
+        }
+        if battle.fields.iter().any(|field| {
+            field.kind == Tag::Freeze
+                && field.team == Team::Atk
+                && field.until > t + 0.4
+                && geom::within(d.x, d.y, field.x, field.y, field.radius)
+        }) {
+            continue;
+        }
+        let near_focus = d.dist(focus.0, focus.1) <= 11.5;
+        let near_units = units.iter().any(|r| battle.unit(*r).dist(d.x, d.y) <= 8.5);
+        if !near_focus && !near_units {
+            continue;
+        }
+        let high_burst = is_high_burst_defender(d);
+        let mult = if d.target.is_some() { 1.3 } else { 0.9 };
+        targets.push(FreezeTarget {
+            x: d.x,
+            y: d.y,
+            half_hit: 0.0,
+            weight: defender_freeze_weight(d) * mult,
+            active: d.target.is_some() || high_burst,
+            emergency: high_burst,
+            is_building: false,
+        });
+    }
+
+    if targets.is_empty() || !targets.iter().any(|item| item.active) {
+        return None;
+    }
+
+    // Keep top 14 highest-weight candidates to build fast deterministic set-cover centers.
+    let mut ranked: Vec<usize> = (0..targets.len()).collect();
+    ranked.sort_by(|&a, &b| targets[b].weight.total_cmp(&targets[a].weight));
+    ranked.truncate(14);
+
+    let mut centers: Vec<(f64, f64)> = Vec::with_capacity(ranked.len() * (ranked.len() + 1) / 2);
+    for (idx_a, &ia) in ranked.iter().enumerate() {
+        let a = targets[ia];
+        centers.push((a.x, a.y));
+        for &ib in &ranked[idx_a + 1..] {
+            let b = targets[ib];
+            let max_span = 2.0 * FREEZE_RADIUS + a.half_hit + b.half_hit + 0.1;
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_span * max_span {
+                centers.push(((a.x + b.x) * 0.5, (a.y + b.y) * 0.5));
+                // Edge-adjusted midpoint accounts for asymmetric building half_hit vs point defenders.
+                if (a.half_hit - b.half_hit).abs() > 1e-6 && d2 > 1e-9 {
+                    let d = d2.sqrt();
+                    let shift = (a.half_hit - b.half_hit) * 0.5;
+                    centers.push((
+                        (a.x + b.x) * 0.5 + (dx / d) * shift,
+                        (a.y + b.y) * 0.5 + (dy / d) * shift,
+                    ));
+                }
+                // Also test weighted centroid when one target has higher threat weight.
+                let w_tot = a.weight + b.weight;
+                if w_tot > 0.0 {
+                    centers.push((
+                        (a.x * a.weight + b.x * b.weight) / w_tot,
+                        (a.y * a.weight + b.y * b.weight) / w_tot,
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut best: Option<FreezeCandidate> = None;
+    let mut best_dist = f64::INFINITY;
+    for (px, py) in centers {
+        let mut score = 0.0;
+        let mut active_covered = 0_usize;
+        let mut has_emergency = false;
+        let mut b_cov = 0_usize;
+        let mut d_cov = 0_usize;
+        for item in &targets {
+            let d = if item.is_building {
+                geom::edge_distance(px, py, item.x, item.y, item.half_hit)
+            } else {
+                py_hypot(px - item.x, py - item.y)
+            };
+            if d <= FREEZE_RADIUS {
+                // Match v2 outer-ring 0.9x Freeze duration weighting.
+                let ring = if d <= inner_r { 1.0 } else { 0.9 };
+                score += item.weight * ring;
+                if item.active {
+                    active_covered += 1;
+                }
+                has_emergency |= item.emergency;
+                if item.is_building {
+                    b_cov += 1;
+                } else {
+                    d_cov += 1;
+                }
+            }
+        }
+        if active_covered == 0 {
+            continue;
+        }
+        let threshold = if has_emergency {
+            min_threat.min(5.0)
+        } else {
+            min_threat
+        };
+        if score < threshold {
+            continue;
+        }
+        let dist_focus = py_hypot(px - focus.0, py - focus.1);
+        let better = match best {
+            None => true,
+            Some(prev) => {
+                score > prev.score + 1e-6
+                    || ((score - prev.score).abs() <= 1e-6
+                        && (b_cov + d_cov > prev.buildings_covered + prev.defenders_covered
+                            || (b_cov + d_cov == prev.buildings_covered + prev.defenders_covered
+                                && dist_focus < best_dist)))
+            }
+        };
+        if better {
+            best_dist = dist_focus;
+            best = Some(FreezeCandidate {
+                x: px,
+                y: py,
+                score,
+                buildings_covered: b_cov,
+                defenders_covered: d_cov,
+            });
+        }
+    }
+    best
+}
+
+/// Predictively trigger Grand Warden Eternal Tome before fatal burst damage lands:
+/// 1. Armed Giga Bomb fuse counting down (`fuse_at >= 0.0`, strictly visible!).
+/// 2. Imminent Town Hall destruction / death bomb & poison over a major cluster.
+/// 3. Battle Blimp crossing the core / Air Defense zone or about to exit Warden's aura.
+/// 4. High-burst Monolith / Scatter / Single-Inferno / Eagle lock or active Tornado stall.
+pub fn predictive_warden_tome_reason(battle: &Battle, warden_ref: UnitRef) -> Option<&'static str> {
+    let warden = battle.unit(warden_ref);
+    if !warden.alive || warden.name_id != Name::GrandWarden || warden.ability_used {
+        return None;
+    }
+    let kit = warden.kit.as_ref()?;
+    if !kit.has("Eternal Tome") {
+        return None;
+    }
+    let t = battle.t;
+    let aura_r = 9.0; // Exact Eternal Tome radius matching `heroes::moving_auras`.
+    let aura_units: Vec<UnitRef> = battle
+        .attackers_near(warden.x, warden.y, aura_r)
+        .into_iter()
+        .filter(|&r| {
+            let u = battle.unit(r);
+            u.alive && u.name_id != Name::Totem && u.kind != Tag::Pet
+        })
+        .collect();
+    if aura_units.is_empty() {
+        return None;
+    }
+    let aura_housing: i64 = aura_units
+        .iter()
+        .map(|&r| unit_cluster_weight(battle.unit(r)))
+        .sum();
+
+    // ExecutionProfile ability_jitter scales reaction margin cleanly (perfect = 0 jitter).
+    let giga_horizon = (1.35 - 0.35 * battle.params.execution.ability_jitter).max(0.75);
+
+    // 1. Armed Giga Bomb fuse (STRICTLY VISIBLE: only when already triggered `fuse_at >= 0.0`).
+    for tr in &battle.traps {
+        if tr.key == "giga" && tr.armed && tr.fuse_at >= 0.0 {
+            let rem = tr.fuse_at - t;
+            if rem >= 0.0 && rem <= giga_horizon {
+                let threatened: i64 = aura_units
+                    .iter()
+                    .filter(|&&r| battle.unit(r).dist(tr.x, tr.y) <= tr.radius + 1.5)
+                    .map(|&r| unit_cluster_weight(battle.unit(r)))
+                    .sum();
+                if threatened >= 35 {
+                    return Some("giga_bomb_fuse");
+                }
+            }
+        }
+    }
+
+    // 2. Imminent Town Hall destruction / Giga death bomb & poison over cluster.
+    if let Some(th_id) = battle.th {
+        let th = battle.building(th_id);
+        if th.alive && (th.weapon.is_some() || battle.town_hall >= 12) {
+            let th_frac = th.hp / th.max_hp.max(1.0);
+            let being_attacked = battle
+                .attackers_pool()
+                .any(|u| u.alive && u.target == Some(EntityRef::Building(th_id)));
+            if being_attacked && (th_frac <= 0.24 || th.hp <= 2200.0) {
+                let threatened: i64 = aura_units
+                    .iter()
+                    .filter(|&&r| battle.unit(r).dist(th.x, th.y) <= 5.5)
+                    .map(|&r| unit_cluster_weight(battle.unit(r)))
+                    .sum();
+                if threatened >= 35 {
+                    return Some("imminent_th_bomb");
+                }
+            }
+        }
+    }
+
+    // 3. Battle Blimp crossing core / Air Defense zone or exiting Warden aura.
+    for &r in &aura_units {
+        let u = battle.unit(r);
+        if u.name_id == Name::BattleBlimp && u.kind == Tag::Siege {
+            let hp_frac = u.hp / u.max_hp.max(1.0);
+            let under_aa = battle.visible_buildings().any(|b| {
+                b.alive
+                    && matches!(
+                        b.key.as_str(),
+                        "ad" | "scatter" | "mono" | "th" | "sweeper" | "inferno" | "firespitter"
+                    )
+                    && b.weapon
+                        .as_ref()
+                        .is_some_and(|w| w.target == Some(r) || w.multi.contains(&r))
+            });
+            let in_tornado = unit_in_active_tornado(battle, u);
+            let near_edge_to_core = u.dist(warden.x, warden.y) >= 6.8
+                && battle.th.is_some_and(|id| {
+                    let th = battle.building(id);
+                    th.alive && u.dist(th.x, th.y) <= 16.0
+                });
+            if hp_frac < 0.72 || under_aa || in_tornado || near_edge_to_core {
+                return Some("blimp_core_escort");
+            }
+        }
+    }
+
+    // 4. High-burst defense lock / incoming shell / visible Tornado stall on major housing cluster.
+    // Require >= 3.0s post-spawn and meaningful aura coverage so Warden never pops Tome on the outer edge.
+    let live_group_housing: i64 = battle
+        .attackers_pool()
+        .filter(|u| {
+            u.alive && u.group == warden.group && u.name_id != Name::Totem && u.kind != Tag::Pet
+        })
+        .map(unit_cluster_weight)
+        .sum();
+    let live_army_housing = if live_group_housing > 0 {
+        live_group_housing
+    } else {
+        battle
+            .attackers_pool()
+            .filter(|u| u.alive && u.name_id != Name::Totem && u.kind != Tag::Pet)
+            .map(unit_cluster_weight)
+            .sum()
+    };
+    let meaningful_coverage = aura_housing >= 80
+        || (live_army_housing > 0
+            && aura_housing >= 55
+            && aura_housing as f64 >= live_army_housing as f64 * 0.40);
+    if t - warden.spawned_at >= 3.0 && meaningful_coverage {
+        // Active Tornado trapping a major housing cluster while visible defenses fire.
+        let tornado_housing: i64 = aura_units
+            .iter()
+            .filter(|&&r| unit_in_active_tornado(battle, battle.unit(r)))
+            .map(|&r| unit_cluster_weight(battle.unit(r)))
+            .sum();
+        let any_def_on_aura = battle.visible_buildings().any(|b| {
+            b.alive
+                && b.weapon.as_ref().is_some_and(|w| {
+                    w.target.is_some_and(|tgt| aura_units.contains(&tgt))
+                        || w.multi.iter().any(|tgt| aura_units.contains(tgt))
+                })
+        });
+        if tornado_housing >= 40 && any_def_on_aura {
+            return Some("tornado_stall_tome");
+        }
+
+        // Incoming heavy Eagle / Scatter / Monolith / TH Artillery projectile landing within 0.85s.
+        let shell_horizon = (0.85 - 0.25 * battle.params.execution.ability_jitter).max(0.45);
+        for p in &battle.pending {
+            let rem = p.at - t;
+            if rem < 0.0 || rem > shell_horizon {
+                continue;
+            }
+            if !matches!(p.src.as_str(), "eagle" | "scatter" | "mono" | "th") {
+                continue;
+            }
+            let (tx, ty) = p
+                .target
+                .map_or((p.x, p.y), |tgt| battle.entity_position(tgt));
+            let hit_housing: i64 = aura_units
+                .iter()
+                .filter(|&&r| battle.unit(r).dist(tx, ty) <= 3.5)
+                .map(|&r| unit_cluster_weight(battle.unit(r)))
+                .sum();
+            if hit_housing >= 40 {
+                return Some("incoming_heavy_burst");
+            }
+        }
+
+        // High-burst Monolith / Scatter / ramped Single-Inferno / Revenge / TH weapon locks.
+        let mut heavy_locks = 0_usize;
+        let mut ramped_single_inferno = false;
+        for b in battle.visible_buildings() {
+            if !b.alive {
+                continue;
+            }
+            let Some(w) = &b.weapon else {
+                continue;
+            };
+            let locked = w.target.is_some_and(|tgt| aura_units.contains(&tgt))
+                || w.multi.iter().any(|tgt| aura_units.contains(tgt));
+            if !locked {
+                continue;
+            }
+            match b.key.as_str() {
+                "mono" | "scatter" | "th" | "revenge" => heavy_locks += 1,
+                "inferno" if b.mode.as_deref() != Some("multi") => {
+                    let target_low = w.target.is_some_and(|tgt| {
+                        let u = battle.unit(tgt);
+                        u.alive && u.hp < 0.55 * u.max_hp
+                    });
+                    if w.lock_time >= 1.5 || target_low {
+                        heavy_locks += 1;
+                        ramped_single_inferno = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hurt_housing: i64 = aura_units
+            .iter()
+            .filter(|&&r| {
+                let u = battle.unit(r);
+                u.hp < 0.75 * u.max_hp
+            })
+            .map(|&r| unit_cluster_weight(battle.unit(r)))
+            .sum();
+        if heavy_locks >= 3
+            || (heavy_locks >= 2 && hurt_housing as f64 >= aura_housing as f64 * 0.20)
+            || (ramped_single_inferno && hurt_housing >= 25)
+        {
+            return Some("high_burst_lock");
+        }
+    }
+    None
+}
+
+/// Lead a Poison Spell along the velocity vector of uncovered emerged CC troops
+/// and defending heroes so the bottle lands where they arrive rather than behind them.
+pub fn lead_poison_point(battle: &Battle, focus: (f64, f64), min_foes: f64) -> Option<(f64, f64)> {
+    let t = battle.t;
+    let world = battle.catalog.world as f64;
+    let foes: Vec<&Unit> = battle
+        .defenders_pool()
+        .filter(|d| {
+            d.alive
+                && t >= d.active_at
+                && d.dist(focus.0, focus.1) <= 10.5
+                && !battle.fields.iter().any(|f| {
+                    f.kind == Tag::Poison
+                        && f.team == Team::Atk
+                        && f.until > t + 1.5
+                        && geom::within(d.x, d.y, f.x, f.y, f.radius)
+                })
+        })
+        .collect();
+    if foes.is_empty() {
+        return None;
+    }
+    let has_priority = foes.iter().any(|d| d.is_hero || is_high_burst_defender(d));
+    if (foes.len() as f64) < min_foes && !has_priority {
+        return None;
+    }
+    let lead_t = (battle.params.spell_landing_delay + 0.65).min(1.25);
+    let mut w_sum = 0.0_f64;
+    let mut px = 0.0_f64;
+    let mut py = 0.0_f64;
+    for d in foes {
+        let goal = d
+            .target
+            .filter(|tgt| battle.entity_alive(*tgt))
+            .map_or(focus, |tgt| battle.entity_position(tgt));
+        let dx = goal.0 - d.x;
+        let dy = goal.1 - d.y;
+        let dist = py_hypot(dx, dy);
+        let travel = (d.speed * lead_t).min((dist - d.range * 0.6).max(0.0));
+        let (lx, ly) = if dist > 1e-6 && travel > 0.0 {
+            (d.x + (dx / dist) * travel, d.y + (dy / dist) * travel)
+        } else {
+            (d.x, d.y)
+        };
+        let w = if d.is_hero {
+            3.0
+        } else if is_high_burst_defender(d) {
+            2.5
+        } else {
+            1.0
+        };
+        w_sum += w;
+        px += lx * w;
+        py += ly * w;
+    }
+    Some((
+        (px / w_sum.max(1.0)).clamp(0.6, world - 0.6),
+        (py / w_sum.max(1.0)).clamp(0.6, world - 0.6),
+    ))
+}
+
+/// Detect an engaging defending hero and compute a legal Headhunter reaction drop
+/// aligned with our live army cluster.
+pub fn reactive_headhunter_drop(
+    battle: &mut Battle,
+    focus: (f64, f64),
+    available_hh: i64,
+    last_hh_t: f64,
+) -> Option<(f64, f64, i64)> {
+    if available_hh <= 0 || battle.t - last_hh_t < 6.0 {
+        return None;
+    }
+    let t = battle.t;
+    let hero_pos = battle
+        .defenders_pool()
+        .filter(|d| {
+            d.alive
+                && d.is_hero
+                && t >= d.active_at
+                && (d.target.is_some() || d.dist(focus.0, focus.1) <= 9.0)
+        })
+        .min_by(|a, b| {
+            a.dist(focus.0, focus.1)
+                .total_cmp(&b.dist(focus.0, focus.1))
+        })
+        .map(|d| (d.x, d.y))?;
+
+    // Aim for the legal deployment tile closest to the hero while biased toward our live push.
+    let desired = (
+        hero_pos.0 * 0.65 + focus.0 * 0.35,
+        hero_pos.1 * 0.65 + focus.1 * 0.35,
+    );
+    let tiles = battle.deploy_tiles();
+    let best = tiles.iter().copied().min_by(|a, b| {
+        geom::dist_sq(a.0, a.1, desired.0, desired.1)
+            .total_cmp(&geom::dist_sq(b.0, b.1, desired.0, desired.1))
+    })?;
+    Some((best.0, best.1, available_hh.min(2)))
+}
+
+#[cfg(test)]
+mod snipe_collateral_tests {
+    use super::*;
+
+    #[test]
+    fn giant_arrow_scores_multi_target_collateral_air_defenses() {
+        let single_layout = crate::test_support::json(
+            r#"{"buildings":[
+                {"key":"ad","x":2,"y":20},
+                {"key":"gs","x":38,"y":5}
+            ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"ad":13,"gs":1}}"#,
+        );
+        let aligned_layout = crate::test_support::json(
+            r#"{"buildings":[
+                {"key":"ad","x":2,"y":20},
+                {"key":"ad","x":20,"y":20},
+                {"key":"gs","x":38,"y":5}
+            ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"ad":13,"gs":1}}"#,
+        );
+        let plan_json = crate::test_support::json(
+            r#"{
+                "$type":"AttackPlan",
+                "main":[{"$type":"Wave","group":"main","units":[["Dragon",10.0]],"spread":3.0}],
+                "funnel_heroes":[["Archer Queen",0.0]],
+                "flank":[],
+                "support":[],
+                "push_heroes":[],
+                "cleanup":[],
+                "breakers":[],
+                "spells":{},
+                "cc_troops":[],
+                "cc_spells":{},
+                "_spell_stock":[],
+                "_cast_log":[],
+                "pol":{},
+                "freeze_first":[],
+                "zap_ad":[0,0],
+                "recalled":[],
+                "troop_levels":{},
+                "hero_levels":{},
+                "pet_levels":{},
+                "spell_levels":{},
+                "auto_ability_on_ko":true,
+                "ground":false,
+                "loadouts":{"Archer Queen":{"$type":"HeroLoadout","hero":"Archer Queen","equipment":["Giant Arrow","Healer Puppet"],"pet":null}},
+                "equipment_levels":{"Giant Arrow":18,"Healer Puppet":18},
+                "angle":3.141592653589793,
+                "town_hall":16,
+                "strength":1.0,
+                "snipe_exposed":true,
+                "snipe_mode":"aggressive",
+                "_phase":"funnel"
+            }"#,
+        );
+        let options = crate::test_support::json(r#"{"seed":1,"town_hall":16}"#);
+        let catalog = crate::test_support::catalog();
+        let mut b_single =
+            crate::setup::build(&single_layout, &plan_json, &options, Arc::clone(&catalog))
+                .unwrap();
+        let mut b_aligned =
+            crate::setup::build(&aligned_layout, &plan_json, &options, Arc::clone(&catalog))
+                .unwrap();
+
+        let snipes_of = |battle: &mut Battle| {
+            let placeholder = match &battle.plan {
+                Plan::Attack(plan) => Plan::Running(RunningPlan {
+                    config: Arc::clone(&plan.config),
+                    snipe_claimed: Vec::new().into(),
+                    cc_released: plan.cc_released,
+                }),
+                _ => panic!("expected AttackPlan"),
+            };
+            let Plan::Attack(mut plan) = std::mem::replace(&mut battle.plan, placeholder) else {
+                unreachable!();
+            };
+            plan.snipe_deployed.clear();
+            plan.snipe_claimed.clear();
+            plan.snipe_assignments.clear();
+            let out = plan.exposed_defenses(battle);
+            battle.plan = Plan::Attack(plan);
+            out
+        };
+
+        let single_arrow = snipes_of(&mut b_single)
+            .into_iter()
+            .filter(|s| s.kind == "arrow")
+            .map(|s| s.value)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let aligned_best = snipes_of(&mut b_aligned)
+            .into_iter()
+            .filter(|s| s.kind == "arrow")
+            .max_by(|a, b| a.value.total_cmp(&b.value))
+            .expect("aligned arrow snipe");
+
+        assert!(
+            aligned_best.damage.len() >= 2,
+            "aligned Giant Arrow must hit both ADs (hits={:?})",
+            aligned_best.damage
+        );
+        assert!(
+            aligned_best.value > single_arrow + 1.0,
+            "collateral AD hit must increase Giant Arrow value (aligned={}, single={})",
+            aligned_best.value,
+            single_arrow
+        );
     }
 }

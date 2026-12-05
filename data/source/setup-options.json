@@ -1,6 +1,6 @@
 {
-  "description": "Defense setup options tried by `clash basesearch setup`: Clan Castle packages from the public TH16 reference bases (rb01-rb10, 2026-10-24), Spell Tower mode pairs and the number of Infernos on multi-target. Options, not recommendations: setup picks among them by paired scoring.",
-  "source": "Clan Castle packages A-F as screened in docs/BASE_PROOF.md (2026-10-27, setup layer); Spell Tower and Inferno modes and the eight Air Sweeper facings are the game's selectable modes.",
+  "description": "Defense setup options tried by `clash basesearch setup`: TH16 50-space CC packages (A-F) and TH17 55-space CC packages (TH17-A..J), Spell Tower mode pairs, Inferno, X-Bow, Multi-Gear Tower, Crafting Station, Defending Hero roster, Air Sweeper/Firespitter facings, and Skeleton Trap modes. Options, not recommendations: setup picks among them by paired scoring.",
+  "source": "TH16 CC packages A-F from docs/BASE_PROOF.md (2026-10-27); TH17 55-space CC packages TH17-A..J and TH17 defense setup knobs from local/swarm-reports/warbase-audit.md (2026-11-25).",
   "cc_packages": {
     "A": ["Inferno Dragon", "Furnace", "Ice Golem"],
     "B": ["Headhunter", "Headhunter", "Rocket Balloon", "Ice Golem", "Ice Golem"],
@@ -8,6 +8,18 @@
     "D": ["Super Minion", "Super Minion", "Rocket Balloon", "Ice Golem"],
     "E": ["Ice Golem", "Ice Golem", "Furnace", "Archer", "Archer"],
     "F": ["Headhunter", "Headhunter", "Headhunter", "Archer", "Archer", "Ice Golem", "Ice Golem"]
+  },
+  "th17_cc_packages": {
+    "TH17-A": ["Ice Golem", "Ice Golem", "Furnace", "Headhunter", "Archer"],
+    "TH17-B": ["Ice Golem", "Ice Golem", "Ice Golem", "Headhunter", "Archer", "Archer", "Archer", "Archer"],
+    "TH17-C": ["Inferno Dragon", "Furnace", "Ice Golem", "Archer", "Archer", "Archer", "Archer", "Archer"],
+    "TH17-D": ["Super Minion", "Super Minion", "Ice Golem", "Headhunter", "Rocket Balloon", "Archer", "Archer"],
+    "TH17-E": ["Furnace", "Furnace", "Ice Golem", "Archer", "Archer", "Archer", "Archer"],
+    "TH17-F": ["Ice Golem", "Ice Golem", "Super Minion", "Super Minion", "Archer"],
+    "TH17-G": ["Lava Hound", "Ice Golem", "Headhunter", "Archer", "Archer", "Archer", "Archer"],
+    "TH17-H": ["Lava Hound", "Furnace", "Headhunter", "Archer"],
+    "TH17-I": ["Super Minion", "Super Minion", "Inferno Dragon", "Ice Golem", "Archer"],
+    "TH17-J": ["Ice Golem", "Ice Golem", "Witch", "Witch", "Archer"]
   },
   "spell_tower_modes": [
     ["rage", "poison"],
@@ -18,5 +30,18 @@
     ["invis", "invis"]
   ],
   "inferno_multi": [0, 1, 2, 3],
-  "sweeper_facings": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+  "xbow_both": [4, 3, 2, 1, 0],
+  "crafting_modes": ["cake", "candle", "hunter"],
+  "mgt_modes": ["long", "short"],
+  "sweeper_facings": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+  "firespitter_facings": ["N", "E", "S", "W"],
+  "skeleton_air": [4, 3, 2, 1, 0],
+  "defending_heroes": [
+    "Barbarian King",
+    "Archer Queen",
+    "Grand Warden",
+    "Royal Champion",
+    "Minion Prince",
+    "Dragon Duke"
+  ]
 }

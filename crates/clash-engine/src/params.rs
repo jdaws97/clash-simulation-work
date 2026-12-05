@@ -6,12 +6,96 @@ use crate::catalog::Catalog;
 use crate::fast_hash::FastMap;
 use crate::json::Json;
 
+/// Execution-fidelity skill profile replacing HP/DPS stat-fudging (`strength`).
+/// All presets keep true raw `1.0` game stats and model human execution via
+/// reaction latency, tap/switch timing jitter, spell placement sigma, and
+/// hero ability timing jitter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExecutionProfile {
+    pub reaction_delay: f64,
+    pub tap_jitter: f64,
+    pub switch_jitter: f64,
+    pub spell_sigma: f64,
+    pub ability_jitter: f64,
+}
+
+impl Default for ExecutionProfile {
+    fn default() -> Self {
+        Self::perfect()
+    }
+}
+
+impl ExecutionProfile {
+    pub const fn perfect() -> Self {
+        Self {
+            reaction_delay: 0.0,
+            tap_jitter: 0.0,
+            switch_jitter: 0.0,
+            spell_sigma: 0.0,
+            ability_jitter: 0.0,
+        }
+    }
+
+    pub const fn war_pro() -> Self {
+        Self {
+            reaction_delay: 0.15,
+            tap_jitter: 0.03,
+            switch_jitter: 0.08,
+            spell_sigma: 0.20,
+            ability_jitter: 0.10,
+        }
+    }
+
+    pub const fn legends() -> Self {
+        Self {
+            reaction_delay: 0.30,
+            tap_jitter: 0.06,
+            switch_jitter: 0.18,
+            spell_sigma: 0.45,
+            ability_jitter: 0.25,
+        }
+    }
+
+    pub const fn casual() -> Self {
+        Self {
+            reaction_delay: 0.60,
+            tap_jitter: 0.12,
+            switch_jitter: 0.35,
+            spell_sigma: 0.85,
+            ability_jitter: 0.50,
+        }
+    }
+
+    pub fn from_tier(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "perfect" | "none" | "raw" => Some(Self::perfect()),
+            "war_pro" | "warpro" | "pro" => Some(Self::war_pro()),
+            "legends" | "legend" | "ranked" => Some(Self::legends()),
+            "casual" | "average" => Some(Self::casual()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_perfect(&self) -> bool {
+        self.reaction_delay == 0.0
+            && self.tap_jitter == 0.0
+            && self.switch_jitter == 0.0
+            && self.spell_sigma == 0.0
+            && self.ability_jitter == 0.0
+    }
+}
+
+/// Alias kept for downstream v2 model ergonomics.
+pub type ModelParams = Params;
+
 macro_rules! registry {
     ($($name:ident: $kind:ty = $default:expr, $provenance:literal, $unit:literal, $meaning:literal;)+) => {
         #[derive(Clone, Debug)]
         pub struct Params {
             $(pub $name: $kind,)+
             pub new_target_delays: FastMap<String, f64>,
+            pub execution: ExecutionProfile,
         }
 
         impl Default for Params {
@@ -19,14 +103,49 @@ macro_rules! registry {
                 Self {
                     $($name: $default,)+
                     new_target_delays: FastMap::default(),
+                    execution: ExecutionProfile::default(),
                 }
             }
         }
 
         impl Params {
+            /// Legacy v29 diagnostic preset with the four RM1 realism rules disabled.
+            pub fn legacy_v29() -> Self {
+                Self {
+                    target_list: false,
+                    warden_spatial: false,
+                    defender_separation: false,
+                    hidden_information: false,
+                    ..Self::default()
+                }
+            }
+
             fn set(&mut self, key: &str, value: &Json) -> Result<(), String> {
                 match key {
                     $(stringify!($name) => self.$name = <$kind as ParameterValue>::read(value, key)?,)+
+                    "execution_tier" => {
+                        let Json::Str(name) = value else {
+                            return Err("parameter execution_tier requires a string".to_owned());
+                        };
+                        self.execution = ExecutionProfile::from_tier(name).ok_or_else(|| {
+                            format!("unknown execution_tier {name:?}")
+                        })?;
+                    }
+                    "execution.reaction_delay" => {
+                        self.execution.reaction_delay = f64::read(value, key)?;
+                    }
+                    "execution.tap_jitter" => {
+                        self.execution.tap_jitter = f64::read(value, key)?;
+                    }
+                    "execution.switch_jitter" => {
+                        self.execution.switch_jitter = f64::read(value, key)?;
+                    }
+                    "execution.spell_sigma" => {
+                        self.execution.spell_sigma = f64::read(value, key)?;
+                    }
+                    "execution.ability_jitter" => {
+                        self.execution.ability_jitter = f64::read(value, key)?;
+                    }
                     _ => return Err(format!("unknown engine parameter {key:?}")),
                 }
                 Ok(())
@@ -42,10 +161,10 @@ macro_rules! registry {
 }
 
 registry! {
-    target_list: bool = false, "assumed", "flag", "Opt-in target-list hypothesis";
-    warden_spatial: bool = false, "assumed", "flag", "Opt-in spatial grouping hypothesis";
-    defender_separation: bool = false, "assumed", "flag", "Separate defenders using the same collision rule";
-    hidden_information: bool = false, "assumed", "flag", "Hide unrevealed structures from attacker planning and navigation";
+    target_list: bool = true, "game-data", "flag", "Rule-of-3 target-list pathing (v2 default ON)";
+    warden_spatial: bool = true, "game-data", "flag", "Spatial Warden/Apprentice grouping (v2 default ON)";
+    defender_separation: bool = true, "game-data", "flag", "Separate defenders using the same collision rule (v2 default ON)";
+    hidden_information: bool = true, "game-data", "flag", "Hide unrevealed structures from attacker planning and navigation (v2 default ON)";
     wall_cost: f64 = 12.0, "assumed", "tiles", "Legacy normal wall cost, divided by grid resolution per cell";
     ground_radius: f64 = 0.35, "assumed", "tiles", "Ground separation base radius";
     ground_radius_per_housing: f64 = 0.015, "assumed", "tiles/housing", "Ground separation housing contribution";

@@ -4,14 +4,17 @@ use std::any::Any;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::catalog::Catalog;
+use crate::compiled::CompiledLayout;
+use crate::fast_hash::FastMap;
 use crate::field_profile;
 use crate::json::{self, Json};
 use crate::load::Node;
 use crate::setup;
 use crate::state::{Battle, BattleResult};
+use crate::wire::to_json;
 
 /// A job refers to cached layouts and plans; all setup options are retained.
 #[derive(Clone, Debug)]
@@ -163,10 +166,49 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Owns one catalog and one prepared-input cache for any number of batches.
+/// Owns one catalog, prepared-input cache, and thread-safe compiled-layout cache.
 pub struct Runner {
     catalog: Arc<Catalog>,
     inputs: PreparedInputs,
+    compiled_cache: Mutex<FastMap<u64, Arc<CompiledLayout>>>,
+}
+
+fn fnv_hash_str(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn layout_cache_key(layout_idx: usize, options: &Json) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash = fnv_hash_str(hash, &layout_idx.to_le_bytes());
+    for key in [
+        "town_hall",
+        "modifier",
+        "defense_levels",
+        "hero_levels",
+        "cc_troops",
+        "cc_level",
+        "defense_ammo",
+        "allow_synthetic_cc",
+        "battle_mode",
+        "upgrading",
+        "crafting_phase",
+        "crafting_date",
+        "builder_starts",
+        "env",
+        "params",
+    ] {
+        hash = fnv_hash_str(hash, key.as_bytes());
+        hash = fnv_hash_str(hash, b"=");
+        if let Some(value) = options.get(key) {
+            hash = fnv_hash_str(hash, to_json(value).as_bytes());
+        }
+        hash = fnv_hash_str(hash, b";");
+    }
+    hash
 }
 
 impl Runner {
@@ -176,14 +218,19 @@ impl Runner {
     }
 
     pub fn new(catalog: Arc<Catalog>, inputs: PreparedInputs) -> Self {
-        Self { catalog, inputs }
+        Self {
+            catalog,
+            inputs,
+            compiled_cache: Mutex::new(FastMap::default()),
+        }
     }
 
     pub fn inputs(&self) -> &PreparedInputs {
         &self.inputs
     }
 
-    /// Builds fresh state on the calling thread, also used by setup and trace.
+    /// Builds fresh state on the calling thread, automatically reusing a cached
+    /// `CompiledLayout` whenever the same `(layout_idx, defensive options)` repeats.
     pub fn build(&self, job: &Job) -> Result<Battle, crate::content::ContentError> {
         let (layout_idx, plan_idx) = job.indices();
         let layout = self
@@ -199,7 +246,31 @@ impl Runner {
         if field_profile::enabled() {
             field_profile::set_layout(layout_idx);
         }
-        setup::build(layout, plan, job.options(), Arc::clone(&self.catalog))
+        // When external process params file is active, bypass cache so dynamic edits take effect.
+        if std::env::var_os("BASELAB_PARAMS_FILE").is_some() {
+            return setup::build(layout, plan, job.options(), Arc::clone(&self.catalog));
+        }
+        let key = layout_cache_key(layout_idx, job.options());
+        let cached = self
+            .compiled_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned());
+        let compiled = match cached {
+            Some(compiled) => compiled,
+            None => {
+                let compiled =
+                    setup::compile_layout(layout, job.options(), Arc::clone(&self.catalog))?;
+                if let Ok(mut guard) = self.compiled_cache.lock() {
+                    if guard.len() > 256 {
+                        guard.clear();
+                    }
+                    guard.insert(key, Arc::clone(&compiled));
+                }
+                compiled
+            }
+        };
+        setup::build_compiled(&compiled, plan, job.options())
     }
 
     pub fn build_job(&self, index: usize) -> Result<Battle, crate::content::ContentError> {

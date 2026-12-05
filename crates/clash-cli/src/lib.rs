@@ -1,24 +1,24 @@
-//! Command dispatch for the offline workspace and legacy binary names.
+//! Command dispatch for the Clash-Lab v3 TH17 War/CWL Base Architect CLI.
+
+#![forbid(unsafe_code)]
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-pub use clash_armysearch as armysearch;
 pub use clash_basesearch as basesearch;
+pub use clash_data::catalog::Catalog;
 pub use clash_engine::*;
 pub use clash_plans::{armies, compile};
 pub use clash_scoring::{scoring, scouting};
 
-pub mod compile_cli;
-pub mod golden;
+pub mod base_dossier;
 pub mod jobs;
 pub mod layout_cli;
-pub mod layout_proof;
 pub mod layout_rules;
-mod legacy;
-pub mod plan_golden;
-#[path = "scoring_cli.rs"]
-pub mod score_cli;
+pub mod replay_html;
+pub mod th17_cli;
 
 fn text_arguments(arguments: Vec<OsString>) -> Result<Vec<String>, String> {
     arguments
@@ -31,88 +31,77 @@ fn text_arguments(arguments: Vec<OsString>) -> Result<Vec<String>, String> {
         .collect()
 }
 
+pub fn default_catalog_path() -> PathBuf {
+    for var in ["CLASH_CATALOG", "BASELAB_CATALOG"] {
+        if let Some(p) = std::env::var_os(var) {
+            if !p.is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+    }
+    PathBuf::from("data/generated/catalog.json")
+}
+
+pub fn load_default_catalog() -> Result<(Arc<Catalog>, PathBuf), String> {
+    let path = default_catalog_path();
+    let catalog = Arc::new(
+        Catalog::load(&path)
+            .map_err(|e| format!("failed to load catalog {}: {e}", path.display()))?,
+    );
+    Ok((catalog, path))
+}
+
 pub fn run(mut arguments: Vec<OsString>) -> Result<(), String> {
     let command = arguments.first().and_then(|value| value.to_str());
     match command {
-        Some("--help" | "-h" | "help") => {
+        Some("--help" | "-h" | "help") | None => {
             println!(concat!(
-                "clash run|trace|jobs|bench-runner|stats-check|setup-check|trace-job ...\n",
-                "clash compile|compile-check|score|score-check ...\n",
-                "clash golden check|record ... | golden plans check|record ...\n",
-                "clash guardian-check | armysearch ... | armysearch-proof ...\n",
-                "clash layout ... | basesearch-proof ...\n",
-                "clash fidelity ... | video ...\n",
-                "clash dataimport catalog|battlelog|digitize ... | playbook ...\n",
-                "Aliases: simulate run|trace|jobs|bench; plan compile|check; ",
-                "armysearch run|proof; basesearch proof; vidmine ...\n",
-                "Existing subcommand arguments are preserved."
+                "Clash Lab v3 — Competitive TH17 War/CWL Base Architect & Red-Team Simulator\n\n",
+                "Core Commands:\n",
+                "  clash th17 <generate|mutate|batch-eval|audit|eval|dossier>\n",
+                "  clash layout <admit|rules>            Validate and inspect base layouts\n",
+                "  clash run|trace|jobs|bench-runner     Run deterministic battle simulations\n",
+                "  clash dataimport <...>                Import static game catalog data\n",
             ));
-            return Ok(());
+            Ok(())
         }
-        Some("fidelity") => {
+        Some("th17") => {
             arguments.remove(0);
-            return clash_fidelity::run(text_arguments(arguments)?);
+            th17_cli::run(&text_arguments(arguments)?)
         }
-        Some("video" | "vidmine") => {
+        Some("layout") => {
             arguments.remove(0);
-            return clash_vidmine::run(text_arguments(arguments)?)
-                .map_err(|error| error.to_string());
+            let paths: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+            let (catalog, catalog_path) = load_default_catalog()?;
+            layout_cli::command(&paths, catalog, &catalog_path)
         }
         Some("dataimport") => {
             arguments.remove(0);
-            return clash_dataimport::cli(&text_arguments(arguments)?);
+            clash_dataimport::cli(&text_arguments(arguments)?)
         }
-        Some("playbook") => {
+        Some("run" | "trace" | "jobs" | "bench-runner" | "trace-job") => {
+            let cmd = command.unwrap().to_owned();
             arguments.remove(0);
-            return clash_playbook_tools::cli(&text_arguments(arguments)?);
+            let paths: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+            let (catalog, _) = load_default_catalog()?;
+            jobs::command(&cmd, &paths, catalog)
         }
-        Some("simulate") => {
-            arguments.remove(0);
-            if arguments.first().and_then(|value| value.to_str()) == Some("bench") {
-                arguments[0] = OsString::from("bench-runner");
-            }
-        }
-        Some("plan") => {
-            arguments.remove(0);
-            if arguments.first().and_then(|value| value.to_str()) == Some("check") {
-                arguments[0] = OsString::from("compile-check");
-            }
-        }
-        Some("armysearch") => match arguments.get(1).and_then(|value| value.to_str()) {
-            Some("run") => {
-                arguments.remove(1);
-            }
-            Some("proof") => {
-                arguments.remove(1);
-                arguments[0] = OsString::from("armysearch-proof");
-            }
-            _ => {}
-        },
-        Some("basesearch")
-            if arguments.get(1).and_then(|value| value.to_str()) == Some("proof") =>
-        {
-            arguments.remove(1);
-            arguments[0] = OsString::from("basesearch-proof");
-        }
-        Some("basesearch") => {
-            return clash_basesearch::cli::main(
-                &arguments
-                    .iter()
-                    .map(std::path::PathBuf::from)
-                    .collect::<Vec<_>>(),
-            )
-        }
-        _ => {}
+        Some(other) => Err(format!(
+            "unknown command '{other}'; run `clash --help` for available commands"
+        )),
     }
-    legacy::run(arguments)
 }
 
 pub fn entry(arguments: Vec<OsString>) -> ExitCode {
     match run(arguments) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("clash: {error}");
+        Err(message) => {
+            eprintln!("error: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+pub fn main_exit() -> ExitCode {
+    entry(std::env::args_os().skip(1).collect())
 }

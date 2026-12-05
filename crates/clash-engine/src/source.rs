@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub enum Source {
     Literal(&'static str),
-    Shared(Rc<str>),
+    Shared(Arc<str>),
 }
 
 impl Source {
@@ -32,7 +32,7 @@ impl From<&str> for Source {
             "wizard_tower" => Self::Literal("wizard_tower"),
             "th" => Self::Literal("th"),
             "spell_tower" => Self::Literal("spell_tower"),
-            _ => Self::Shared(Rc::from(text)),
+            _ => Self::Shared(Arc::from(text)),
         }
     }
 }
@@ -45,7 +45,7 @@ impl From<&String> for Source {
 
 impl From<String> for Source {
     fn from(text: String) -> Self {
-        Self::Shared(Rc::from(text))
+        Self::Shared(Arc::from(text))
     }
 }
 
@@ -60,7 +60,7 @@ impl Deref for Source {
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         if let (Self::Shared(a), Self::Shared(b)) = (self, other) {
-            if Rc::ptr_eq(a, b) {
+            if Arc::ptr_eq(a, b) {
                 return true;
             }
         }

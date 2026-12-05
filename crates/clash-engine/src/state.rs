@@ -73,6 +73,8 @@ pub type ExtraMap = Vec<(String, Value)>;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatusSource {
     Name(String),
+    Static(&'static str),
+    Unit(UnitId),
     Field(i64),
     Actor(String, UnitId),
 }
@@ -415,6 +417,8 @@ pub struct UnitExtra {
     pub bomb_next: Option<f64>,
     pub revivable: bool,
     pub ko_at: Option<f64>,
+    pub patrol_radius: f64,
+    pub patrol_angle: f64,
     pub unknown: ExtraMap,
 }
 
@@ -519,7 +523,7 @@ impl Default for UnitExtra {
             healing_targets: Vec::new(),
             healing_sources: Vec::new(),
             hide_at: None,
-            next_mite_damage: 400.0,
+            next_mite_damage: 800.0,
             meteor_components: None,
             bouncing_frostmite: false,
             guardian_trigger: None,
@@ -560,6 +564,8 @@ impl Default for UnitExtra {
             bomb_next: None,
             revivable: false,
             ko_at: None,
+            patrol_radius: 0.0,
+            patrol_angle: 0.0,
             unknown: Vec::new(),
         }
     }
@@ -744,6 +750,23 @@ pub struct PendingExtra {
     pub equipment: Option<String>,
     pub level: Option<Level>,
     pub first: i64,
+    pub pending_seq: u64,
+    /// Inferno Artillery homing shell: (owner, pool_radius, pool_time, pool_dps, pool_hits, pool_gap)
+    pub inferno_artillery: Option<(BuildingId, f64, f64, f64, usize, f64)>,
+    /// Ricochet Cannon primary shell: (owner, bounce_damage, bounce_range)
+    pub ricochet: Option<(BuildingId, f64, f64)>,
+    /// Super Wizard Tower primary bolt: (owner, chain_count, chain_range, secondary_damage)
+    pub super_wizard: Option<(BuildingId, usize, f64, f64)>,
+    /// Firespitter non-tracking piercing ray: (origin_x, origin_y, ux, uy, max_along)
+    pub firespitter_ray: Option<(f64, f64, f64, f64, f64)>,
+    /// Hook Tower anchor pull: (owner, stun_seconds, blind_spot_radius)
+    pub hook_pull: Option<(BuildingId, f64, f64)>,
+    /// Homing Air Bomb state: (speed, max_until)
+    pub airbomb_homing: Option<(f64, f64)>,
+    /// Delayed Battle Blimp CC cargo release group
+    pub blimp_cc: Option<String>,
+    /// Optional visual classification for ReplayTrace rendering
+    pub visual_kind: Option<&'static str>,
     pub unknown: ExtraMap,
 }
 
@@ -792,6 +815,15 @@ impl Default for PendingExtra {
             equipment: None,
             level: None,
             first: 0,
+            pending_seq: 0,
+            inferno_artillery: None,
+            ricochet: None,
+            super_wizard: None,
+            firespitter_ray: None,
+            hook_pull: None,
+            airbomb_homing: None,
+            blimp_cc: None,
+            visual_kind: None,
             unknown: Vec::new(),
         }
     }
@@ -850,6 +882,18 @@ pub struct Wall {
     pub key: String,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeaponCache {
+    pub proj_speed: f64,
+    pub proj_offset: f64,
+    pub proj_fixed_travel: f64,
+    pub hunter_move_slow: f64,
+    pub hunter_atk_slow: f64,
+    pub revenge_primary: f64,
+    pub revenge_secondary: f64,
+    pub revenge_tertiary: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Weapon {
     pub owner: BuildingId,
@@ -870,6 +914,17 @@ pub struct Weapon {
     pub burst_left: i64,
     pub ammunition: Option<i64>,
     pub ammo_time: f64,
+    pub cache: WeaponCache,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnitCache {
+    pub apprentice_aura_pct: f64,
+    pub defending_warden_aura_pct: f64,
+    pub defending_warden_aura_cap: f64,
+    pub heal_rate: f64,
+    pub hero_heal_rate: f64,
+    pub beam_dps: [Option<f64>; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -944,6 +999,7 @@ pub struct Unit {
     pub damage_dealt: f64,
     // battle.py:940-947: tombstones preserve references after list pruning.
     pub in_pool: bool,
+    pub cache: UnitCache,
 }
 
 #[derive(Clone, Debug)]
@@ -1012,6 +1068,8 @@ pub struct Builder {
     pub rage_until: f64,
     pub rage_speed: f64,
     pub repair_boost: f64,
+    pub speed: f64,
+    pub repair_per_hit: f64,
 }
 
 impl Pending {
@@ -1056,6 +1114,21 @@ impl Field {
             y,
             radius,
             until,
+            team: Team::Atk,
+            value: 0.0,
+            extra: FieldExtra::default(),
+            started: 0.0,
+        }
+    }
+
+    pub fn placeholder() -> Self {
+        Self {
+            identity: 0,
+            kind: Tag::None,
+            x: 0.0,
+            y: 0.0,
+            radius: 0.0,
+            until: 0.0,
             team: Team::Atk,
             value: 0.0,
             extra: FieldExtra::default(),
@@ -1127,6 +1200,74 @@ impl Wall {
 }
 
 impl Unit {
+    pub fn populate_cache(&mut self, catalog: &Catalog) {
+        let Some(level) = self.level.as_ref() else {
+            return;
+        };
+        if self.name_id == Name::ApprenticeWarden {
+            if let Some(val) =
+                catalog
+                    .stats
+                    .get("Apprentice Warden", level, &["Aura HP Increase"], None)
+            {
+                self.cache.apprentice_aura_pct = val / 100.0;
+            }
+        }
+        if self.name_id == Name::GrandWarden && self.team == Team::Def {
+            // Defending Grand Warden statue grants passive Life Aura HP boost to nearby
+            // defending heroes and CC troops, scaled cleanly from catalog Life Gem rows.
+            let warden_lv = match level {
+                Level::Int(lv) => *lv,
+                Level::Text(_) => 1,
+            };
+            let gem_lv = Level::Int((warden_lv / 10).clamp(1, 9));
+            let pct = catalog
+                .stats
+                .get_fragments("Life Gem", &gem_lv, &["% hp increase"], Some(50.0))
+                .unwrap_or(50.0)
+                / 100.0;
+            let cap = catalog
+                .stats
+                .get_fragments("Life Gem", &gem_lv, &["max hp increase"], Some(640.0))
+                .unwrap_or(640.0);
+            self.cache.defending_warden_aura_pct = pct;
+            self.cache.defending_warden_aura_cap = cap;
+        }
+        if matches!(self.name_id, Name::Healer | Name::Druid) {
+            let (rate_key, hero_key) = if self.name_id == Name::Healer {
+                ("Healing per Pulse", "HPP on Heroes")
+            } else {
+                ("Healing per Hit", "Hero Healing")
+            };
+            if let Some(rate) = catalog.stats.get(&self.name, level, &[rate_key], None) {
+                self.cache.heal_rate = rate;
+            }
+            if let Some(hero_rate) = catalog.stats.get(&self.name, level, &[hero_key], None) {
+                self.cache.hero_heal_rate = hero_rate;
+            }
+        }
+        if self.spec.attack == Tag::Beam {
+            let cols = if self.name_id == Name::SuperMiner {
+                [
+                    "Damage per Second / Initial",
+                    "Damage per Second / After 1.5s",
+                    "Damage per Second / After 3s",
+                ]
+            } else {
+                [
+                    "Damage per Second / Initial",
+                    "Damage per Second / After 1.7s",
+                    "Damage per Second / After 3.2s",
+                ]
+            };
+            self.cache.beam_dps = [
+                catalog.stats.get(&self.name, level, &[cols[0]], None),
+                catalog.stats.get(&self.name, level, &[cols[1]], None),
+                catalog.stats.get(&self.name, level, &[cols[2]], None),
+            ];
+        }
+    }
+
     // entities.py:15-16: subtract in the same direction as Python dist().
     pub fn dist(&self, x: f64, y: f64) -> f64 {
         py_hypot(self.x - x, self.y - y)
@@ -1201,9 +1342,34 @@ pub struct CargoEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct PlanConfig {
+    pub town_hall: i64,
+    pub strength: f64,
+    pub ground: bool,
+    pub warden_mode: Option<String>,
+    pub siege_donated: bool,
+    pub loadouts: Vec<(String, crate::heroes::HeroLoadout)>,
+    pub troop_levels: Vec<(String, Option<Level>)>,
+    pub equipment_levels: Vec<(String, Option<Level>)>,
+    pub account_equipment: bool,
+    pub pet_levels: Vec<(String, Option<Level>)>,
+    pub spell_levels: Vec<(String, Option<Level>)>,
+    pub auto_ability_on_ko: bool,
+    pub observed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunningPlan {
+    pub config: Arc<PlanConfig>,
+    pub snipe_claimed: SharedVec<BuildingId>,
+    pub cc_released: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum Plan {
     Attack(Box<crate::plans::AttackPlan>),
     Playbook(Box<crate::playbook::PlaybookPlan>),
+    Running(RunningPlan),
     Stage {
         constructed: crate::json::Json,
         deployments: Vec<Deployment>,
@@ -1226,7 +1392,68 @@ impl Plan {
         match self {
             Self::Attack(p) => Some(p),
             Self::Playbook(p) => Some(&p.attack),
-            Self::Stage { .. } => None,
+            Self::Running(_) | Self::Stage { .. } => None,
+        }
+    }
+
+    pub fn default_warden_mode(&self) -> &str {
+        match self {
+            Self::Attack(p) => {
+                p.warden_mode
+                    .as_deref()
+                    .unwrap_or(if p.ground { "ground" } else { "air" })
+            }
+            Self::Playbook(p) => p
+                .attack
+                .warden_mode
+                .as_deref()
+                .unwrap_or(if p.attack.ground { "ground" } else { "air" }),
+            Self::Running(r) => r
+                .config
+                .warden_mode
+                .as_deref()
+                .unwrap_or(if r.config.ground { "ground" } else { "air" }),
+            Self::Stage { .. } => "ground",
+        }
+    }
+
+    pub fn siege_donated(&self) -> bool {
+        match self {
+            Self::Attack(p) => p.siege_donated,
+            Self::Playbook(p) => p.attack.siege_donated,
+            Self::Running(r) => r.config.siege_donated,
+            Self::Stage { .. } => false,
+        }
+    }
+
+    pub fn spell_level(&self, name: &str) -> Option<&Level> {
+        let levels: &[(String, Option<Level>)] = match self {
+            Self::Attack(p) => &p.spell_levels,
+            Self::Playbook(p) => &p.attack.spell_levels,
+            Self::Running(r) => &r.config.spell_levels,
+            Self::Stage { .. } => return None,
+        };
+        levels
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, lv)| lv.as_ref())
+    }
+
+    pub fn snipe_claimed_contains(&self, id: BuildingId) -> bool {
+        match self {
+            Self::Attack(p) => p.snipe_claimed.contains(&id),
+            Self::Playbook(p) => p.attack.snipe_claimed.contains(&id),
+            Self::Running(r) => r.snipe_claimed.contains(&id),
+            Self::Stage { .. } => false,
+        }
+    }
+
+    pub fn loadouts_slice(&self) -> &[(String, crate::heroes::HeroLoadout)] {
+        match self {
+            Self::Attack(p) => &p.loadouts,
+            Self::Playbook(p) => &p.attack.loadouts,
+            Self::Running(r) => &r.config.loadouts,
+            Self::Stage { loadouts, .. } => loadouts,
         }
     }
 
@@ -1240,6 +1467,10 @@ impl Plan {
                 !p.attack.account_equipment
                     || p.attack.equipment_levels.iter().any(|(key, _)| key == name)
             }
+            Self::Running(r) => {
+                !r.config.account_equipment
+                    || r.config.equipment_levels.iter().any(|(key, _)| key == name)
+            }
             Self::Stage {
                 account_equipment,
                 equipment_levels,
@@ -1249,71 +1480,45 @@ impl Plan {
     }
 
     pub fn loadout(&self, name: &str) -> Option<&crate::heroes::HeroLoadout> {
-        match self {
-            Self::Attack(p) => p
-                .loadouts
-                .iter()
-                .find(|(hero, _)| hero == name)
-                .map(|(_, loadout)| loadout),
-            Self::Playbook(p) => p
-                .attack
-                .loadouts
-                .iter()
-                .find(|(hero, _)| hero == name)
-                .map(|(_, loadout)| loadout),
-            Self::Stage { loadouts, .. } => loadouts
-                .iter()
-                .find(|(hero, _)| hero == name)
-                .map(|(_, loadout)| loadout),
-        }
+        self.loadouts_slice()
+            .iter()
+            .find(|(hero, _)| hero == name)
+            .map(|(_, loadout)| loadout)
     }
 
     pub fn equipment_level(&self, name: &str) -> Option<&Level> {
-        match self {
-            Self::Attack(p) => p
-                .equipment_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, level)| level.as_ref()),
-            Self::Playbook(p) => p
-                .attack
-                .equipment_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, lv)| lv.as_ref()),
+        let levels: &[(String, Option<Level>)] = match self {
+            Self::Attack(p) => &p.equipment_levels,
+            Self::Playbook(p) => &p.attack.equipment_levels,
+            Self::Running(r) => &r.config.equipment_levels,
             Self::Stage {
                 equipment_levels, ..
-            } => equipment_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, level)| level.as_ref()),
-        }
+            } => equipment_levels,
+        };
+        levels
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, level)| level.as_ref())
     }
 
     pub fn pet_level(&self, name: &str) -> Option<&Level> {
-        match self {
-            Self::Attack(p) => p
-                .pet_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, level)| level.as_ref()),
-            Self::Playbook(p) => p
-                .attack
-                .pet_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, lv)| lv.as_ref()),
-            Self::Stage { pet_levels, .. } => pet_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, level)| level.as_ref()),
-        }
+        let levels: &[(String, Option<Level>)] = match self {
+            Self::Attack(p) => &p.pet_levels,
+            Self::Playbook(p) => &p.attack.pet_levels,
+            Self::Running(r) => &r.config.pet_levels,
+            Self::Stage { pet_levels, .. } => pet_levels,
+        };
+        levels
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, level)| level.as_ref())
     }
 
     pub fn auto_ability_on_ko(&self) -> bool {
         match self {
             Self::Attack(p) => p.auto_ability_on_ko,
             Self::Playbook(p) => p.attack.auto_ability_on_ko,
+            Self::Running(r) => r.config.auto_ability_on_ko,
             Self::Stage {
                 auto_ability_on_ko, ..
             } => *auto_ability_on_ko,
@@ -1324,6 +1529,7 @@ impl Plan {
         match self {
             Self::Attack(p) => p.observed,
             Self::Playbook(p) => p.attack.observed,
+            Self::Running(r) => r.config.observed,
             Self::Stage { observed, .. } => *observed,
         }
     }
@@ -1332,34 +1538,29 @@ impl Plan {
         match self {
             Self::Attack(p) => p.town_hall,
             Self::Playbook(p) => p.attack.town_hall,
+            Self::Running(r) => r.config.town_hall,
             Self::Stage { town_hall, .. } => *town_hall,
         }
     }
 
     pub fn researched_level(&self, name: &str) -> Option<&Option<Level>> {
-        match self {
-            Self::Attack(p) => p
-                .troop_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, level)| level),
-            Self::Playbook(p) => p
-                .attack
-                .troop_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, lv)| lv),
-            Self::Stage { troop_levels, .. } => troop_levels
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, level)| level),
-        }
+        let levels: &[(String, Option<Level>)] = match self {
+            Self::Attack(p) => &p.troop_levels,
+            Self::Playbook(p) => &p.attack.troop_levels,
+            Self::Running(r) => &r.config.troop_levels,
+            Self::Stage { troop_levels, .. } => troop_levels,
+        };
+        levels
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, level)| level)
     }
 
     pub fn cc_released(&self) -> bool {
         match self {
             Self::Attack(p) => p.cc_released,
             Self::Playbook(p) => p.attack.cc_released,
+            Self::Running(r) => r.cc_released,
             Self::Stage { cc_released, .. } => *cc_released,
         }
     }
@@ -1368,6 +1569,7 @@ impl Plan {
         match self {
             Self::Attack(p) => p.cc_released = true,
             Self::Playbook(p) => p.attack.cc_released = true,
+            Self::Running(r) => r.cc_released = true,
             Self::Stage { cc_released, .. } => *cc_released = true,
         }
     }
@@ -1376,6 +1578,7 @@ impl Plan {
         match self {
             Self::Attack(p) => p.strength,
             Self::Playbook(p) => p.attack.strength,
+            Self::Running(r) => r.config.strength,
             Self::Stage { strength, .. } => *strength,
         }
     }
@@ -1385,7 +1588,7 @@ impl Plan {
         match self {
             Self::Attack(p) => p.has_pending(),
             Self::Playbook(p) => p.has_pending(),
-            Self::Stage { .. } => false,
+            Self::Running(_) | Self::Stage { .. } => false,
         }
     }
 }
@@ -1457,6 +1660,10 @@ pub struct Battle {
     pub wall_tiles_standard: bool,
     pub target_pool_scratch: Vec<BuildingId>,
     pub actor_scratch: Vec<UnitRef>,
+    pub sep_units_scratch: Vec<UnitRef>,
+    pub sep_neighbors_scratch: Vec<UnitRef>,
+    pub defense_scratch: Vec<UnitRef>,
+    pub fields_keep_scratch: Vec<bool>,
     pub entity_scratch: Vec<EntityRef>,
     pub wall_contact_scratch: Vec<WallId>,
     pub spare_bucket_members: Vec<Vec<UnitRef>>,
@@ -1533,7 +1740,10 @@ pub struct Battle {
     pub banner_tiles: HashSet<(i32, i32)>,
     pub nd_version: Option<u64>,
     pub no_deploy: HashSet<(i32, i32)>,
+    pub initial_nd_bitmap: Vec<bool>,
     pub nd_cache: HashSet<(i32, i32)>,
+    pub nd_bitmap_version: Option<u64>,
+    pub nd_oob_cache: HashSet<(i32, i32)>,
     // Derived from nd_cache at nd_version; filled lazily for loaded exports.
     pub nd_bitmap: Vec<bool>,
     pub dt_version: Option<u64>,
@@ -1550,13 +1760,40 @@ pub struct Battle {
     pub wall_indices: HashMap<(i32, i32), WallId>,
     pub unit_indices: Vec<Option<(Team, usize)>>,
     pub buckets: Vec<((i32, i32), Vec<UnitRef>)>,
+    pub bucket_grid: [usize; 169],
     pub bucket_indices: HashMap<(i32, i32), usize>,
     pub buckets_initialized: bool,
+    pub buckets_dirty: bool,
+    pub aura_sources: Vec<UnitRef>,
+    pub has_crown: bool,
+    pub any_active_aura: bool,
     pub guardian: Option<UnitRef>,
+    pub spatial: Arc<crate::compiled::StaticSpatialGrid>,
+    pub spatial_scratch: Vec<usize>,
+    pub aura_dense_scratch: Vec<(f64, f64)>,
+    pub min_pending_at: f64,
+    pub pending_seq: u64,
+    pub replay: Option<crate::replay::ReplayRecorder>,
+    pub telemetry: Option<crate::telemetry::TelemetryRecorder>,
     pub unknown_scalars: ExtraMap,
 }
 
 impl Battle {
+    #[inline]
+    pub fn is_defending_warden_statue(unit: &Unit) -> bool {
+        unit.team == Team::Def && unit.name_id == Name::GrandWarden
+    }
+
+    /// Return the live targetable defending Grand Warden statue if `attacker` can hit it.
+    pub fn defending_warden_statue(&self, attacker: UnitRef) -> Option<UnitRef> {
+        self.defenders_pool()
+            .find(|u| {
+                Self::is_defending_warden_statue(u)
+                    && u.targetable(self)
+                    && self.can_hit(attacker, u.reference())
+            })
+            .map(Unit::reference)
+    }
     pub fn portal_units(&self) -> impl Iterator<Item = UnitRef> + '_ {
         self.portal_stash.iter().map(|value| {
             let Value::Ref(EntityRef::Unit(unit)) = value else {

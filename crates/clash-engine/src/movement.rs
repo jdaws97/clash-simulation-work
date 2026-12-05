@@ -17,23 +17,44 @@ impl Battle {
     }
 
     fn separate_team(&mut self, team: Team) {
-        let mut attackers: Vec<_> = if team == Team::Atk {
-            self.attackers_pool().map(Unit::reference).collect()
+        let mut attackers = std::mem::take(&mut self.sep_units_scratch);
+        attackers.clear();
+        if team == Team::Atk {
+            attackers.extend(
+                self.attackers_pool()
+                    .filter(|u| u.alive && u.speed > 0.0 && !u.attached(self))
+                    .map(Unit::reference),
+            );
         } else {
-            self.defenders_pool().map(Unit::reference).collect()
-        };
+            attackers.extend(
+                self.defenders_pool()
+                    .filter(|u| u.alive && u.speed > 0.0 && !u.attached(self))
+                    .map(Unit::reference),
+            );
+        }
+        if attackers.len() <= 1 {
+            attackers.clear();
+            self.sep_units_scratch = attackers;
+            return;
+        }
+        let mut neighbors = std::mem::take(&mut self.sep_neighbors_scratch);
         let air_radius = self.params.air_radius;
         let ground_radius = self.params.ground_radius;
         let housing_radius = self.params.ground_radius_per_housing;
         let housing_cap = self.params.separation_housing_cap;
         let push_fraction = self.params.separation_push;
         let coincident_angle = self.params.separation_angle;
+        let max_radius = 0.8_f64
+            .max(air_radius)
+            .max(ground_radius + housing_radius * housing_cap);
         attackers.sort_by_key(|unit| unit.id.0);
-        for a in attackers {
+        for &a in &attackers {
             let ua = self.unit(a);
             if !ua.alive || ua.speed <= 0.0 || ua.attached(self) {
                 continue;
             }
+            let a_flying = ua.flying;
+            let a_id = a.id.0;
             // battle.py:_separate radius(): flyers use the measured base radius
             // (local/evidence/dragon-spacing/measure.md); ground keeps the housing term.
             let radius = |u: &Unit| {
@@ -44,16 +65,38 @@ impl Battle {
                 }
             };
             let ra = radius(ua);
-            let max_radius = 0.8_f64
-                .max(air_radius)
-                .max(ground_radius + housing_radius * housing_cap);
-            let mut neighbors = if team == Team::Atk {
-                self.attackers_near(ua.x, ua.y, ra + max_radius)
+            let search = ra + max_radius;
+            neighbors.clear();
+            if team == Team::Atk {
+                neighbors.extend(self.attackers_near_iter(ua.x, ua.y, search).filter(|&b| {
+                    b.id.0 > a_id && {
+                        let ub = self.unit(b);
+                        ub.flying == a_flying && ub.speed > 0.0 && !ub.attached(self)
+                    }
+                }));
             } else {
-                self.defenders_near(ua.x, ua.y, ra + max_radius)
-            };
-            neighbors.sort_by_key(|unit| unit.id.0);
-            for b in neighbors {
+                let (ax, ay) = (ua.x, ua.y);
+                let r2 = search * search;
+                neighbors.extend(
+                    self.defenders_pool()
+                        .filter(|unit| {
+                            unit.id.0 > a_id
+                                && unit.alive
+                                && unit.flying == a_flying
+                                && unit.speed > 0.0
+                                && !unit.attached(self)
+                                && geom::dist_sq(unit.x, unit.y, ax, ay) <= r2
+                        })
+                        .map(Unit::reference),
+                );
+            }
+            if neighbors.is_empty() {
+                continue;
+            }
+            if neighbors.len() > 1 {
+                neighbors.sort_by_key(|unit| unit.id.0);
+            }
+            for &b in &neighbors {
                 let ua = self.unit(a);
                 let ub = self.unit(b);
                 if b.id.0 <= a.id.0
@@ -68,6 +111,15 @@ impl Battle {
                 let d2 = dx * dx + dy * dy;
                 let limit = ra + rb;
                 if d2 >= limit * limit {
+                    continue;
+                }
+                // Merging requires exact contact; ordinary separation would keep
+                // idle Meteormites farther apart than they can close in one tick.
+                if ua.name_id == Name::Meteormite
+                    && ub.name_id == Name::Meteormite
+                    && (units::meteor_merge_partner(self, a) == Some(b)
+                        || units::meteor_merge_partner(self, b) == Some(a))
+                {
                     continue;
                 }
                 let mut d = d2.sqrt();
@@ -87,6 +139,10 @@ impl Battle {
                 self.nudge_with_pushback(b, ux, uy, false);
             }
         }
+        attackers.clear();
+        neighbors.clear();
+        self.sep_units_scratch = attackers;
+        self.sep_neighbors_scratch = neighbors;
     }
 
     // battle.py:1384-1400: forced movement defaults to a fresh charge out of range.
@@ -96,7 +152,7 @@ impl Battle {
 
     fn nudge_with_pushback(&mut self, reference: UnitRef, dx: f64, dy: f64, pushback: bool) {
         let u = self.unit(reference);
-        if self.t < u.extra.tornado_wall_until {
+        if self.t < u.extra.tornado_wall_until || Self::is_defending_warden_statue(u) {
             return;
         }
         let (nx, ny, flying) = (u.x + dx, u.y + dy, u.flying);
@@ -236,6 +292,9 @@ impl Battle {
     pub fn speed_of(&self, reference: UnitRef) -> f64 {
         let u = self.unit(reference);
         let mut speed = u.speed;
+        if speed <= 0.0 {
+            return 0.0;
+        }
         let (_, rage_speed) = units::rage_boost(u, self.t);
         let horse_speed = if self.t < u.extra.horse_until {
             u.extra.horse_speed
@@ -295,10 +354,24 @@ impl Battle {
             EntityRef::Unit(id) => TargetIdentity::Unit(id.id.0),
             EntityRef::Trap(_) => panic!("navigation target is a trap"),
         };
-        let wall_extra = match mode {
-            Tag::Normal => self.normal_wall_extra(),
-            Tag::Ignore | Tag::Fly => 0.0,
-            _ => panic!("unknown wall mode {mode}"),
+        let wall_extra = if mode == Tag::Normal {
+            self.normal_wall_extra()
+        } else if self.t < u.extra.horse_until
+            && u.team == Team::Atk
+            && u.spec.walls == Tag::Normal
+            && !u.flying
+            && !u.underground
+            && self.t >= u.extra.jump_until
+            && effects::torch_stats(u, self.t).1 == 0.0
+        {
+            // Stick Horse prefers a slightly longer open path around walls (~3.5 tiles)
+            // before choosing to leap over a wall (wiki: Stick Horse).
+            3.5 / RES as f64
+        } else {
+            match mode {
+                Tag::Ignore | Tag::Fly => 0.0,
+                _ => panic!("unknown wall mode {mode}"),
+            }
         };
         let (x, y) = (u.x, u.y);
         let grid = self.navigation_grid(reference);

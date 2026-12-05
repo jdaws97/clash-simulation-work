@@ -4,7 +4,7 @@ use crate::battle::SpawnOptions;
 use crate::combat::SplashUnitsOptions;
 use crate::geom::{self, dist};
 use crate::labels::{Name, Tag};
-use crate::state::{Battle, Field, Pending, Team, TrapId, Unit, UnitRef};
+use crate::state::{Battle, EntityRef, Field, Pending, Team, TrapId, Unit, UnitRef};
 use crate::stats::{self, Level};
 use crate::trace::round_decimal;
 
@@ -98,34 +98,41 @@ pub fn tick(battle: &mut Battle) {
     // local/research/usage/bomb.md: Bombs damage and knock back small troops.
     // https://clashofclans.fandom.com/wiki/Bomb
     // Canonical order also stabilizes damage callbacks across serialization.
-    let mut due_bombs: Vec<_> = battle
-        .traps
-        .iter()
-        .enumerate()
-        .filter(|(_, tr)| {
-            tr.armed
-                && matches!(tr.key.as_str(), "bomb" | "giant")
-                && 0.0 <= tr.fuse_at
-                && tr.fuse_at <= t
-        })
-        .map(|(index, _)| TrapId(index))
-        .collect();
-    due_bombs.sort_by(|a, b| {
-        let a = &battle.traps[a.0];
-        let b = &battle.traps[b.0];
-        a.fuse_at
-            .total_cmp(&b.fuse_at)
-            .then_with(|| a.x.total_cmp(&b.x))
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.damage.total_cmp(&b.damage))
-            .then_with(|| a.radius.total_cmp(&b.radius))
-    });
-    let mut pushes = Vec::new();
-    for trap in due_bombs {
-        fire_deferred(battle, trap, Some(&mut pushes));
+    if battle.traps.iter().any(|tr| {
+        tr.armed
+            && matches!(tr.key.as_str(), "bomb" | "giant")
+            && 0.0 <= tr.fuse_at
+            && tr.fuse_at <= t
+    }) {
+        let mut due_bombs: Vec<_> = battle
+            .traps
+            .iter()
+            .enumerate()
+            .filter(|(_, tr)| {
+                tr.armed
+                    && matches!(tr.key.as_str(), "bomb" | "giant")
+                    && 0.0 <= tr.fuse_at
+                    && tr.fuse_at <= t
+            })
+            .map(|(index, _)| TrapId(index))
+            .collect();
+        due_bombs.sort_by(|a, b| {
+            let a = &battle.traps[a.0];
+            let b = &battle.traps[b.0];
+            a.fuse_at
+                .total_cmp(&b.fuse_at)
+                .then_with(|| a.x.total_cmp(&b.x))
+                .then_with(|| a.y.total_cmp(&b.y))
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.damage.total_cmp(&b.damage))
+                .then_with(|| a.radius.total_cmp(&b.radius))
+        });
+        let mut pushes = Vec::new();
+        for trap in due_bombs {
+            fire_deferred(battle, trap, Some(&mut pushes));
+        }
+        apply_bomb_pushes(battle, pushes);
     }
-    apply_bomb_pushes(battle, pushes);
     for index in 0..battle.traps.len() {
         let id = TrapId(index);
         let trap = &battle.traps[index];
@@ -142,31 +149,31 @@ pub fn tick(battle: &mut Battle) {
             }
             continue;
         }
-        let near: Vec<_> = battle
-            .attackers_near(trap.x, trap.y, trap.trigger)
-            .into_iter()
-            .filter(|unit| eligible(battle, id, battle.unit(*unit), t))
-            .collect();
-        if near.is_empty() {
-            continue;
-        }
-        if trap.key == "giga"
-            && (near
-                .iter()
-                .map(|unit| housing(battle.unit(*unit)))
-                .sum::<i64>() as f64)
-                < trap.extra.housing
-        {
-            continue;
-        }
-        let mut target = near[0];
-        let mut distance = battle.unit(target).dist(trap.x, trap.y);
-        for &unit in &near[1..] {
-            let candidate = battle.unit(unit).dist(trap.x, trap.y);
-            if candidate < distance {
-                target = unit;
+        let is_giga = trap.key == "giga";
+        let giga_housing = trap.extra.housing;
+        let (tx, ty, trigger) = (trap.x, trap.y, trap.trigger);
+        let mut target = None;
+        let mut distance = 0.0;
+        let mut total_housing = 0_i64;
+        for reference in battle.attackers_near_iter(tx, ty, trigger) {
+            let u = battle.unit(reference);
+            if !eligible(battle, id, u, t) {
+                continue;
+            }
+            if is_giga {
+                total_housing += housing(u);
+            }
+            let candidate = u.dist(tx, ty);
+            if target.is_none() || candidate < distance {
+                target = Some(reference);
                 distance = candidate;
             }
+        }
+        let Some(target) = target else {
+            continue;
+        };
+        if is_giga && (total_housing as f64) < giga_housing {
+            continue;
         }
         let fuse = match trap.key.as_str() {
             "bomb" => 35.0 * battle.params.trap_frame_seconds,
@@ -328,6 +335,10 @@ fn fire_effect_with_pushes(
                 &src,
             );
             pending.effect = Some(Tag::Trap);
+            pending.target = Some(EntityRef::Unit(target));
+            pending.extra.origin = Some((tr.x, tr.y));
+            pending.extra.airbomb_homing = Some((2.5, t + 6.0));
+            pending.extra.visual_kind = Some("airbomb");
             battle.add_pending(pending);
         }
         "giga" => {
@@ -374,11 +385,18 @@ fn fire_effect_with_pushes(
             }
         }
         "seeking" => {
-            let Some(unit) = tr.extra.trigger_unit else {
+            let Some(mut unit) = tr.extra.trigger_unit else {
                 return;
             };
-            if !battle.unit(unit).alive || !effect_target(battle, trap, battle.unit(unit), t) {
-                return;
+            if !battle.unit(unit).alive
+                || !effect_target(battle, trap, battle.unit(unit), t)
+                || t < battle.unit(unit).invisible_until
+            {
+                let Some(next) = seeking_retarget(battle, trap, tr.x, tr.y, 6.0, t) else {
+                    return;
+                };
+                battle.traps[trap.0].extra.trigger_unit = Some(next);
+                unit = next;
             }
             // traps.py:273-280: launch 0.2 tiles toward the committed target.
             let target = battle.unit(unit);
@@ -436,6 +454,9 @@ fn fire_effect_with_pushes(
                     battle.kills_by_source.push((src.into(), housing));
                 }
                 battle.unit_mut(target).extra.sprung = true;
+                if let Some(tel) = &mut battle.telemetry {
+                    tel.on_unit_sprung();
+                }
                 battle.kill(target);
                 return;
             }
@@ -528,21 +549,56 @@ pub fn spawn_skeleton(battle: &mut Battle, trap: TrapId, x: f64, y: f64) {
     unit.speed = if unit.flying { 2.2 } else { 3.0 };
 }
 
+fn seeking_retarget(
+    battle: &Battle,
+    trap: TrapId,
+    x: f64,
+    y: f64,
+    radius: f64,
+    t: f64,
+) -> Option<UnitRef> {
+    let mut best: Option<(f64, usize, UnitRef)> = None;
+    for reference in battle.attackers_near_iter(x, y, radius) {
+        let unit = battle.unit(reference);
+        if !unit.alive || !eligible(battle, trap, unit, t) || t < unit.invisible_until {
+            continue;
+        }
+        let distance = unit.dist(x, y);
+        let key = (distance, unit.id.0);
+        if best.is_none_or(|(best_dist, best_id, _)| key < (best_dist, best_id)) {
+            best = Some((distance, unit.id.0, reference));
+        }
+    }
+    best.map(|(_, _, reference)| reference)
+}
+
 // traps.py:327-345.
 pub fn seeking_step(battle: &mut Battle, trap: TrapId) {
-    let tr = &battle.traps[trap.0];
-    let target = tr.extra.trigger_unit.expect("Seeking Air Mine target");
-    if !battle.unit(target).alive || !effect_target(battle, trap, battle.unit(target), battle.t) {
-        battle.traps[trap.0].extra.state = Some("spent".to_owned());
-        return;
+    let (x, y, mut target) = {
+        let tr = &battle.traps[trap.0];
+        let target = tr.extra.trigger_unit.expect("Seeking Air Mine target");
+        let (x, y) = tr.extra.projectile.expect("Seeking Air Mine projectile");
+        (x, y, target)
+    };
+    let t = battle.t;
+    if !battle.unit(target).alive
+        || !effect_target(battle, trap, battle.unit(target), t)
+        || t < battle.unit(target).invisible_until
+    {
+        if let Some(next) = seeking_retarget(battle, trap, x, y, 6.0, t) {
+            battle.traps[trap.0].extra.trigger_unit = Some(next);
+            target = next;
+        } else {
+            battle.traps[trap.0].extra.state = Some("spent".to_owned());
+            return;
+        }
     }
-    let (x, y) = tr.extra.projectile.expect("Seeking Air Mine projectile");
     let unit = battle.unit(target);
     let (tx, ty) = (unit.x, unit.y);
     let distance = dist(x, y, tx, ty);
     let step = 3.5 * battle.dt;
     if distance <= step {
-        let damage = tr.damage;
+        let damage = battle.traps[trap.0].damage;
         let extra = &mut battle.traps[trap.0].extra;
         extra.projectile = Some((tx, ty));
         extra.state = Some("spent".to_owned());
@@ -654,18 +710,20 @@ fn nextafter(value: f64, toward: f64) -> f64 {
     }
 }
 
-// traps.py:404-431: closed wall slabs; the first equal contact keeps its order.
-pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, until: f64) {
-    let unit = battle.unit(reference);
-    if unit.flying {
-        let unit = battle.unit_mut(reference);
-        unit.x = nx;
-        unit.y = ny;
-        return;
-    }
-    let (x, y) = (unit.x, unit.y);
+// Check the first wall slab intersection along `(x, y) -> (nx, ny)` using the
+// static 4x4 wall spatial grid instead of scanning all 325 walls per unit per tick.
+fn first_wall_hit(battle: &mut Battle, x: f64, y: f64, nx: f64, ny: f64) -> Option<f64> {
+    let min_x = x.min(nx);
+    let max_x = x.max(nx);
+    let min_y = y.min(ny);
+    let max_y = y.max(ny);
+    let mut nearby = std::mem::take(&mut battle.spatial_scratch);
+    battle
+        .spatial
+        .walls_in_box(min_x, min_y, max_x, max_y, &mut nearby);
     let mut first: Option<f64> = None;
-    for wall in &battle.walls {
+    for &idx in &nearby {
+        let wall = &battle.walls[idx];
         if !wall.alive {
             continue;
         }
@@ -685,17 +743,79 @@ pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, u
             enter = enter.max(a.min(b));
             leave = leave.min(a.max(b));
         }
-        if enter <= leave && first.is_none_or(|first| enter < first) {
+        if enter <= leave && first.is_none_or(|prev| enter < prev) {
             first = Some(enter);
         }
     }
-    let unit = battle.unit_mut(reference);
-    let Some(first) = first else {
+    nearby.clear();
+    battle.spatial_scratch = nearby;
+    first
+}
+
+#[inline]
+fn tornado_cell_blocked(battle: &Battle, x: f64, y: f64) -> bool {
+    let (i, j) = battle.grid.cell(x, y);
+    let idx = battle.grid.index(i, j);
+    battle.grid.blocked[idx]
+}
+
+// Smooth wall-sliding tornado pull: ground units slide along wall faces and respect
+// building hitboxes and world bounds instead of clipping into structures.
+pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, _until: f64) {
+    if reference.team == Team::Atk {
+        battle.buckets_dirty = true;
+    }
+    let max_coord = (battle.catalog.world as f64 - 0.25).max(0.25);
+    let nx = nx.clamp(0.25, max_coord);
+    let ny = ny.clamp(0.25, max_coord);
+    let unit = battle.unit(reference);
+    if unit.flying {
+        let unit = battle.unit_mut(reference);
         unit.x = nx;
         unit.y = ny;
         return;
+    }
+    let (x, y) = (unit.x, unit.y);
+    let direct_wall = first_wall_hit(battle, x, y, nx, ny);
+    let direct_blocked = tornado_cell_blocked(battle, nx, ny);
+    if direct_wall.is_none() && !direct_blocked {
+        let unit = battle.unit_mut(reference);
+        unit.x = nx;
+        unit.y = ny;
+        return;
+    }
+    // Try sliding cleanly along either cardinal axis before stopping at contact.
+    let can_x = (nx - x).abs() > 1e-9
+        && first_wall_hit(battle, x, y, nx, y).is_none()
+        && !tornado_cell_blocked(battle, nx, y);
+    let can_y = (ny - y).abs() > 1e-9
+        && first_wall_hit(battle, x, y, x, ny).is_none()
+        && !tornado_cell_blocked(battle, x, ny);
+    let (sx, sy) = match (can_x, can_y) {
+        (true, true) => {
+            if (nx - x).abs() >= (ny - y).abs() {
+                (nx, y)
+            } else {
+                (x, ny)
+            }
+        }
+        (true, false) => (nx, y),
+        (false, true) => (x, ny),
+        (false, false) => {
+            if let Some(first) = direct_wall {
+                let cx = nextafter(x + (nx - x) * first, x);
+                let cy = nextafter(y + (ny - y) * first, y);
+                if !tornado_cell_blocked(battle, cx, cy) {
+                    (cx, cy)
+                } else {
+                    (x, y)
+                }
+            } else {
+                (x, y)
+            }
+        }
     };
-    unit.extra.tornado_wall_until = unit.extra.tornado_wall_until.max(until);
-    unit.x = nextafter(x + (nx - x) * first, x);
-    unit.y = nextafter(y + (ny - y) * first, y);
+    let unit = battle.unit_mut(reference);
+    unit.x = sx;
+    unit.y = sy;
 }

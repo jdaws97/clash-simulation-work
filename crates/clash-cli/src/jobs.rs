@@ -1,6 +1,5 @@
-//! CLI adapters for prepared jobs, setup comparison and battle traces.
+//! CLI adapters for prepared jobs, runner benchmarks and battle traces.
 
-use std::fmt::Debug;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -9,9 +8,8 @@ use std::time::Instant;
 
 use crate::catalog::Catalog;
 use crate::json::{self, Json};
-use crate::load::{self, Node};
+use crate::load::Node;
 use crate::runner::{Job, PreparedInputs, RunError, Runner};
-use crate::setup;
 use crate::state::Battle;
 use crate::trace;
 
@@ -38,26 +36,6 @@ fn build_job(input: &Json, index: usize, catalog: Arc<Catalog>) -> Result<Battle
 
 pub fn command(command: &str, paths: &[PathBuf], catalog: Arc<Catalog>) -> Result<(), String> {
     match command {
-        "setup-check" if paths.len() == 2 => {
-            let expected = load::load(&paths[0], Arc::clone(&catalog))?;
-            let input = read(&paths[1])?;
-            let actual = if input.get("jobs").is_some() {
-                if input.at("jobs").arr().len() != 1 {
-                    return Err("setup-check requires exactly one job".to_owned());
-                }
-                build_job(&input, 0, catalog)?
-            } else {
-                // Also accept a self-contained {layout, plan, ...options} job.
-                setup::build(input.at("layout"), input.at("plan"), &input, catalog).map_err(|error| error.to_string())?
-            };
-            let differences = compare(&expected, &actual);
-            if differences == 0 {
-                println!("setup identical");
-                Ok(())
-            } else {
-                Err(format!("setup differs in {differences} fields/entities"))
-            }
-        }
         "trace-job" if paths.len() == 3 => {
             let input = read(&paths[0])?;
             let index = paths[1]
@@ -81,7 +59,7 @@ pub fn command(command: &str, paths: &[PathBuf], catalog: Arc<Catalog>) -> Resul
             let inputs = PreparedInputs::load(&paths[0])?;
             bench(&Runner::new(catalog, inputs), threads)
         }
-        _ => Err("usage: setup-check <battle.json> <job.json> | trace-job <jobs.json> <k> <trace.txt> | jobs <jobs.json> <results.jsonl> [--threads N] | bench-runner <jobs.json> [--threads N]".to_owned()),
+        _ => Err("usage: trace-job <jobs.json> <k> <trace.txt> | jobs <jobs.json> <results.jsonl> [--threads N] | bench-runner <jobs.json> [--threads N]".to_owned()),
     }
 }
 
@@ -160,156 +138,4 @@ fn bench(runner: &Runner, threads: usize) -> Result<(), String> {
     );
     println!("identical={}", first == second);
     Ok(())
-}
-
-fn difference<T: Debug>(path: &str, expected: &T, actual: &T) -> usize {
-    // Rust's shortest round-trip Debug floats distinguish every finite bit
-    // pattern (and signed zero). Pretty output includes all nested extra/kit data.
-    let expected = format!("{expected:#?}");
-    let actual = format!("{actual:#?}");
-    if expected == actual {
-        return 0;
-    }
-    println!("{path}:");
-    let expected: Vec<_> = expected.lines().collect();
-    let actual: Vec<_> = actual.lines().collect();
-    // context: the enclosing field names above the first difference
-    if let Some(first) = (0..expected.len().min(actual.len())).find(|&i| expected[i] != actual[i]) {
-        for line in &expected[first.saturating_sub(12)..first] {
-            println!("  context: {line}");
-        }
-    }
-    for index in 0..expected.len().max(actual.len()) {
-        let left = expected.get(index).copied().unwrap_or("<missing>");
-        let right = actual.get(index).copied().unwrap_or("<missing>");
-        if left != right {
-            println!(
-                "  line {} Python: {left}\n           Rust: {right}",
-                index + 1
-            );
-        }
-    }
-    1
-}
-
-fn entities<T: Debug>(name: &str, expected: &[T], actual: &[T]) -> usize {
-    let mut differences = difference(&format!("{name}.len"), &expected.len(), &actual.len());
-    for index in 0..expected.len().max(actual.len()) {
-        differences += difference(
-            &format!("{name}[{index}]"),
-            &expected.get(index),
-            &actual.get(index),
-        );
-    }
-    differences
-}
-
-fn compare(expected: &Battle, actual: &Battle) -> usize {
-    let mut differences = 0;
-    macro_rules! fields {
-        ($($field:ident),* $(,)?) => {
-            $(differences += difference(stringify!($field), &expected.$field, &actual.$field);)*
-        };
-    }
-    macro_rules! pools {
-        ($($field:ident),* $(,)?) => {
-            $(differences += entities(stringify!($field), &expected.$field, &actual.$field);)*
-        };
-    }
-    pools!(
-        buildings,
-        walls,
-        traps,
-        attackers,
-        defenders,
-        fields,
-        pending,
-        builders,
-        deployments
-    );
-    fields!(
-        rng,
-        dt,
-        pace,
-        pace_tap,
-        pace_switch,
-        pace_ability,
-        windup,
-        fast_end,
-        flyer_range,
-        modifier,
-        def_mult,
-        def_hero_mult,
-        guardian_mult,
-        atk_hero_mult,
-        portal_stash,
-        first_destroy_t,
-        first_deploy_t,
-        defense_ammo,
-        allow_synthetic_cc,
-        battle_mode,
-        upgrading,
-        crafting_phase,
-        crafting_date,
-        builder_starts,
-        portal_ready_at,
-        t,
-        scouting,
-        scout_time,
-        ended,
-        town_hall,
-        record,
-        max_time,
-        log,
-        frames,
-        deployed_housing,
-        monolith_housing,
-        uid,
-        cc_building,
-        cc_queue,
-        cc_released,
-        th,
-        th_on_at,
-        defense_levels,
-        hero_levels,
-        wall_level,
-        cc_level,
-        damage_by_source,
-        kills_by_source,
-        src,
-        src_obj,
-        effect,
-        poison,
-        clones,
-        total_counted,
-        destroyed_counted,
-        nd_version,
-        dt_version,
-        dt_cache,
-        onboard_cargo,
-        next_deploy,
-        next_cc_exit,
-        field_serial,
-        field_identity,
-        plan,
-        guardian,
-        unknown_scalars,
-        attacker_order,
-        wall_tiles_standard,
-        building_indices,
-        unit_indices
-    );
-    for (name, left, right) in [
-        ("banner_tiles", &expected.banner_tiles, &actual.banner_tiles),
-        ("no_deploy", &expected.no_deploy, &actual.no_deploy),
-        ("nd_cache", &expected.nd_cache, &actual.nd_cache),
-    ] {
-        let mut left: Vec<_> = left.iter().copied().collect();
-        let mut right: Vec<_> = right.iter().copied().collect();
-        left.sort();
-        right.sort();
-        differences += difference(name, &left, &right);
-    }
-    differences += difference("grid.version", &expected.grid.version, &actual.grid.version);
-    differences
 }

@@ -4,6 +4,235 @@
 
 # Rust golden regression suite
 
+## Defending Grand Warden Statue Receipt (2026-12-02)
+
+Authentic Clash of Clans defending Grand Warden statue physics in `clash-engine`
+(`setup.rs`, `state.rs`, `movement.rs`, `ai.rs`, `targeting.rs`, `defense.rs`,
+`heroes.rs`, `units.rs`, `plans.rs`) intentionally replaces the old mobile
+defending Grand Warden behavior while keeping `fixtures/golden/cases.jsonl`,
+`fixtures/golden/plans.jsonl`, `data/generated/catalog.json`, and
+`crates/clash-basesearch/fixtures/known-visible.json` strictly byte-identical:
+
+- **Stationary Banner Statue:** Defending `Grand Warden` (`Team::Def`) stays
+  stationary on his Hero Banner (`speed = 0.0`, `patrol_radius = 0.0`,
+  `leash = 0.0`, ground-anchored, immune to Rage speed/nudging/separation),
+  fires his 7-tile beam at ground & air attackers, and drops out-of-range
+  targets without chasing.
+- **Defense-Target Pool Participation:** Counts as a defense target for
+  defense-targeting attackers (Balloons, Hog Riders, Root Riders, Royal
+  Champion, Lava Hounds, Angry Jelly, Fireball/Seeking Shield) in both Rule-of-3
+  (`target_list_target_or_statue`) and legacy targeting while remaining
+  attackable as a defending hero (`vs_heroes` and `vs_defenses`).
+- **Passive Life Aura HP Boost:** Grants catalog-scaled `Life Gem` passive Life
+  Aura HP boost (9-tile radius) to nearby defending heroes and Clan Castle
+  troops.
+
+### Golden re-baselining summary
+
+- **Battle fixtures (`fixtures/golden/cases.jsonl`)**: unchanged (`868` cases),
+  SHA-256 `cea706d86516a2100876f9aa4ec7cdd5de32f691202f9a6d049b64e690d172ab`.
+- **Battle expectations (`fixtures/golden/expected.jsonl`)**: **208/868 unchanged**,
+  **660/868 changed** (`474` scalar, `186` trace-only; `0` failures).
+  **Exact 1-to-1 bijection:** all `208/208` non-defending-GW cases remain
+  bit-exact unchanged (`0` unintended shifts; `stage-1`: 0, `stage-2`: 0,
+  `stage-6`: 0), and all `660/660` defending-GW cases shifted (`stage-3`: 64,
+  `stage-4`: 64, `stage-5`: 68, `stage-7`: 184, `stage-8`: 160, `stage-9`: 120).
+  Audited aggregate shift across all 868 synthetic regression battles:
+  - Avg stars: `0.9286 -> 0.9194` (`-0.0092`)
+  - 3★ rate: `123/868 (14.17%) -> 118/868 (13.59%)` (`-0.58 pp`)
+  - Avg destruction: `54.98% -> 54.90%` (`-0.08 pp`)
+  - Avg battle time: `92.97s -> 93.37s` (`+0.40s`)
+  - End reasons: `all_destroyed 123 -> 118`, `offense_finished 653 -> 649`,
+    `time_limit 92 -> 101`
+  - Verified **868/868 PASS (0 diffs)** at both `--threads 1` (`50.279s`) and
+    `--threads 4` (`16.743s`).
+  - Old SHA-256: `5f57470da54bf962e982aa5c48b10c6064af2fed66ce639627cce0f7341edc3d`
+  - New SHA-256: `132e8eb6a03a42945955e3e3afea4676b82f1018f573955646b99dba40707f92`
+- **Plan oracle (`fixtures/golden/plans.jsonl`)**: unchanged
+  (**1,358/1,358 PASS**, `0` diffs), SHA-256
+  `08fffb2df4912178313c9698d7b173e072ace7bb0cd952573fd9fbd28d2f7d5a`.
+- **Pinned catalog (`data/generated/catalog.json`)**: unchanged, SHA-256
+  `4ed9c67de7a8872a891f3811c69e4e83d02f993c0cb11f742e1200b5b62c2d2b`.
+- **Visible-scouting synthetic fixture (`crates/clash-basesearch/fixtures/known-visible.json`)**:
+  unchanged (`clash-basesearch::completion_tests` **13/13 PASS**, `0` failures).
+
+## Wave 6 — Reactive Playbook Execution & Opener Preservation (2026-12-02)
+
+Wave 6 intentionally fixes playbook execution, spell reservation, and reactive
+hero/spell micro bugs in `clash-engine` (`playbook.rs`, `plans.rs`,
+`plans/attacker.rs`) while keeping `fixtures/golden/cases.jsonl`,
+`fixtures/golden/plans.jsonl`, and `data/generated/catalog.json` strictly
+byte-identical:
+
+- **Wave 6a (`E1–E8` — Explicit Anchors, Reservations & Safe Fallbacks):**
+  Honored `point:` / `deploy_point:` exact coordinate anchors without
+  `charge_point` overriding `edge:charge`; respected `Action::Spell`
+  `step.count` reservations and multi-cast counts; added lock, aura-coverage,
+  and spawn-age guards to `predictive_warden_tome_reason`; stopped
+  `snipe_exposed` from stealing already-deployed heroes or Flame Flinger;
+  made fallback `Revive` reservation-aware and ally-supported; prevented
+  fallback `Invisibility` from cloaking enemy defenses; added RC Charge
+  `Rocket Spear` reservation, tightened auto-`Recall`, and fixed
+  `skip_if_impossible`; guarded fallback `Ice Block` with an ally-outside-5-tile
+  check.
+- **Wave 6b (`R1/R2/R3/R6` — Opener Preservation & Reactive Cooldowns):**
+  Required `>= 6.0s` elapsed, interior presence, and aura coverage before
+  `core_warden_tome` overrides; skipped emergency HP rescue for `Grand Warden`
+  and `Archer Queen` while a planned opener `Fireball` or `Giant Arrow`
+  equipment step is still pending (handling both scalar `Json::Str` and array
+  `Json::Arr` `equipment` shapes in `playbook.rs`); gated `spare_quake` and
+  `generic_spells` until `main_started` / troops are deployed; enforced a
+  `>= 6.0s` cooldown between fallback `Revive` casts.
+
+### Golden re-baselining summary
+
+- **Battle fixtures (`fixtures/golden/cases.jsonl`)**: unchanged (`868` cases),
+  SHA-256 `cea706d86516a2100876f9aa4ec7cdd5de32f691202f9a6d049b64e690d172ab`.
+- **Battle expectations (`fixtures/golden/expected.jsonl`)**: **581/868 unchanged**,
+  **287/868 changed** (`277` scalar, `10` trace-only; `0` failures). All
+  fixed-plan / pure-mechanics stages remain bit-exact unchanged (`stage-1`: 0,
+  `stage-2`: 0, `stage-3`: 0, `stage-6`: 0, `stage-7`: 0); only playbook and
+  reactive stages shifted (`stage-4`: 48, `stage-5`: 49, `stage-8`: 98,
+  `stage-9`: 92). Audited aggregate shift across all 868 synthetic regression
+  battles:
+  - Avg stars: `0.9355 -> 0.9286` (`-0.0069`)
+  - 3★ rate: `130/868 (14.98%) -> 123/868 (14.17%)` (`-0.81 pp`)
+  - Avg destruction: `55.05% -> 54.98%` (`-0.07 pp`)
+  - Avg battle time: `91.59s -> 92.97s` (`+1.38s`)
+  - End reasons: `all_destroyed 130 -> 123`, `offense_finished 655 -> 653`,
+    `time_limit 83 -> 92`
+  - Verified **868/868 PASS (0 diffs)** at both `--threads 1` (`54.073s`) and
+    `--threads 4` (`14.662s`).
+  - Old SHA-256: `e30e4a97934247c60bceccdafaf7c1b3b0bc7322998fdcf70afe994c3ab1adc7`
+  - New SHA-256: `5f57470da54bf962e982aa5c48b10c6064af2fed66ce639627cce0f7341edc3d`
+- **Plan oracle (`fixtures/golden/plans.jsonl`)**: unchanged
+  (**1,358/1,358 PASS**, `0` diffs), SHA-256
+  `08fffb2df4912178313c9698d7b173e072ace7bb0cd952573fd9fbd28d2f7d5a`.
+- **Pinned catalog (`data/generated/catalog.json`)**: unchanged, SHA-256
+  `4ed9c67de7a8872a891f3811c69e4e83d02f993c0cb11f742e1200b5b62c2d2b`.
+- **Visible-scouting synthetic fixture (`crates/clash-basesearch/fixtures/known-visible.json`)**:
+  Refreshed deterministic outcome `[3, 100, true, 120.8] -> [3, 100, true, 126.9]`
+  (`source: 1`, `planning_battles: 6`, `execution_battles: 1` unchanged);
+  verified `clash-basesearch` passes **62/62 (0 failures)**.
+
+## Clash Lab v2 — Realism Defaults, Tier-1/2 Physics, Reactive Micro & Pet Defaults (2026-12-01)
+
+Clash Lab v2 intentionally activates all four RM1 realism rules by default, adds
+Tier-1/Tier-2 physics and combat fidelity corrections, integrates the closed-loop
+visible-only reactive micro-controller, and updates default hero-pet assignments
+while keeping `fixtures/golden/cases.jsonl` and `data/generated/catalog.json`
+strictly byte-identical:
+
+- **RM1 Realism Defaults ON (`ModelParams::default()`):**
+  Enabled `target_list` (Rule-of-3 target shortlisting, memory, and wall-break
+  retention), `hidden_information` (unrevealed Hidden Teslas, traps, and Clan
+  Castle contents excluded from planning/scouting/pathing until revealed),
+  `warden_spatial` (seed-centered spatial grouping for Grand Warden and
+  Apprentice Warden), and `defender_separation` (same-height mobile defender
+  separation).
+- **Tier-1 / Tier-2 Physics & Combat Mechanics (`clash-engine`):**
+  Corner-safe diagonal `wall_step_cost` (`grid.rs`), localized Hidden Tesla
+  reveal retargeting (`defense.rs`), projectile flight and arming delays
+  (Town Hall Inferno Artillery, Monolith, Ricochet Cannon, Super Wizard Tower,
+  Firespitter, Air Bombs, Seeking Air Mine retargeting, Sky Wagon barrel
+  flight), Hook Tower pull dynamics & multi-phase crafting unblocked, smooth
+  wall-slide Tornado Trap motion, Battle Blimp ~1.15 s post-blast CC release
+  delay, Freeze/Ice Golem `0.9×` outer-ring effective radius, Revenge Tower
+  4.5-tile bounce, Eagle Artillery 580 ms delay, defending hero patrol radius,
+  Wall Breaker smart enclosure targeting, Stick Horse open-path preference,
+  TH13–TH16 Giga Inferno support, and `ExecutionProfile` zero-stat-fudging
+  human timing/jitter modeling.
+- **Closed-Loop Reactive Micro-Controller (`clash-engine`):**
+  Visible-state-only reactive handlers for RC Invisibility (Spirit Fox cadence,
+  behind-RC offset) and emergency Recall, weighted 3.5-tile set-cover Freeze,
+  cluster-centered Rage/Heal/Totem, predictive Grand Warden Eternal Tome, and
+  reactive CC Poison / reserve Headhunters.
+- **Hero Pet Defaults with Non-Colliding Fallback (`clash-plans::armies`):**
+  Updated default pets to `Barbarian King -> Frosty` and
+  `Royal Champion -> Spirit Fox` while avoiding pets already claimed explicitly
+  by another hero in the same build (preserving full legality on partial-loadout
+  custom armies while still rejecting explicit duplicate pets).
+
+### Golden re-baselining summary
+
+- **Battle fixtures (`fixtures/golden/cases.jsonl`)**: unchanged (`868` cases),
+  SHA-256 `cea706d86516a2100876f9aa4ec7cdd5de32f691202f9a6d049b64e690d172ab`.
+- **Battle expectations (`fixtures/golden/expected.jsonl`)**: **868/868 changed**
+  (`853` scalar, `15` trace-only; `0` failures). Audited aggregate shift across
+  all 868 synthetic regression battles:
+  - Avg stars: `0.9447 -> 0.9355` (`-0.0092`)
+  - 3★ rate: `125/868 (14.40%) -> 130/868 (14.98%)` (`+0.58 pp`)
+  - Avg destruction: `55.46% -> 55.05%` (`-0.40 pp`)
+  - Avg battle time: `92.28s -> 91.59s` (`-0.69s`)
+  - End reasons: `all_destroyed 125 -> 130`, `offense_finished 661 -> 655`,
+    `time_limit 82 -> 83`
+  - Verified **868/868 PASS (0 diffs)** at both `--threads 1` (`39.289s`) and
+    `--threads 4` (`11.293s`).
+  - Old SHA-256: `7f2f11505ce47170ae01729d6fe789f703f3fb0e8d24c83a783b60da72390277`
+  - New SHA-256: `e30e4a97934247c60bceccdafaf7c1b3b0bc7322998fdcf70afe994c3ab1adc7`
+- **Plan oracle (`fixtures/golden/plans.jsonl`)**: **611/1,358 unchanged**,
+  **747/1,358 changed**, **0 legality regressions** (`outcome.legal` diffs = `0`):
+  - `745` rows updated from default pet assignments (`BK -> Frosty`,
+    `RC -> Spirit Fox`) with collision-safe fallback on the 7
+    `data/source/custom-armies.json` builds where Archer Queen explicitly claims
+    `Frosty` (`0` illegal rows), including `24` intentional playbook
+    invisibility cadence shifts (`every: 4.0 -> 10.0` on `druid-titan-rr`,
+    `root-rider-16-1`, and `root-rider-16-2` with `RC -> Spirit Fox`).
+  - `2` `equipment-owner-duplicate-pet` negative-control rows (`plan_golden.rs`)
+    updated to explicitly assign `"Spirit Fox"` to both Barbarian King and
+    Archer Queen so `"Duplicate pet: Spirit Fox"` rejection does not depend on
+    default pet tables.
+  - Verified **1,358/1,358 PASS (0 diffs)**.
+  - Old SHA-256: `93e6aefd88fdcfabed59ebd883c0cfce68550dffa371e34f79bee926ec9a47e7`
+  - New SHA-256: `08fffb2df4912178313c9698d7b173e072ace7bb0cd952573fd9fbd28d2f7d5a`
+- **Pinned catalog (`data/generated/catalog.json`)**: unchanged, SHA-256
+  `4ed9c67de7a8872a891f3811c69e4e83d02f993c0cb11f742e1200b5b62c2d2b`.
+
+## Stage 2 — Simulator Bug Fixes & Oct/Nov 2026 Balance Patches (2026-11-25)
+
+Stage 1 performance optimizations in `clash-data` and `clash-engine` were verified
+bit-exact before any mechanics change: `868/868` battles passed with zero diffs
+at both `--threads 1` (`66.752s -> 60.547s`) and `--threads 4` (`20.695s ->
+19.262s`), and `1358/1358` plans passed with zero diffs.
+
+Stage 2 then intentionally applied the confirmed simulator bug fixes, the
+remaining October 20, 2026 Ruin Knight L1–3 balance overrides, and the November
+16, 2026 official balance changes:
+
+- **Oct 20, 2026 Data Patch (`data/source/balance-overrides.json`, rebuilt `data/generated/catalog.json`):**
+  Applied verified `[community]` Fandom Wiki L1–3 Ruin Knight overrides (L1 HP `3100 -> 2900`, DPS `255 -> 240`; L2 HP `3400 -> 3200`, DPS `285 -> 270`; L3 HP `3700 -> 3500`, DPS `315 -> 300`). Updated `data/source/unresolved-content.json` for expired `totem-thrower`, released `portal-pendant`, TH19 `heroic-spell` / `squad-barracks`, and upcoming Dec 2026 `blizzard-axe`.
+- **B1 — Air Sweeper puff cone (`defense.rs::sweeper_in_cone`, `combat.rs::resolve_impact`):**
+  Replaced the hardcoded `±5°` puff cone with deterministic `detmath` geometry grounded in `buildings.csv:386` (`ShockwaveArcLength = 700` [7.0 tiles], `ShockwaveExpandRadius = 250` [2.5 tiles]) and `Air_Sweeper.txt:74` (60° sector capped at 5 tiles width: `half = atan2(2.5, d.max(0.01)).min(30°)`), shared identically at launch and arrival.
+- **B3 — Meteormite merge deadlock (`movement.rs`, `units.rs::meteor_merge_partner`):**
+  Exempted selected idle Meteormite merge partners from separation pushback so pairs close to contact and re-merge instead of deadlocking.
+- **B4 — Ruin Witch vacuum/summon (`units.rs`):**
+  Paused vacuum progress while unable to act (`!can_act(t) || t < held_until || t < pushed_until`) and scaled progress rate by `effects::slow_mult` under Poison.
+- **B5 — Sky Wagon barrel travel time (`units.rs::launch_barrel`, `barrel_impact`):**
+  Scheduled Sky Wagon barrel troops, building damage, and CC cargo via `Pending` after `(dist / 6.0).max(0.2)` projectile flight (6.0 tiles/s matching `CommandTower Barrel` `Speed = 600` in `projectiles.csv`) instead of instant teleportation, without Troop Launcher's ground-ally heal.
+- **B6 — Firespitter mid-burst reload & CSV penetration (`defense.rs::firespitter`):**
+  Enforced the 1.0s reload cooldown when a target dies/leaves range/sector mid-burst (`burst_left > 0`) instead of restarting a fresh 20-shot burst on the same tick; updated penetration bounds to `buildings.csv` (`PenetratingExtraRange = 100` [`+1.0` tile], `PenetratingHitBoxWidth = 40` [`0.4` tiles]).
+- **B7 — Seeking Air Mine retargeting (`traps.rs`):**
+  When a SAM's `trigger_unit` dies or turns invisible during fuse or flight, retarget to the nearest eligible visible air unit within 6.0 tiles (tie-breaking deterministically by `UnitId`) instead of fizzling for 0 damage.
+- **B8 & B12 — Compiler camp/CC caps & dominant `family_of` (`clash-plans/src/{compile,armies}.rs`):**
+  Fixed Town Hall camp caps (`TH<=16 = 320`, `TH17 = 340`, `TH18+ = 352`) and null-CC fallback (`TH<=16 = 50`, `TH17+ = 55`), permitting exact-matched documented TH18-vs-TH17 logged replays (`camp <= 352`) in `logged_exception` while strictly enforcing `TH17 = 340` on all non-logged/account plans. Updated `armies::family_of` fallback to select the dominant signature troop by total housing space (`count * housing`).
+- **B9 — Nov 16, 2026 Official Balance Patch (`heroes.rs`, `units.rs`, `state.rs`):**
+  Capped Grand Warden `Life Gem` and `Rage Gem` at **260 housing space** each (prioritizing descending housing space, deterministic `UnitId` tie-break), excluded `Ruin Witch` from damage-only boosts (`Rage Gem`), and doubled first-mite damage thresholds for `Yeti` (`600 -> 1200`, +600 cadence) and `Super Yeti` (`400 -> 800`, +400 cadence).
+- **B10 & B13 — `DefBurn` air targeting/source & Druid Recall pause (`spells.rs`, `defense.rs`, `heroes.rs`):**
+  Checked `hits_air`/`hits_ground` and attributed the max-DPS pool's `src` in `Tag::DefBurn` (explicitly setting `hits_air = true`, `hits_ground = true`, `src = "th"` on TH Inferno Artillery); paused `Druid` `bear_at` during Recall in `resume_timers`.
+
+### Golden re-baselining summary
+
+- **Battle fixtures (`cases.jsonl`)**: unchanged (868 cases), SHA-256
+  `cea706d86516a2100876f9aa4ec7cdd5de32f691202f9a6d049b64e690d172ab`.
+- **Battle expectations (`expected.jsonl`)**: **288/868 unchanged**, **580/868 changed** across stages 1–9 (`stage-1`: 35, `stage-2`: 35, `stage-3`: 64, `stage-4`: 62, `stage-5`: 67, `stage-6`: 18, `stage-7`: 25, `stage-8`: 154, `stage-9`: 120), re-recorded via temporary file and verified **868/868 PASS** at both `--threads 1` (`58.631s`) and `--threads 4` (`18.268s`).
+  - Old SHA-256: `40446127d538f7bab2a86ab9c7fcae8b3a725c4ceb462fd2d95236cb38af0ab4`
+  - New SHA-256: `7f2f11505ce47170ae01729d6fe789f703f3fb0e8d24c83a783b60da72390277`
+- **Plan oracle (`plans.jsonl`)**: **1,180/1,358 unchanged**, **178/1,358 changed** — 176 rows across the 11 documented TH18-vs-TH17 logged replays in `observed-armies.json` (`e-drag-spam-17-1..7`, `root-rider-17-1..3`, `pekka-17-1`) keep identical executable plans and now record `"camp 349 > 340"` / `"camp 352 > 340"` in `outcome.legal`, plus 2 synthetic hero-swapped `roster-pekka` rows now properly rejected for `"camp 352 > 340"`. Verified **1,358/1,358 PASS**.
+  - Old SHA-256: `169d8eee9b9c3a580ac69bbf9531365e1dc0a8a8b495673807bfc1b433703eed`
+  - New SHA-256: `93e6aefd88fdcfabed59ebd883c0cfce68550dffa371e34f79bee926ec9a47e7`
+- **Rebuilt catalog (`data/generated/catalog.json`)**: SHA-256
+  `4ed9c67de7a8872a891f3811c69e4e83d02f993c0cb11f742e1200b5b62c2d2b`.
+
 ## HA2 — feasible army openings (2026-10-26)
 
 This task intentionally changes automatic recipe selection, starting from

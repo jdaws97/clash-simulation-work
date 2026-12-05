@@ -40,45 +40,61 @@ pub fn build_id(build: &Json) -> String {
 // meta_armies.py:282-343: explicit archetypes precede signature troop order.
 pub fn family_of(build: &Json) -> Option<&'static str> {
     let explicit = match text(build, "archetype", "") {
-        "root-rider" | "user-rr" => Some("root-rider"),
-        "mass-thrower" => Some("thrower"),
-        "mass-dragons" => Some("dragon"),
-        "e-drag-spam" => Some("electro-dragon"),
+        "root-rider" | "user-rr" | "rc-charge-root-rider" => Some("root-rider"),
+        "mass-thrower" | "thrower-smash" => Some("thrower"),
+        "mass-dragons" | "clone-blimp-hydra" | "zap-totem-dragons" => Some("dragon"),
+        "e-drag-spam" | "electro-dragon" => Some("electro-dragon"),
         "super-bowler-smash" => Some("super-bowler"),
-        "mass-super-yeti" => Some("yeti"),
-        "mass-meteor-golem" => Some("meteor-golem"),
+        "mass-super-yeti" | "super-yeti-smash" => Some("yeti"),
+        "mass-meteor-golem" | "meteor-golem-smash" => Some("meteor-golem"),
         "user-air" => Some("super-minion-air"),
-        "user-fireball-warden" => Some("fireball-warden"),
+        "user-fireball-warden" | "fireball-warden" => Some("fireball-warden"),
         "user-druid-ruin" => Some("druid-ruin-witch"),
         "mass-dragon-rider" => Some("dragon-rider"),
         "mass-super-dragon" => Some("super-dragon"),
+        // Queen Charge LaLo / Hybrid use dedicated Queen Charge AttackPlans
+        // rather than the Ice Block Dragon Duke lavaloon playbook.
+        "queen-charge-lalo" | "queen-charge-hybrid" => return None,
         _ => None,
     };
     explicit.or_else(|| {
         let troops = build.get("troops")?;
-        [
-            ("Root Rider", "root-rider"),
-            ("Thrower", "thrower"),
-            ("Electro Dragon", "electro-dragon"),
-            ("Super Bowler", "super-bowler"),
-            ("Meteor Golem", "meteor-golem"),
-            ("Super Yeti", "yeti"),
+        let mut best: Option<(f64, usize, &'static str)> = None;
+        for (order, (name, family, housing)) in [
+            ("Root Rider", "root-rider", 20.0),
+            ("Thrower", "thrower", 16.0),
+            ("Electro Dragon", "electro-dragon", 30.0),
+            ("Super Bowler", "super-bowler", 30.0),
+            ("Meteor Golem", "meteor-golem", 40.0),
+            ("Super Yeti", "yeti", 35.0),
             // local/research/usage/yeti.md: no cited ordinary-Yeti book exists.
             // https://clashofclans.fandom.com/wiki/Yeti
-            ("Yeti", "ordinary-yeti"),
-            ("Ruin Witch", "druid-ruin-witch"),
-            ("Super Minion", "super-minion-air"),
-            ("Lava Hound", "lavaloon"),
-            ("Dragon", "dragon"),
-            ("Witch", "witch"),
-            ("Electro Titan", "electro-titan"),
-            ("P.E.K.K.A", "pekka"),
-            ("Super Dragon", "super-dragon"),
-            ("Dragon Rider", "dragon-rider"),
+            ("Yeti", "ordinary-yeti", 18.0),
+            ("Ruin Witch", "druid-ruin-witch", 26.0),
+            ("Super Minion", "super-minion-air", 12.0),
+            ("Lava Hound", "lavaloon", 30.0),
+            ("Dragon", "dragon", 20.0),
+            ("Witch", "witch", 12.0),
+            ("Electro Titan", "electro-titan", 32.0),
+            ("P.E.K.K.A", "pekka", 25.0),
+            ("Super Dragon", "super-dragon", 40.0),
+            ("Dragon Rider", "dragon-rider", 25.0),
         ]
         .into_iter()
-        .find(|(name, _)| number(troops, name, 0.0) >= 2.0)
-        .map(|(_, family)| family)
+        .enumerate()
+        {
+            let count = number(troops, name, 0.0);
+            if count < 2.0 {
+                continue;
+            }
+            let space = count * housing;
+            if best.is_none_or(|(best_space, best_order, _)| {
+                space > best_space || (space == best_space && order < best_order)
+            }) {
+                best = Some((space, order, family));
+            }
+        }
+        best.map(|(_, _, family)| family)
     })
 }
 
@@ -253,9 +269,9 @@ pub fn fill_missing_cc(builds: &mut [Json], stats: &Stats) -> Result<(), String>
 pub fn default_loadout(hero: &str) -> Option<Json> {
     let (equipment, pet) = match hero {
         "Archer Queen" => (["Giant Arrow", "Action Figure"], "Unicorn"),
-        "Barbarian King" => (["Spiky Ball", "Earthquake Boots"], "Spirit Fox"),
+        "Barbarian King" => (["Spiky Ball", "Earthquake Boots"], "Frosty"),
         "Grand Warden" => (["Eternal Tome", "Rage Gem"], "Electro Owl"),
-        "Royal Champion" => (["Rocket Spear", "Electro Boots"], "L.A.S.S.I"),
+        "Royal Champion" => (["Rocket Spear", "Electro Boots"], "Spirit Fox"),
         "Minion Prince" => (["Dark Orb", "Meteor Staff"], "Angry Jelly"),
         "Dragon Duke" => (["Rocket Backpack", "Fire Heart"], "Phoenix"),
         _ => return None,
@@ -271,12 +287,56 @@ pub fn default_loadout(hero: &str) -> Option<Json> {
     ]))
 }
 
+// TH-legal fallback pets (all unlocked by TH16; min_th guards lower-TH builds).
+const FALLBACK_PETS: [(&str, i64); 10] = [
+    ("Frosty", 15),
+    ("Phoenix", 15),
+    ("Unicorn", 14),
+    ("Spirit Fox", 16),
+    ("Electro Owl", 14),
+    ("Angry Jelly", 16),
+    ("Diggy", 15),
+    ("Poison Lizard", 15),
+    ("Mighty Yak", 14),
+    ("L.A.S.S.I", 14),
+];
+
 // meta_armies.py:266-277: None padding is not an equipped item.
+// Build-level "pets" overrides apply before explicit "loadouts" entries, and
+// also fill the pet slot when a 2-element "loadouts" entry omits one.
+// Heroes keeping a default pet avoid pets already explicitly claimed by another
+// hero in the build, while explicit duplicate pets are preserved so legality
+// validation still rejects them.
 pub fn loadouts(build: &Json, heroes: &[Json]) -> Result<Json, String> {
     let mut out = object();
+    let mut default_heroes = Vec::new();
     for hero in heroes {
         if let Some(loadout) = default_loadout(hero.str()) {
             put(&mut out, hero.str(), loadout);
+            if !default_heroes.iter().any(|name| name == hero.str()) {
+                default_heroes.push(hero.str().to_owned());
+            }
+        }
+    }
+    let mut pet_overrides = Vec::new();
+    if let Some(pets) = build.get("pets").filter(|value| !value.is_null()) {
+        let Json::Obj(entries) = pets else {
+            return Err("pets must be an object mapping hero names to pets".to_owned());
+        };
+        for (hero, pet) in entries {
+            if !matches!(pet, Json::Str(_) | Json::Null) {
+                return Err(format!("Invalid pet entry for {hero}"));
+            }
+            pet_overrides.push((hero.clone(), pet.clone()));
+            default_heroes.retain(|name| name != hero);
+            if let Some(existing) = out.get(hero).cloned() {
+                let mut updated = existing;
+                put(&mut updated, "pet", pet.clone());
+                put(&mut out, hero, updated);
+            } else if let Some(mut fallback) = default_loadout(hero) {
+                put(&mut fallback, "pet", pet.clone());
+                put(&mut out, hero, fallback);
+            }
         }
     }
     for (hero, spec) in items(build, "loadouts") {
@@ -287,6 +347,14 @@ pub fn loadouts(build: &Json, heroes: &[Json]) -> Result<Json, String> {
                 spec.len()
             ));
         }
+        default_heroes.retain(|name| name != &hero);
+        let pet = if let Some(explicit) = spec.get(2) {
+            explicit.clone()
+        } else if let Some((_, override_pet)) = pet_overrides.iter().find(|(h, _)| h == &hero) {
+            override_pet.clone()
+        } else {
+            Json::Null
+        };
         put(
             &mut out,
             &hero,
@@ -297,9 +365,65 @@ pub fn loadouts(build: &Json, heroes: &[Json]) -> Result<Json, String> {
                     "equipment".to_owned(),
                     array(spec.iter().take(2).filter(|value| truth(value)).cloned()),
                 ),
-                ("pet".to_owned(), spec.get(2).cloned().unwrap_or(Json::Null)),
+                ("pet".to_owned(), pet),
             ]),
         );
+    }
+    let th = build
+        .get("th")
+        .and_then(|value| match value {
+            Json::Num(n) if n.is_finite() => Some(*n as i64),
+            _ => None,
+        })
+        .unwrap_or(16);
+    let pet_legal = |pet: &str| {
+        FALLBACK_PETS
+            .iter()
+            .find(|(name, _)| *name == pet)
+            .is_none_or(|(_, min_th)| *min_th <= th)
+    };
+    let mut used_pets: Vec<String> = Vec::new();
+    for (hero, loadout) in out.obj() {
+        if default_heroes.iter().any(|name| name == hero) {
+            continue;
+        }
+        if let Some(pet) = loadout
+            .get("pet")
+            .and_then(Json::opt_str)
+            .filter(|name| !name.is_empty())
+        {
+            if !used_pets.iter().any(|used| used == pet) {
+                used_pets.push(pet.to_owned());
+            }
+        }
+    }
+    let mut colliding_defaults = Vec::new();
+    for hero in &default_heroes {
+        let current = out
+            .get(hero)
+            .and_then(|loadout| loadout.get("pet"))
+            .and_then(Json::opt_str)
+            .unwrap_or("");
+        if !current.is_empty()
+            && pet_legal(current)
+            && !used_pets.iter().any(|used| used == current)
+        {
+            used_pets.push(current.to_owned());
+        } else {
+            colliding_defaults.push(hero.clone());
+        }
+    }
+    for hero in colliding_defaults {
+        if let Some((fallback_pet, _)) = FALLBACK_PETS
+            .iter()
+            .find(|(pet, min_th)| *min_th <= th && !used_pets.iter().any(|used| used == *pet))
+        {
+            used_pets.push((*fallback_pet).to_owned());
+            if let Some(mut loadout) = out.get(&hero).cloned() {
+                put(&mut loadout, "pet", string(fallback_pet));
+                put(&mut out, &hero, loadout);
+            }
+        }
     }
     Ok(out)
 }
@@ -702,4 +826,113 @@ pub fn compose(
     }
     put(&mut plan, "pol", policy);
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::compile::CompileOptions;
+    use crate::test_support::with_compiler;
+
+    #[test]
+    fn partial_explicit_frosty_avoids_default_collision_while_explicit_duplicates_fail() {
+        let heroes = vec![
+            string("Barbarian King"),
+            string("Archer Queen"),
+            string("Grand Warden"),
+            string("Dragon Duke"),
+        ];
+        let mut partial = object();
+        put(&mut partial, "th", Json::Num(16.0));
+        put(
+            &mut partial,
+            "loadouts",
+            Json::Obj(vec![(
+                "Archer Queen".to_owned(),
+                array([
+                    string("Healer Puppet"),
+                    string("Magic Mirror"),
+                    string("Frosty"),
+                ]),
+            )]),
+        );
+        let resolved = loadouts(&partial, &heroes).expect("partial explicit loadouts");
+        assert_eq!(resolved.at("Archer Queen").at("pet").str(), "Frosty");
+        assert_eq!(resolved.at("Grand Warden").at("pet").str(), "Electro Owl");
+        assert_eq!(resolved.at("Dragon Duke").at("pet").str(), "Phoenix");
+        let bk_pet = resolved.at("Barbarian King").at("pet").str();
+        assert_ne!(
+            bk_pet, "Frosty",
+            "default Barbarian King pet must not collide with explicit Archer Queen Frosty"
+        );
+        assert_eq!(bk_pet, "Unicorn");
+        let distinct: BTreeSet<&str> = heroes
+            .iter()
+            .map(|hero| resolved.at(hero.str()).at("pet").str())
+            .collect();
+        assert_eq!(distinct.len(), 4);
+
+        with_compiler(|compiler| {
+            let options = CompileOptions::default();
+            for id in [
+                "custom:puppet-queen-throwers",
+                "custom:user-rr-h-BK-AQ-GW-RC",
+                "custom:user-rr-h-BK-AQ-GW-MP",
+                "custom:user-rr-h-BK-AQ-GW-DD",
+                "custom:user-rr-h-BK-AQ-RC-MP",
+                "custom:user-rr-h-BK-AQ-RC-DD",
+                "custom:user-rr-h-BK-AQ-MP-DD",
+            ] {
+                let build = compiler
+                    .library
+                    .build_by_id(id)
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+                let plan = compiler
+                    .compile(build, 0.0, 0, &options)
+                    .unwrap_or_else(|error| panic!("{id} must compile legally: {error}"));
+                assert_ne!(
+                    plan.at("loadouts").at("Barbarian King").at("pet").str(),
+                    "Frosty",
+                    "{id} must avoid duplicating Archer Queen's explicit Frosty"
+                );
+            }
+
+            let mut duplicate = compiler
+                .library
+                .build_by_id("custom:puppet-queen-throwers")
+                .expect("puppet-queen-throwers build")
+                .clone();
+            put(
+                &mut duplicate,
+                "loadouts",
+                Json::Obj(vec![
+                    (
+                        "Barbarian King".to_owned(),
+                        array([
+                            string("Spiky Ball"),
+                            string("Earthquake Boots"),
+                            string("Frosty"),
+                        ]),
+                    ),
+                    (
+                        "Archer Queen".to_owned(),
+                        array([
+                            string("Healer Puppet"),
+                            string("Magic Mirror"),
+                            string("Frosty"),
+                        ]),
+                    ),
+                ]),
+            );
+            let error = compiler
+                .compile(&duplicate, 0.0, 0, &options)
+                .expect_err("explicit duplicate Frosty must still fail legality");
+            assert!(
+                error.contains("Duplicate pet: Frosty"),
+                "unexpected legality error: {error}"
+            );
+        });
+    }
 }

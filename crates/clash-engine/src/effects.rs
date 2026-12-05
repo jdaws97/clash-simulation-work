@@ -142,34 +142,23 @@ pub fn record_death(battle: &mut Battle, victim: UnitRef) {
 // effects.py:108-124.
 pub fn crown_buff(battle: &mut Battle, reference: UnitRef) -> f64 {
     let unit = battle.unit(reference);
-    if !unit.kit.as_ref().is_some_and(|kit| kit.has("Dark Crown")) {
+    let Some(kit) = unit.kit.as_ref() else {
+        return 0.0;
+    };
+    if !kit.has_dark_crown {
         return 0.0;
     }
     let stage = 3.min(unit.extra.crown_housing.div_euclid(60)) as usize;
-    let level = unit
-        .kit
-        .as_ref()
-        .expect("Dark Crown kit")
-        .lv("Dark Crown")
-        .clone();
+    let buff = if stage == 0 {
+        0.0
+    } else {
+        kit.crown_buffs[stage - 1]
+    };
     battle
         .unit_mut(reference)
         .kit
         .as_mut()
         .expect("Dark Crown kit")
         .crown_stage = stage;
-    if stage == 0 {
-        return 0.0;
-    }
-    let columns = [
-        "~first health & damage increase",
-        "~second health & damage increase",
-        "~max health increase",
-    ];
-    battle
-        .catalog
-        .stats
-        .get("Dark Crown", &level, &[columns[stage - 1]], None)
-        .expect("Dark Crown stage buff")
-        / 100.0
+    buff
 }

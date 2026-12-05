@@ -227,16 +227,40 @@ pub fn wall_breaker_target(battle: &mut Battle, unit: UnitRef) -> Option<WallId>
     }
     let u = battle.unit(unit);
     let (x, y) = (u.x, u.y);
+    // globals.csv: WALL_BREAKER_SMART_RADIUS = 2500 (25 tiles), WALL_BREAKER_SMART_CNT_LIMIT = 30.
+    const WB_SMART_RADIUS: f64 = 25.0;
+    const WB_SMART_LIMIT: usize = 30;
     let mut buildings: Vec<_> = battle
         .buildings
         .iter()
         .filter(|b| battle.building_targetable(b.id))
         .map(|b| (b.id, b.x, b.y, b.half_hit, b.edge_distance(x, y)))
         .collect();
-    buildings.sort_by(|a, b| a.4.partial_cmp(&b.4).expect("building distance"));
     if buildings.is_empty() {
         return None;
     }
+    let in_radius: Vec<_> = buildings
+        .iter()
+        .copied()
+        .filter(|b| b.4 <= WB_SMART_RADIUS)
+        .collect();
+    if !in_radius.is_empty() {
+        buildings = in_radius;
+    }
+    // Smart enclosure prioritization: prefer buildings shielded by nearby connected
+    // walls (within 4 tiles of a >=3-wall component) over unenclosed outer trash.
+    buildings.sort_by(|a, b| {
+        let a_enclosed = connected.iter().any(|&(wx, wy)| {
+            geom::edge_distance_sq(wx as f64 + 0.5, wy as f64 + 0.5, a.1, a.2, a.3) <= 16.0
+        });
+        let b_enclosed = connected.iter().any(|&(wx, wy)| {
+            geom::edge_distance_sq(wx as f64 + 0.5, wy as f64 + 0.5, b.1, b.2, b.3) <= 16.0
+        });
+        b_enclosed
+            .cmp(&a_enclosed)
+            .then_with(|| a.4.partial_cmp(&b.4).expect("building distance"))
+    });
+    buildings.truncate(WB_SMART_LIMIT);
     let grid = battle.navigation_grid(unit);
     let reach = 1.0 / RES as f64;
     for building in &buildings {
@@ -289,8 +313,7 @@ fn follow_target_with_scores(
     unit: UnitRef,
     scores: &mut Vec<(EntityRef, f64)>,
 ) -> Option<EntityRef> {
-    let ww = &battle.catalog.warden_weights;
-    let table = ww.at("weights");
+    let hot = &battle.catalog.hot;
     let u = battle.unit(unit);
     let (radius, threshold) = if u.name_id == Name::ApprenticeWarden {
         (
@@ -307,13 +330,7 @@ fn follow_target_with_scores(
         if ally == unit || !a.alive || a.name_id == Name::Totem {
             continue;
         }
-        let weight = if a.is_hero {
-            ww.at("heroes").f64()
-        } else if a.kind == Tag::Pet {
-            ww.at("pets").f64()
-        } else {
-            table.get(&a.name).map_or(0.0, |value| value.f64())
-        };
+        let weight = hot.warden_weight(&a.name, a.is_hero, a.kind == Tag::Pet);
         total_weight += weight;
         let target = a
             .wall_target
@@ -444,7 +461,7 @@ pub fn on_spawn(battle: &mut Battle, unit: UnitRef) {
     if sp.has_special(Special::StartRage) {
         add_rage(
             battle.unit_mut(unit),
-            StatusSource::Name("innate".to_owned()),
+            StatusSource::Static("innate"),
             1.7,
             16.0 / 8.0,
             t + 8.0,
@@ -466,12 +483,16 @@ pub fn on_spawn(battle: &mut Battle, unit: UnitRef) {
         let u = battle.unit_mut(unit);
         u.extra.mites = count;
         u.extra.mite_dmg = 0.0;
+        // Nov 16, 2026 official patch: double Yeti first-mite damage threshold (600 -> 1200).
+        u.extra.next_mite_damage = 1200.0;
     }
     if sp.has_special(Special::Electromites) {
         let count = unit_stat(battle, unit, &["Electromites spawned"], Some(14.0)) as i64;
         let u = battle.unit_mut(unit);
         u.extra.mites = count;
         u.extra.mite_dmg = 0.0;
+        // Nov 16, 2026 official patch: double Super Yeti first-mite damage threshold (400 -> 800).
+        u.extra.next_mite_damage = 800.0;
     }
     if sp.has_special(Special::Furnace) {
         // units.py:274-279: initialize the parent of defensive Firemites.
@@ -608,9 +629,12 @@ fn pre_tick_effect(battle: &mut Battle, unit: UnitRef) -> bool {
         }
     }
     if battle.unit(unit).extra.mirror_clone && t >= battle.unit(unit).extra.expire_at {
-        let unit = battle.unit_mut(unit);
-        unit.alive = false;
-        unit.hp = 0.0;
+        let u = battle.unit_mut(unit);
+        u.alive = false;
+        u.hp = 0.0;
+        if unit.team == Team::Atk {
+            battle.buckets_dirty = true;
+        }
         return true;
     }
     if battle.unit(unit).name_id == Name::Totem {
@@ -771,16 +795,29 @@ fn pre_tick_effect(battle: &mut Battle, unit: UnitRef) -> bool {
         return true;
     }
     if special.contains(Special::RuinWitch) && unit.team == Team::Atk {
-        if let Some((rubble, started)) = battle.unit(unit).extra.vacuum {
+        if let Some((rubble, mut started)) = battle.unit(unit).extra.vacuum {
             // units.py:426-435: a stale rubble claim must never deliver a Knight.
             let claim = &battle.building(rubble).extra;
-            if !battle.unit(unit).extra.delivery_committed
-                && (claim.rubble_taken || claim.rubble_claim != Some(unit.id))
-            {
+            let committed = battle.unit(unit).extra.delivery_committed;
+            if !committed && (claim.rubble_taken || claim.rubble_claim != Some(unit.id)) {
                 battle.unit_mut(unit).extra.vacuum = None;
                 return true;
             }
-            if !battle.unit(unit).extra.delivery_committed && t >= started + 4.0 {
+            if !committed {
+                let u = battle.unit(unit);
+                let paused = !u.can_act(t) || t < u.held_until || t < u.extra.pushed_until;
+                if paused {
+                    started += battle.dt;
+                    battle.unit_mut(unit).extra.vacuum = Some((rubble, started));
+                    return true;
+                }
+                let rate = effects::slow_mult(u, t, false).clamp(0.0, 1.0);
+                if rate < 1.0 {
+                    started += battle.dt * (1.0 - rate);
+                    battle.unit_mut(unit).extra.vacuum = Some((rubble, started));
+                }
+            }
+            if !committed && t >= started + 4.0 {
                 battle.building_mut(rubble).extra.rubble_taken = true;
                 let u = battle.unit_mut(unit);
                 u.extra.delivery_committed = true;
@@ -1281,13 +1318,15 @@ pub fn on_damaged(battle: &mut Battle, unit: UnitRef, amount: f64) {
     }
     if battle.unit(unit).spec.has_special(Special::Yetimites) {
         battle.unit_mut(unit).extra.mite_dmg += amount;
-        while battle.unit(unit).extra.mites > 0 && battle.unit(unit).extra.mite_dmg >= 600.0 {
+        let mut threshold = battle.unit(unit).extra.next_mite_damage;
+        while battle.unit(unit).extra.mites > 0 && battle.unit(unit).extra.mite_dmg >= threshold {
             let u = battle.unit_mut(unit);
-            u.extra.mite_dmg -= 600.0;
             u.extra.mites -= 1;
+            threshold += 600.0;
             let (x, y) = (u.x + 0.4, u.y + 0.4);
             spawn_child(battle, unit, "Yetimite", x, y);
         }
+        battle.unit_mut(unit).extra.next_mite_damage = threshold;
     }
 }
 
@@ -1430,20 +1469,54 @@ fn on_death_effect(battle: &mut Battle, unit: UnitRef) {
             }
         }
         let (x, y) = (u.x, u.y);
+        // VIDEO_MEASUREMENTS.md:9-10: outer ring thaws 10% earlier (0.9x duration).
+        let inner_radius = radius * 0.75;
+        let outer_seconds = seconds * 0.9;
         if unit.team == Team::Atk {
-            for b in &mut battle.buildings {
-                if b.alive && b.edge_distance(x, y) <= radius {
-                    b.frozen_until = b.frozen_until.max(t + seconds);
+            let mut nearby = std::mem::take(&mut battle.spatial_scratch);
+            battle.spatial.buildings_in_box(
+                x - radius,
+                y - radius,
+                x + radius,
+                y + radius,
+                &mut nearby,
+            );
+            for &idx in &nearby {
+                let b = &mut battle.buildings[idx];
+                if b.alive {
+                    let d = b.edge_distance(x, y);
+                    if d <= radius {
+                        let dur = if d <= inner_radius {
+                            seconds
+                        } else {
+                            outer_seconds
+                        };
+                        b.frozen_until = b.frozen_until.max(t + dur);
+                    }
                 }
             }
+            nearby.clear();
+            battle.spatial_scratch = nearby;
             for foe in battle.defenders_near(x, y, radius) {
+                let d = battle.unit(foe).dist(x, y);
+                let dur = if d <= inner_radius {
+                    seconds
+                } else {
+                    outer_seconds
+                };
                 let f = battle.unit_mut(foe);
-                f.frozen_until = f.frozen_until.max(t + seconds);
+                f.frozen_until = f.frozen_until.max(t + dur);
             }
         } else {
             for ally in battle.attackers_near(x, y, radius) {
+                let d = battle.unit(ally).dist(x, y);
+                let dur = if d <= inner_radius {
+                    seconds
+                } else {
+                    outer_seconds
+                };
                 let a = battle.unit_mut(ally);
-                a.frozen_until = a.frozen_until.max(t + seconds);
+                a.frozen_until = a.frozen_until.max(t + dur);
             }
         }
     }
@@ -1618,8 +1691,27 @@ fn on_death_effect(battle: &mut Battle, unit: UnitRef) {
     }
     if sp.has_special(Special::SiegeCc) && unit.team == Team::Atk {
         let u = battle.unit(unit);
-        let (x, y, group) = (u.x, u.y, u.group.clone());
-        release_cc_at(battle, x, y, &group, true);
+        let (x, y, group, is_blimp) = (u.x, u.y, u.group.clone(), u.name_id == Name::BattleBlimp);
+        if is_blimp {
+            // VIDEO_MEASUREMENTS.md:35: Battle Blimp CC cargo emerges ~1.15s AFTER
+            // the 0.7s death blast rather than spawning instantaneously before it.
+            let delay = sp.death_delay + 1.15;
+            let mut pending = Pending::new(
+                battle.t + delay,
+                x,
+                y,
+                0.0,
+                0.0,
+                false,
+                false,
+                "Battle Blimp",
+            );
+            pending.team = Team::Atk;
+            pending.extra.blimp_cc = Some(group);
+            battle.add_pending(pending);
+        } else {
+            release_cc_at(battle, x, y, &group, true);
+        }
     }
 }
 
@@ -1656,7 +1748,7 @@ fn spawn_cargo(battle: &mut Battle, entry: CargoEntry, x: f64, y: f64, group: &s
         child
             .extra
             .rage_effects
-            .retain(|(source, _)| *source != StatusSource::Name("innate".to_owned()));
+            .retain(|(source, _)| *source != StatusSource::Static("innate"));
     }
 }
 
@@ -1721,17 +1813,23 @@ fn split_meteor(battle: &mut Battle, unit: UnitRef, pending: &mut Pending) {
     battle.unit_mut(unit).alive = false;
 }
 
-// units.py:1087-1141: approach the nearest compatible idle child, then combine.
-fn try_merge_meteor(battle: &mut Battle, unit: UnitRef) -> bool {
+// Share partner selection with separation so it cannot push merging children apart.
+pub(crate) fn meteor_merge_partner(battle: &Battle, unit: UnitRef) -> Option<UnitRef> {
     let u = battle.unit(unit);
-    if unit.team != Team::Atk || u.extra.clone || !u.can_act(battle.t) {
-        return false;
+    if unit.team != Team::Atk
+        || !u.alive
+        || u.name_id != Name::Meteormite
+        || u.extra.clone
+        || u.extra.leaping
+        || !u.can_act(battle.t)
+    {
+        return None;
     }
     if u.target.is_some_and(|target| {
         battle.entity_alive(target)
             && target_distance(battle, EntityRef::Unit(unit), target) <= u.range
     }) {
-        return false;
+        return None;
     }
     let row = battle.catalog.game_unit_data(&u.name, u.level.as_ref());
     let radius = game_int(row, "MergeSearchRadius", 0) as f64 / 100.0;
@@ -1764,7 +1862,12 @@ fn try_merge_meteor(battle: &mut Battle, unit: UnitRef) -> bool {
             best_key = key;
         }
     }
-    let Some(other) = other else {
+    other
+}
+
+// units.py:1087-1141: approach the nearest compatible idle child, then combine.
+fn try_merge_meteor(battle: &mut Battle, unit: UnitRef) -> bool {
+    let Some(other) = meteor_merge_partner(battle, unit) else {
         return false;
     };
     let (x, y) = battle.entity_position(EntityRef::Unit(other));
@@ -1865,8 +1968,18 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
     }
     let (x, y) = battle.entity_position(target);
     battle.unit_mut(unit).extra.barrels -= 1;
-    let mut landing = None;
-    if battle.unit(unit).name_id == Name::SkyWagon {
+    let landing;
+    let is_sky_wagon = battle.unit(unit).name_id == Name::SkyWagon;
+    if is_sky_wagon {
+        // B5: schedule Sky Wagon barrel impact and troop/CC spawn after projectile flight
+        // instead of instant teleportation (6.0 tiles/s matches CommandTower Barrel CSV Speed=600).
+        let (ux, uy) = {
+            let u = battle.unit(unit);
+            (u.x, u.y)
+        };
+        let flight = (geom::dist(ux, uy, x, y) / 6.0).max(0.2);
+        let at = battle.t + flight;
+        landing = Some(at);
         for (name, column) in [
             ("Minion", "Minions"),
             ("Balloon", "Balloon"),
@@ -1878,23 +1991,27 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
                 unit_stat(battle, unit, &[&format!("Troop Levels / {column}")], None) as i64;
             for _ in 0..count {
                 let u = battle.unit(unit);
-                battle.spawn(
-                    name,
-                    unit.team,
-                    x,
-                    y,
-                    SpawnOptions {
-                        level: Some(Level::Int(level)),
-                        kind: Tag::Summon,
-                        group: u.group.clone(),
-                        owner: Some(unit),
-                        ..Default::default()
-                    },
-                );
+                let mut pending = Pending::new(at, x, y, 0.0, 0.0, false, false, &u.name);
+                pending.team = unit.team;
+                pending.extra.summon = Some((
+                    name.to_owned(),
+                    Level::Int(level),
+                    u.group.clone(),
+                    Some(unit),
+                ));
+                pending.actor = Some(EntityRef::Unit(unit));
+                battle.add_pending(pending);
             }
         }
         let damage = unit_stat(battle, unit, &["Damage per Hit*"], None);
-        battle.hit_building(target, damage, None, "normal");
+        if damage > 0.0 {
+            let mut hit = Pending::new(at, x, y, 0.0, damage, false, true, &battle.unit(unit).name);
+            hit.team = unit.team;
+            hit.actor = Some(EntityRef::Unit(unit));
+            hit.target = Some(target);
+            hit.extra.direct = true;
+            battle.add_pending(hit);
+        }
     } else {
         // units.py:1244-1291: HitSpell order, durations and first group sizes.
         let projectile = projectile_data(battle, battle.unit(unit), false);
@@ -1965,17 +2082,12 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
         Some(battle.onboard_cargo.remove(0))
     };
     let had_entry = entry.is_some();
-    if battle.unit(unit).name_id == Name::SkyWagon {
-        if let Some(entry) = entry {
-            let group = battle.unit(unit).group.clone();
-            spawn_cargo(battle, entry, x, y, &group, true);
-        }
-    } else {
+    if !is_sky_wagon || had_entry {
         let mut pending = Pending::new(
             landing.expect("launcher landing time"),
             x,
             y,
-            1.0,
+            if is_sky_wagon { 0.0 } else { 1.0 },
             0.0,
             false,
             false,
@@ -1996,26 +2108,36 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
     }
 }
 
-// units.py:1322-1344: heal eligible ground allies, then deliver this barrel's cargo.
+// units.py:1322-1344: heal eligible ground allies (Troop Launcher only), then deliver cargo.
 pub fn barrel_impact(battle: &mut Battle, pending: Pending) {
-    let recipients: Vec<_> = battle
-        .attackers_pool()
-        .filter(|ally| {
-            ally.alive
-                && battle.t >= ally.active_at
-                && !ally.extra.suspended
-                && !ally.flying
-                && !matches!(
-                    ally.name_id,
-                    Name::Furnace | Name::Firemite | Name::Totem | Name::SpellSkeleton | Name::Bat
-                )
-                && !matches!(ally.kind, Tag::Siege | Tag::SiegeIdle)
-                && geom::dist(pending.x, pending.y, ally.x, ally.y) <= pending.radius
-        })
-        .map(Unit::reference)
-        .collect();
-    for ally in recipients {
-        battle.unit_mut(ally).heal(6.0);
+    let is_sky_wagon = matches!(
+        pending.actor,
+        Some(EntityRef::Unit(actor)) if battle.unit(actor).name_id == Name::SkyWagon
+    );
+    if !is_sky_wagon {
+        let recipients: Vec<_> = battle
+            .attackers_pool()
+            .filter(|ally| {
+                ally.alive
+                    && battle.t >= ally.active_at
+                    && !ally.extra.suspended
+                    && !ally.flying
+                    && !matches!(
+                        ally.name_id,
+                        Name::Furnace
+                            | Name::Firemite
+                            | Name::Totem
+                            | Name::SpellSkeleton
+                            | Name::Bat
+                    )
+                    && !matches!(ally.kind, Tag::Siege | Tag::SiegeIdle)
+                    && geom::dist(pending.x, pending.y, ally.x, ally.y) <= pending.radius
+            })
+            .map(Unit::reference)
+            .collect();
+        for ally in recipients {
+            battle.unit_mut(ally).heal(6.0);
+        }
     }
     if let Some(entry) = pending.extra.launcher_barrel.expect("launcher barrel") {
         let Some(EntityRef::Unit(actor)) = pending.actor else {
@@ -2356,6 +2478,97 @@ fn split_hog(battle: &mut Battle, unit: UnitRef) {
     battle.add_pending(pending);
 }
 
+// Spatial-accelerated neighborhood query for splash/chain attacks.
+pub fn attack_targets_near(
+    battle: &mut Battle,
+    unit: UnitRef,
+    walls: bool,
+    x: f64,
+    y: f64,
+    radius: f64,
+) -> Vec<EntityRef> {
+    let mut targets = std::mem::take(&mut battle.entity_scratch);
+    targets.clear();
+    if unit.team == Team::Atk {
+        let mut nearby = std::mem::take(&mut battle.spatial_scratch);
+        battle.spatial.buildings_in_box(
+            x - radius,
+            y - radius,
+            x + radius,
+            y + radius,
+            &mut nearby,
+        );
+        for &idx in &nearby {
+            let b = &battle.buildings[idx];
+            if b.alive && b.counted {
+                targets.push(EntityRef::Building(b.id));
+            }
+        }
+        if walls {
+            battle.spatial.walls_in_box(
+                x - radius,
+                y - radius,
+                x + radius,
+                y + radius,
+                &mut nearby,
+            );
+            for &idx in &nearby {
+                let w = &battle.walls[idx];
+                if w.alive {
+                    targets.push(EntityRef::Wall(w.id));
+                }
+            }
+        }
+        nearby.clear();
+        battle.spatial_scratch = nearby;
+        let splash_ground_only = battle.unit(unit).spec.splash_ground_only;
+        let t = battle.t;
+        for v in battle.defenders_pool() {
+            let victim = v.reference();
+            if v.alive
+                && !v.extra.suspended
+                && t >= v.active_at
+                && geom::within(v.x, v.y, x, y, radius + 1.0)
+                && battle.can_hit(unit, victim)
+                && !(splash_ground_only && v.flying)
+            {
+                targets.push(EntityRef::Unit(victim));
+            }
+        }
+    } else {
+        let splash_ground_only = battle.unit(unit).spec.splash_ground_only;
+        let t = battle.t;
+        let search_r = radius + 1.0;
+        if battle.buckets_initialized && !battle.buckets_dirty {
+            for victim in battle.attackers_near_iter(x, y, search_r) {
+                let v = battle.unit(victim);
+                if v.alive
+                    && !v.extra.suspended
+                    && t >= v.active_at
+                    && battle.can_hit(unit, victim)
+                    && !(splash_ground_only && v.flying)
+                {
+                    targets.push(EntityRef::Unit(victim));
+                }
+            }
+        } else {
+            for v in battle.attackers_pool() {
+                let victim = v.reference();
+                if v.alive
+                    && !v.extra.suspended
+                    && t >= v.active_at
+                    && geom::within(v.x, v.y, x, y, search_r)
+                    && battle.can_hit(unit, victim)
+                    && !(splash_ground_only && v.flying)
+                {
+                    targets.push(EntityRef::Unit(victim));
+                }
+            }
+        }
+    }
+    targets
+}
+
 // units.py:1364-1380: snapshot buildings, optional walls, then opposing units.
 pub fn attack_targets(battle: &mut Battle, unit: UnitRef, walls: bool) -> Vec<EntityRef> {
     let mut targets = std::mem::take(&mut battle.entity_scratch);
@@ -2490,20 +2703,30 @@ pub fn area_hit(
     walls: bool,
     primary: Option<EntityRef>,
 ) {
-    let mut targets = attack_targets(battle, unit, walls);
+    let mut targets = attack_targets_near(battle, unit, walls, x, y, radius);
     if let Some(primary) = primary {
         if battle.entity_alive(primary) && !targets.contains(&primary) {
             targets.push(primary);
         }
     }
+    let radius_sq = radius * radius;
     for &victim in &targets {
-        let distance = if let EntityRef::Unit(victim) = victim {
-            let v = battle.unit(victim);
-            geom::dist(x, y, v.x, v.y)
-        } else {
-            battle.entity_edge_distance(victim, x, y)
+        let hit = match victim {
+            EntityRef::Unit(victim) => {
+                let v = battle.unit(victim);
+                geom::dist_sq(x, y, v.x, v.y) <= radius_sq
+            }
+            EntityRef::Building(id) => {
+                let b = battle.building(id);
+                geom::edge_distance_sq(x, y, b.x, b.y, b.half_hit) <= radius_sq
+            }
+            EntityRef::Wall(id) => {
+                let w = &battle.walls[id.0];
+                geom::edge_distance_sq(x, y, w.x, w.y, w.half_hit) <= radius_sq
+            }
+            EntityRef::Trap(_) => battle.entity_edge_distance(victim, x, y) <= radius,
         };
-        if distance <= radius {
+        if hit {
             hit_target(battle, unit, victim, damage);
         }
     }
@@ -2530,7 +2753,8 @@ pub fn spatial_strike(battle: &mut Battle, unit: UnitRef, target: EntityRef, dam
         };
         if let Some((minimum, maximum)) = pair {
             let boost = damage / unit_stat(battle, unit, &["Damage per Hit / Hitbox 1"], None);
-            for victim in attack_targets(battle, unit, true) {
+            let mut targets = attack_targets_near(battle, unit, true, x, y, 5.5);
+            for &victim in &targets {
                 let distance = target_distance(battle, target, victim);
                 if distance <= 3.0 {
                     let fraction = 0.0_f64.max(distance - 2.0);
@@ -2541,6 +2765,8 @@ pub fn spatial_strike(battle: &mut Battle, unit: UnitRef, target: EntityRef, dam
                     hit_target(battle, unit, victim, amount);
                 }
             }
+            targets.clear();
+            battle.entity_scratch = targets;
         }
     } else if matches!(name, Name::Yetimite | Name::Firemite) {
         battle.unit_mut(unit).extra.leaping = true;
@@ -2614,12 +2840,15 @@ pub fn spatial_strike(battle: &mut Battle, unit: UnitRef, target: EntityRef, dam
             }
         }
     } else if name == Name::SuperDragon {
-        for victim in attack_targets(battle, unit, true) {
-            let (x, y) = battle.entity_position(target);
+        let (x, y) = battle.entity_position(target);
+        let mut targets = attack_targets_near(battle, unit, true, x, y, 4.0);
+        for &victim in &targets {
             if dragon_footprint(battle, victim, x, y) {
                 hit_target(battle, unit, victim, damage);
             }
         }
+        targets.clear();
+        battle.entity_scratch = targets;
     } else if sp.attack == Tag::Spin {
         let u = battle.unit(unit);
         area_hit(
@@ -2678,9 +2907,12 @@ fn chain_hit(
     } else {
         target
     };
+    let (ox, oy) = battle.entity_position(origin);
+    let search_r = sp.chain_range.max(3.5) + entity_half(battle, origin) + 2.5;
     let mut next = None;
     let mut best_key = (f64::INFINITY, f64::INFINITY);
-    for victim in attack_targets(battle, unit, false) {
+    let mut targets = attack_targets_near(battle, unit, false, ox, oy, search_r);
+    for &victim in &targets {
         if hit.contains(&victim) {
             continue;
         }
@@ -2712,6 +2944,8 @@ fn chain_hit(
             }
         }
     }
+    targets.clear();
+    battle.entity_scratch = targets;
     let Some(next) = next else {
         return;
     };
@@ -2834,8 +3068,12 @@ pub fn mult_vs(battle: &Battle, unit: UnitRef, target: EntityRef) -> f64 {
         }
         multiplier *= sp.vs_buildings;
     } else if let EntityRef::Unit(target) = target {
-        if battle.unit(target).is_hero {
+        let v = battle.unit(target);
+        if v.is_hero {
             multiplier *= sp.vs_heroes;
+        }
+        if Battle::is_defending_warden_statue(v) {
+            multiplier *= sp.vs_defenses;
         }
     }
     multiplier
@@ -3077,12 +3315,12 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
             panic!("Longshot unit target");
         };
         let flying = battle.unit(target).flying;
-        let mut targets = attack_targets(battle, unit, false);
+        let mut targets = attack_targets_near(battle, unit, false, x, y, pending.radius);
         for &victim in &targets {
             if let EntityRef::Unit(reference) = victim {
                 let victim_unit = battle.unit(reference);
                 if victim_unit.flying == flying
-                    && geom::dist(victim_unit.x, victim_unit.y, x, y) <= pending.radius
+                    && geom::within(victim_unit.x, victim_unit.y, x, y, pending.radius)
                 {
                     hit_target(battle, unit, victim, pending.damage);
                 }
@@ -3114,11 +3352,14 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
         return;
     }
     if mode == "dragon" {
-        for victim in attack_targets(battle, unit, true) {
+        let mut targets = attack_targets_near(battle, unit, true, x, y, 4.0);
+        for &victim in &targets {
             if dragon_footprint(battle, victim, x, y) {
                 hit_target(battle, unit, victim, pending.damage);
             }
         }
+        targets.clear();
+        battle.entity_scratch = targets;
         return;
     }
     area_hit(
@@ -3600,34 +3841,22 @@ fn beam(battle: &mut Battle, unit: UnitRef, target: EntityRef) -> f64 {
 }
 
 pub fn beam_damage(battle: &Battle, u: &Unit, held: f64) -> f64 {
-    let stages = if u.name_id == Name::SuperMiner {
-        [
-            (0.0, "Damage per Second / Initial"),
-            (1.5, "Damage per Second / After 1.5s"),
-            (3.0, "Damage per Second / After 3s"),
-        ]
+    let starts = if u.name_id == Name::SuperMiner {
+        [0.0, 1.5, 3.0]
     } else {
         // game data v18.200.9 characters.csv: Inferno Dragon L12 DPS/DPSLv2/DPSLv3
         // = 91/182/1820; ClashKing b8f42a7 agrees on base DPS. Registry exports all stages.
-        [
-            (0.0, "Damage per Second / Initial"),
-            (1.7, "Damage per Second / After 1.7s"),
-            (3.2, "Damage per Second / After 3.2s"),
-        ]
+        [0.0, 1.7, 3.2]
     };
     let mut dps = u.dmg / u.interval;
-    for (start, column) in stages {
+    for (index, start) in starts.into_iter().enumerate() {
         if held >= start || isclose(held, start) {
-            if let Some(value) = battle.catalog.stats.get(
-                &u.name,
-                u.level.as_ref().expect("beam level"),
-                &[column],
-                None,
-            ) {
+            if let Some(value) = u.cache.beam_dps[index] {
                 dps = value;
             }
         }
     }
+    let _ = battle;
     dps * u.interval
 }
 
@@ -3941,22 +4170,8 @@ fn act_healer_with_scratch(
     let u = battle.unit_mut(unit);
     u.extra.heal_next = Some(t + u.interval);
     let u = battle.unit(unit);
-    let level = u.level.as_ref().expect("healer level");
-    let (rate_key, hero_key) = if u.name_id == Name::Healer {
-        ("Healing per Pulse", "HPP on Heroes")
-    } else {
-        ("Healing per Hit", "Hero Healing")
-    };
-    let rate = battle
-        .catalog
-        .stats
-        .get(&u.name, level, &[rate_key], None)
-        .expect("healing rate");
-    let hero_rate = battle
-        .catalog
-        .stats
-        .get(&u.name, level, &[hero_key], None)
-        .expect("hero healing rate");
+    let rate = u.cache.heal_rate;
+    let hero_rate = u.cache.hero_heal_rate;
     let (rage, _) = rage_boost(u, t);
     let boost = rage.max(u.aura_dmg);
     let druid = u.name_id == Name::Druid;
@@ -3996,5 +4211,579 @@ pub fn release_siege(battle: &mut Battle, name: Option<&str>) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod meteor_tests {
+    use super::*;
+
+    fn pair() -> (Battle, UnitRef, UnitRef) {
+        // Declared synthetic: two idle children on open ground, no incoming damage.
+        let mut battle = crate::test_support::battle();
+        let options = || SpawnOptions {
+            level: Some(Level::Int(1)),
+            ..Default::default()
+        };
+        let a = battle.spawn("Meteormite", Team::Atk, 10.0, 10.0, options());
+        let b = battle.spawn("Meteormite", Team::Atk, 11.0, 10.0, options());
+        battle.rebuild_buckets();
+        (battle, a, b)
+    }
+
+    #[test]
+    fn meteor_position_goal_reaches_partner_without_separation() {
+        let (mut battle, a, b) = pair();
+        for _ in 0..20 {
+            for unit in [a, b] {
+                if battle.unit(unit).alive {
+                    assert!(try_merge_meteor(&mut battle, unit));
+                }
+            }
+            battle.t += battle.dt;
+        }
+        assert!(!battle.unit(a).alive);
+        assert!(!battle.unit(b).alive);
+    }
+
+    #[test]
+    fn meteor_idle_pair_remerges_with_normal_separation() {
+        let (mut battle, a, b) = pair();
+        for _ in 0..1200 {
+            for unit in [a, b] {
+                if battle.unit(unit).alive {
+                    assert!(try_merge_meteor(&mut battle, unit));
+                }
+            }
+            battle.refresh_buckets();
+            battle.separate();
+            battle.rebuild_buckets();
+            battle.t += battle.dt;
+            if !battle.unit(a).alive && !battle.unit(b).alive {
+                break;
+            }
+        }
+        let first = battle.unit(a);
+        let second = battle.unit(b);
+        assert!(
+            !first.alive && !second.alive,
+            "after {}s: positions=({}, {}), ({}, {}), HP=({}, {}), separation={}",
+            battle.t,
+            first.x,
+            first.y,
+            second.x,
+            second.y,
+            first.hp,
+            second.hp,
+            geom::dist(first.x, first.y, second.x, second.y)
+        );
+        assert!(battle.t <= 1.0, "merge took {}s", battle.t);
+        let parent = battle
+            .attackers_pool()
+            .find(|unit| unit.alive && unit.name_id == Name::MeteorGolem)
+            .expect("merged parent");
+        assert_eq!(parent.hp, first.hp + second.hp);
+        assert_eq!(parent.base_max_hp, first.base_max_hp + second.base_max_hp);
+    }
+
+    #[test]
+    fn meteor_ineligible_children_keep_normal_separation() {
+        for condition in ["clone", "frozen", "leaping", "engaged"] {
+            let (mut battle, a, b) = pair();
+            match condition {
+                "clone" => battle.unit_mut(b).extra.clone = true,
+                "frozen" => battle.unit_mut(b).frozen_until = 10.0,
+                "leaping" => battle.unit_mut(b).extra.leaping = true,
+                "engaged" => {
+                    let target =
+                        battle.spawn("Barbarian", Team::Def, 11.0, 10.0, SpawnOptions::default());
+                    battle.unit_mut(b).target = Some(EntityRef::Unit(target));
+                }
+                _ => unreachable!(),
+            }
+            battle.rebuild_buckets();
+            assert!(!try_merge_meteor(&mut battle, a), "{condition}");
+            battle.separate();
+            assert_ne!((battle.unit(a).x, battle.unit(a).y), (10.0, 10.0));
+        }
+    }
+
+    #[test]
+    fn meteor_merge_search_stops_at_five_tiles() {
+        let (mut battle, a, b) = pair();
+        battle.unit_mut(b).x = 15.000_001;
+        assert!(!try_merge_meteor(&mut battle, a));
+        battle.unit_mut(b).x = 15.0;
+        assert!(try_merge_meteor(&mut battle, a));
+        assert!(battle.unit(a).x > 10.0);
+    }
+}
+
+#[cfg(test)]
+mod stage2_patch_tests {
+    use super::*;
+    use crate::source::Source;
+    use crate::state::{BuildingId, ExtraMap, TrapId};
+
+    fn build_layout(layout_json: &str, plan_json: &str) -> Battle {
+        let layout = crate::test_support::json(layout_json);
+        let plan = crate::test_support::json(plan_json);
+        let options = crate::test_support::json(r#"{"seed":2,"town_hall":18,"record":true}"#);
+        crate::setup::build(&layout, &plan, &options, crate::test_support::catalog()).unwrap()
+    }
+
+    #[test]
+    fn oct20_ruin_knight_l1_to_l3_catalog_overrides_applied() {
+        let catalog = crate::test_support::catalog();
+        for (level, expected_hp, expected_dps) in
+            [(1, 2900.0, 240.0), (2, 3200.0, 270.0), (3, 3500.0, 300.0)]
+        {
+            let lvl = Level::Int(level);
+            let hp = catalog
+                .stats
+                .get("Ruin Knight", &lvl, &["Hitpoints"], None)
+                .expect("Ruin Knight HP");
+            let dps = catalog
+                .stats
+                .get("Ruin Knight", &lvl, &["Damage per Second"], None)
+                .expect("Ruin Knight DPS");
+            assert_eq!(hp, expected_hp, "Ruin Knight L{level} HP");
+            assert_eq!(dps, expected_dps, "Ruin Knight L{level} DPS");
+        }
+    }
+
+    #[test]
+    fn b1_air_sweeper_cone_pushes_dragon_pack_within_60deg_5tile_width() {
+        // Close range: clamped to ±30° (60° sector)
+        assert!(crate::defense::sweeper_in_cone(3.0, 1.5, 0.0)); // ~26.6°
+        assert!(!crate::defense::sweeper_in_cone(3.0, 2.0, 0.0)); // ~33.7°
+                                                                  // Mid/far range: capped to ~2.5-tile half-width (~5-tile width)
+        assert!(crate::defense::sweeper_in_cone(10.0, 2.0, 0.0)); // ~11.3° <= atan2(2.5, 10)
+        assert!(!crate::defense::sweeper_in_cone(10.0, 3.0, 0.0)); // outside 2.5-tile half-width
+
+        let mut battle = build_layout(
+            r#"{"buildings":[{"key":"sweeper","x":20,"y":20,"facing":0}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"sweeper":7}}"#,
+            r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{},"revives_left":0}"#,
+        );
+        let sw_id = BuildingId(0);
+        let (sx, sy) = (battle.building(sw_id).x, battle.building(sw_id).y);
+        let d_center = battle.spawn("Dragon", Team::Atk, sx + 6.0, sy, SpawnOptions::default());
+        let d_flank = battle.spawn(
+            "Dragon",
+            Team::Atk,
+            sx + 6.0,
+            sy + 1.5,
+            SpawnOptions::default(),
+        );
+        let d_outside = battle.spawn(
+            "Dragon",
+            Team::Atk,
+            sx + 6.0,
+            sy + 4.0,
+            SpawnOptions::default(),
+        );
+        battle.refresh_buckets();
+        crate::defense::sweeper(&mut battle, sw_id);
+        assert_eq!(
+            battle.pending.len(),
+            2,
+            "Sweeper puff must hit both center and flank Dragons (±14°) while missing outside Dragon"
+        );
+        let targets: Vec<_> = battle.pending.iter().filter_map(|p| p.target).collect();
+        assert!(targets.contains(&EntityRef::Unit(d_center)));
+        assert!(targets.contains(&EntityRef::Unit(d_flank)));
+        assert!(!targets.contains(&EntityRef::Unit(d_outside)));
+    }
+
+    #[test]
+    fn b4_ruin_witch_vacuum_pauses_when_frozen_and_slows_under_poison() {
+        let mut battle = crate::test_support::battle();
+        let rubble = BuildingId(0);
+        battle.building_mut(rubble).alive = false;
+        let (rx, ry) = (battle.building(rubble).x, battle.building(rubble).y);
+        let witch = battle.spawn(
+            "Ruin Witch",
+            Team::Atk,
+            rx,
+            ry,
+            SpawnOptions {
+                level: Some(Level::Int(1)),
+                ..Default::default()
+            },
+        );
+        battle.building_mut(rubble).extra.rubble_claim = Some(witch.id);
+        battle.unit_mut(witch).extra.vacuum = Some((rubble, 0.0));
+        // Freeze the Ruin Witch for 2.0s: vacuum must not commit at t=4.0s
+        battle.unit_mut(witch).frozen_until = 2.0;
+        for _ in 0..45 {
+            pre_tick(&mut battle, witch);
+            battle.t += battle.dt;
+        }
+        assert!(
+            !battle.unit(witch).extra.delivery_committed,
+            "Frozen Ruin Witch must not commit summon at t=4.5s after 2.0s freeze"
+        );
+        for _ in 0..20 {
+            pre_tick(&mut battle, witch);
+            battle.t += battle.dt;
+        }
+        assert!(
+            battle.unit(witch).extra.delivery_committed,
+            "Ruin Witch should commit summon after freeze + 4.0s active vacuum"
+        );
+    }
+
+    #[test]
+    fn b5_sky_wagon_barrel_uses_flight_delay_and_no_ground_heal() {
+        let mut battle = build_layout(
+            r#"{"buildings":[{"key":"cannon","x":20,"y":20}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"cannon":15}}"#,
+            r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{},"revives_left":0}"#,
+        );
+        let target = EntityRef::Building(BuildingId(0));
+        let hp_before = battle.building(BuildingId(0)).hp;
+        let wagon = battle.spawn(
+            "Sky Wagon",
+            Team::Atk,
+            15.0,
+            20.0,
+            SpawnOptions {
+                level: Some(Level::Int(1)),
+                kind: Tag::Siege,
+                ..Default::default()
+            },
+        );
+        let hurt_ally = battle.spawn("Barbarian", Team::Atk, 21.5, 21.5, SpawnOptions::default());
+        battle.unit_mut(hurt_ally).hp = 50.0;
+        battle.onboard_cargo.push(CargoEntry {
+            name: "Balloon".to_owned(),
+            level: Level::Int(11),
+            source: "cc".to_owned(),
+            unknown: ExtraMap::default(),
+        });
+        let count_before = battle.attackers.len();
+        launch_barrel(&mut battle, wagon, target);
+        // Must NOT spawn troops or damage target instantaneously on launch tick
+        assert_eq!(battle.attackers.len(), count_before);
+        assert_eq!(battle.building(BuildingId(0)).hp, hp_before);
+        assert!(!battle.pending.is_empty());
+        // Advance past barrel flight (~5.0..6.5 tiles / 6.0 tiles/s < 1.5s)
+        for _ in 0..20 {
+            battle.t += battle.dt;
+            battle.resolve_pending();
+        }
+        assert!(
+            battle.attackers.len() > count_before,
+            "barrel troops & CC cargo must land after flight"
+        );
+        assert!(
+            battle.building(BuildingId(0)).hp < hp_before,
+            "barrel impact must damage building"
+        );
+        assert_eq!(
+            battle.unit(hurt_ally).hp,
+            50.0,
+            "Sky Wagon barrels must not heal ground allies"
+        );
+    }
+
+    #[test]
+    fn b6_firespitter_mid_burst_reload_and_csv_penetration_geometry() {
+        let mut battle = build_layout(
+            r#"{"buildings":[{"key":"firespitter","x":20,"y":20,"facing":"E"}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"firespitter":2}}"#,
+            r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{},"revives_left":0}"#,
+        );
+        let fsp = BuildingId(0);
+        let (bx, by) = (battle.building(fsp).x, battle.building(fsp).y);
+        let primary = battle.spawn("Dragon", Team::Atk, bx + 5.0, by, SpawnOptions::default());
+        // Secondary within CSV +1.0 extra range and 0.4 lateral half-width
+        let in_box = battle.spawn(
+            "Dragon",
+            Team::Atk,
+            bx + 5.8,
+            by + 0.35,
+            SpawnOptions::default(),
+        );
+        // Too far behind (+1.5 > +1.0) and too wide laterally (0.45 > 0.4)
+        let too_far = battle.spawn("Dragon", Team::Atk, bx + 6.5, by, SpawnOptions::default());
+        let too_wide = battle.spawn(
+            "Dragon",
+            Team::Atk,
+            bx + 5.5,
+            by + 0.45,
+            SpawnOptions::default(),
+        );
+        battle.refresh_buckets();
+        let hp_primary = battle.unit(primary).hp;
+        let hp_in_box = battle.unit(in_box).hp;
+        let hp_too_far = battle.unit(too_far).hp;
+        let hp_too_wide = battle.unit(too_wide).hp;
+        crate::defense::act(&mut battle, fsp);
+        assert!(
+            battle
+                .pending
+                .iter()
+                .any(|p| p.extra.firespitter_ray.is_some() && p.target.is_none()),
+            "Firespitter must fire a non-tracking piercing ray"
+        );
+        // Advance to impact and verify CSV +1.0 extra range and 0.4 half-width penetration
+        battle.t += 1.0;
+        battle.resolve_pending();
+        assert!(battle.unit(primary).hp < hp_primary);
+        assert!(battle.unit(in_box).hp < hp_in_box);
+        assert_eq!(battle.unit(too_far).hp, hp_too_far);
+        assert_eq!(battle.unit(too_wide).hp, hp_too_wide);
+
+        // Kill primary mid-burst and advance to next shot gap: must reload instead of firing immediately
+        battle.pending.clear();
+        battle.kill(primary);
+        battle.refresh_buckets();
+        let dt = battle.dt;
+        let w = battle.building_mut(fsp).weapon.as_mut().unwrap();
+        assert!(w.burst_left > 0);
+        w.cooldown = dt;
+        let reload = w.interval;
+        crate::defense::act(&mut battle, fsp);
+        let w = battle.building(fsp).weapon.as_ref().unwrap();
+        assert!(
+            battle.pending.is_empty(),
+            "must not fire on mid-burst target death tick"
+        );
+        assert_eq!(w.burst_left, 0);
+        assert!(
+            (w.cooldown - reload).abs() < 1e-9,
+            "must enter full reload cooldown"
+        );
+    }
+
+    #[test]
+    fn b7_seeking_air_mine_retargets_on_fuse_and_flight() {
+        let mut battle = build_layout(
+            r#"{"buildings":[{"key":"gs","x":20,"y":20}],"walls":[],"traps":[{"key":"seeking","x":15,"y":15}],"heroes":[],"cc_troops":[],"levels":{"gs":1,"seeking":7}}"#,
+            r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{},"revives_left":0}"#,
+        );
+        let d1 = battle.spawn("Dragon", Team::Atk, 15.0, 15.0, SpawnOptions::default());
+        let d2 = battle.spawn("Dragon", Team::Atk, 18.0, 15.0, SpawnOptions::default());
+        let d3 = battle.spawn("Dragon", Team::Atk, 19.0, 15.0, SpawnOptions::default());
+        battle.refresh_buckets();
+        let trap = TrapId(0);
+        battle.traps[0].extra.trigger_unit = Some(d1);
+        // Kill d1 before fuse completes -> must retarget to d2 and launch into flight
+        battle.kill(d1);
+        battle.refresh_buckets();
+        crate::traps::fire(&mut battle, trap);
+        assert_eq!(battle.traps[0].extra.state.as_deref(), Some("flight"));
+        assert_eq!(battle.traps[0].extra.trigger_unit, Some(d2));
+        // Kill d2 mid-flight -> must retarget to d3 instead of fizzling
+        battle.kill(d2);
+        battle.refresh_buckets();
+        crate::traps::seeking_step(&mut battle, trap);
+        assert_eq!(battle.traps[0].extra.state.as_deref(), Some("flight"));
+        assert_eq!(battle.traps[0].extra.trigger_unit, Some(d3));
+        // Kill d3 with no flyers remaining -> spent
+        battle.kill(d3);
+        battle.refresh_buckets();
+        crate::traps::seeking_step(&mut battle, trap);
+        assert_eq!(battle.traps[0].extra.state.as_deref(), Some("spent"));
+    }
+
+    #[test]
+    fn b9_warden_gems_cap_260_housing_and_exclude_ruin_witch_from_rage_gem() {
+        let mut battle = build_layout(
+            r#"{"buildings":[{"key":"gs","x":35,"y":35}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"gs":1}}"#,
+            r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{"Grand Warden":{"$type":"HeroLoadout","hero":"Grand Warden","equipment":["Life Gem","Rage Gem"],"pet":null}},"equipment_levels":{"Life Gem":18,"Rage Gem":18},"revives_left":0}"#,
+        );
+        let warden = battle.spawn(
+            "Grand Warden",
+            Team::Atk,
+            10.0,
+            10.0,
+            SpawnOptions {
+                level: Some(Level::Int(70)),
+                kind: Tag::Hero,
+                ..Default::default()
+            },
+        );
+        let mut kit = crate::heroes::Kit::new("Grand Warden");
+        kit.equip = vec!["Life Gem".to_owned(), "Rage Gem".to_owned()];
+        kit.levels.push(("Life Gem".to_owned(), Level::Int(18)));
+        kit.levels.push(("Rage Gem".to_owned(), Level::Int(18)));
+        battle.unit_mut(warden).kit = Some(kit);
+        // Spawn a 1-HS Barbarian FIRST, then 13x 20-HS Dragons (= 260 HS), plus a 26-HS Ruin Witch.
+        // Priority is descending housing: Ruin Witch (26) + 11 Dragons (220) + Barbarian (1) = 247 for Life Gem
+        // (12th Dragon would be 266 > 260, so skipped, while Barbarian fits!),
+        // and for Rage Gem Ruin Witch is EXCLUDED so all 13 Dragons (= 260 HS) receive Rage Gem while Barbarian does NOT!
+        let barb = battle.spawn("Barbarian", Team::Atk, 11.0, 10.0, SpawnOptions::default());
+        let mut dragons = Vec::new();
+        for _ in 0..13 {
+            dragons.push(battle.spawn("Dragon", Team::Atk, 11.0, 10.0, SpawnOptions::default()));
+        }
+        let witch = battle.spawn(
+            "Ruin Witch",
+            Team::Atk,
+            11.0,
+            10.0,
+            SpawnOptions {
+                level: Some(Level::Int(1)),
+                ..Default::default()
+            },
+        );
+        battle.populate_runtime_caches();
+        crate::heroes::apply_auras(&mut battle);
+
+        // Rage Gem: Ruin Witch excluded, 13 Dragons (260 HS) buffed, Barbarian (would be 261) NOT buffed
+        assert_eq!(
+            battle.unit(witch).aura_dmg,
+            1.0,
+            "Ruin Witch must be excluded from Rage Gem"
+        );
+        for &d in &dragons {
+            assert!(
+                battle.unit(d).aura_dmg > 1.0,
+                "all 13 Dragons (260 HS) must get Rage Gem"
+            );
+        }
+        assert_eq!(
+            battle.unit(barb).aura_dmg,
+            1.0,
+            "Barbarian exceeding 260 HS cap must not get Rage Gem"
+        );
+
+        // Life Gem: Ruin Witch (26) + 11 Dragons (220) + Barbarian (1) = 247 <= 260; 2 Dragons excluded
+        assert!(
+            battle.unit(witch).aura_bonus > 0.0,
+            "Ruin Witch still receives Life Gem"
+        );
+        let buffed_dragons = dragons
+            .iter()
+            .filter(|&&d| battle.unit(d).aura_bonus > 0.0)
+            .count();
+        assert_eq!(
+            buffed_dragons, 11,
+            "Life Gem 260-HS cap fits Ruin Witch (26) + 11 Dragons (220)"
+        );
+        assert!(
+            battle.unit(barb).aura_bonus > 0.0,
+            "1-HS Barbarian fits in remaining 14 HS"
+        );
+    }
+
+    #[test]
+    fn b9_yeti_and_super_yeti_first_mite_thresholds_doubled() {
+        let mut battle = crate::test_support::battle();
+        let yeti = battle.spawn(
+            "Yeti",
+            Team::Atk,
+            10.0,
+            10.0,
+            SpawnOptions {
+                level: Some(Level::Int(6)),
+                ..Default::default()
+            },
+        );
+        let initial_yeti_mites = battle.unit(yeti).extra.mites;
+        on_damaged(&mut battle, yeti, 600.0);
+        assert_eq!(
+            battle.unit(yeti).extra.mites,
+            initial_yeti_mites,
+            "Yeti must NOT spawn first mite at 600 dmg"
+        );
+        on_damaged(&mut battle, yeti, 600.0);
+        assert_eq!(
+            battle.unit(yeti).extra.mites,
+            initial_yeti_mites - 1,
+            "Yeti spawns first mite at 1200 dmg"
+        );
+        on_damaged(&mut battle, yeti, 600.0);
+        assert_eq!(
+            battle.unit(yeti).extra.mites,
+            initial_yeti_mites - 2,
+            "Yeti spawns second mite at 1800 dmg (+600)"
+        );
+
+        let syeti = battle.spawn(
+            "Super Yeti",
+            Team::Atk,
+            12.0,
+            10.0,
+            SpawnOptions {
+                level: Some(Level::Int(6)),
+                ..Default::default()
+            },
+        );
+        let initial_syeti_mites = battle.unit(syeti).extra.mites;
+        on_damaged(&mut battle, syeti, 400.0);
+        assert_eq!(
+            battle.unit(syeti).extra.mites,
+            initial_syeti_mites,
+            "Super Yeti must NOT spawn first mite at 400 dmg"
+        );
+        on_damaged(&mut battle, syeti, 400.0);
+        assert_eq!(
+            battle.unit(syeti).extra.mites,
+            initial_syeti_mites - 1,
+            "Super Yeti spawns first mite at 800 dmg"
+        );
+        on_damaged(&mut battle, syeti, 400.0);
+        assert_eq!(
+            battle.unit(syeti).extra.mites,
+            initial_syeti_mites - 2,
+            "Super Yeti spawns second mite at 1200 dmg (+400)"
+        );
+    }
+
+    #[test]
+    fn b10_def_burn_respects_hits_air_and_source_attribution() {
+        let mut battle = crate::test_support::battle();
+        let dragon = battle.spawn("Dragon", Team::Atk, 10.0, 10.0, SpawnOptions::default());
+        let barb = battle.spawn("Barbarian", Team::Atk, 10.0, 10.0, SpawnOptions::default());
+        battle.refresh_buckets();
+
+        // Ground-only DefBurn (like defensive Firemite pool) must NOT hit flying Dragon
+        let mut ground_pool = Field::new("def_burn", 10.0, 10.0, 2.0, battle.t + 5.0);
+        ground_pool.team = Team::Def;
+        ground_pool.value = 100.0;
+        ground_pool.extra.hits_air = false;
+        ground_pool.extra.hits_ground = true;
+        ground_pool.extra.src = Some(Source::Literal("cc:Firemite"));
+        ground_pool.started = battle.t;
+        battle.fields.push(ground_pool);
+
+        let dragon_hp = battle.unit(dragon).hp;
+        let barb_hp = battle.unit(barb).hp;
+        crate::spells::tick(&mut battle);
+        assert_eq!(
+            battle.unit(dragon).hp,
+            dragon_hp,
+            "ground-only DefBurn must not damage Dragon"
+        );
+        assert!(
+            battle.unit(barb).hp < barb_hp,
+            "ground-only DefBurn must damage Barbarian"
+        );
+    }
+
+    #[test]
+    fn b13_druid_bear_timer_pauses_during_recall() {
+        let mut battle = crate::test_support::battle();
+        let druid = battle.spawn(
+            "Druid",
+            Team::Atk,
+            10.0,
+            10.0,
+            SpawnOptions {
+                level: Some(Level::Int(4)),
+                ..Default::default()
+            },
+        );
+        let initial_bear_at = battle.unit(druid).extra.bear_at;
+        assert!((initial_bear_at - 30.0).abs() < 1e-9);
+        battle.t = 10.0;
+        crate::heroes::stash(&mut battle, vec![druid], (0.0, 0.0, 0.0));
+        battle.t = 15.0;
+        crate::heroes::portal_redeploy(&mut battle, 12.0, 12.0);
+        assert!(
+            (battle.unit(druid).extra.bear_at - (initial_bear_at + 5.0)).abs() < 1e-9,
+            "Druid bear_at timer must shift by Recall duration (+5.0s)"
+        );
     }
 }

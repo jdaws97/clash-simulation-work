@@ -12,6 +12,8 @@ use crate::trace::{exported_value, round_decimal, LogValue};
 use crate::{defense, effects, geom, heroes, spells, traps, units};
 
 pub(crate) const BUCKET: f64 = 4.0;
+pub(crate) const BUCKET_DIM: usize = 13;
+pub(crate) const NO_BUCKET: usize = usize::MAX;
 
 pub struct SpawnOptions {
     pub level: Option<Level>,
@@ -54,14 +56,14 @@ impl Battle {
         }
     }
 
-    // battle.py:518-534: destruction is an integer ceiling; raw damage is not.
+    // Clash of Clans truncates (floors) integer destruction percentage.
     pub fn raw_destruction(&self) -> f64 {
         100.0 * self.destroyed_counted as f64 / self.total_counted.max(1) as f64
     }
 
     pub fn destruction(&self) -> usize {
         let total = self.total_counted.max(1);
-        (100 * self.destroyed_counted).div_ceil(total)
+        (100 * self.destroyed_counted) / total
     }
 
     pub fn stars(&self) -> usize {
@@ -87,12 +89,54 @@ impl Battle {
         heroes::apply_auras(self);
     }
 
+    pub(crate) fn rebuild_buckets_if_dirty(&mut self) {
+        self.refresh_buckets_if_dirty();
+        heroes::apply_auras(self);
+    }
+
+    pub(crate) fn refresh_buckets_if_dirty(&mut self) {
+        if self.buckets_dirty || !self.buckets_initialized {
+            self.refresh_buckets();
+        }
+    }
+
+    #[inline]
+    fn bucket_lookup(&self, i: i32, j: i32) -> Option<usize> {
+        if (0..BUCKET_DIM as i32).contains(&i) && (0..BUCKET_DIM as i32).contains(&j) {
+            let index = self.bucket_grid[i as usize * BUCKET_DIM + j as usize];
+            (index != NO_BUCKET).then_some(index)
+        } else {
+            self.bucket_indices.get(&(i, j)).copied()
+        }
+    }
+
+    #[inline]
+    fn bucket_set(&mut self, i: i32, j: i32, index: usize) {
+        if (0..BUCKET_DIM as i32).contains(&i) && (0..BUCKET_DIM as i32).contains(&j) {
+            self.bucket_grid[i as usize * BUCKET_DIM + j as usize] = index;
+        } else {
+            self.bucket_indices.insert((i, j), index);
+        }
+    }
+
+    #[inline]
+    fn bucket_clear(&mut self, i: i32, j: i32) {
+        if (0..BUCKET_DIM as i32).contains(&i) && (0..BUCKET_DIM as i32).contains(&j) {
+            self.bucket_grid[i as usize * BUCKET_DIM + j as usize] = NO_BUCKET;
+        } else {
+            self.bucket_indices.remove(&(i, j));
+        }
+    }
+
     pub fn refresh_buckets(&mut self) {
         for (_, mut members) in self.buckets.drain(..) {
             members.clear();
             self.spare_bucket_members.push(members);
         }
-        self.bucket_indices.clear();
+        self.bucket_grid.fill(NO_BUCKET);
+        if !self.bucket_indices.is_empty() {
+            self.bucket_indices.clear();
+        }
         // No callbacks run while gathering membership; index traversal has the
         // same attacker_order/in_pool filter as the former reference snapshot.
         for index in 0..self.attacker_order.len() {
@@ -102,19 +146,20 @@ impl Battle {
                 continue;
             }
             let cell = ((unit.x / BUCKET) as i32, (unit.y / BUCKET) as i32);
-            let index = match self.bucket_indices.get(&cell) {
-                Some(index) => *index,
+            let index = match self.bucket_lookup(cell.0, cell.1) {
+                Some(index) => index,
                 None => {
                     let index = self.buckets.len();
                     let members = self.spare_bucket_members.pop().unwrap_or_default();
                     self.buckets.push((cell, members));
-                    self.bucket_indices.insert(cell, index);
+                    self.bucket_set(cell.0, cell.1, index);
                     index
                 }
             };
             self.buckets[index].1.push(reference);
         }
         self.buckets_initialized = true;
+        self.buckets_dirty = false;
     }
 
     // battle.py:_update_bucket: moves append to the destination's member list.
@@ -127,26 +172,49 @@ impl Battle {
         if current == previous {
             return;
         }
-        if let Some(&index) = self.bucket_indices.get(&previous) {
+        self.buckets_dirty = true;
+        if let Some(index) = self.bucket_lookup(previous.0, previous.1) {
             let members = &mut self.buckets[index].1;
             if let Some(position) = members.iter().position(|member| *member == reference) {
                 members.remove(position);
             }
             if members.is_empty() {
-                self.bucket_indices.remove(&previous);
+                self.bucket_clear(previous.0, previous.1);
             }
         }
-        let index = match self.bucket_indices.get(&current) {
-            Some(&index) => index,
+        let index = match self.bucket_lookup(current.0, current.1) {
+            Some(index) => index,
             None => {
                 let index = self.buckets.len();
                 let members = self.spare_bucket_members.pop().unwrap_or_default();
                 self.buckets.push((current, members));
-                self.bucket_indices.insert(current, index);
+                self.bucket_set(current.0, current.1, index);
                 index
             }
         };
         self.buckets[index].1.push(reference);
+    }
+
+    pub(crate) fn insert_into_bucket(&mut self, reference: UnitRef) {
+        if !self.buckets_initialized {
+            return;
+        }
+        let unit = self.unit(reference);
+        let cell = ((unit.x / BUCKET) as i32, (unit.y / BUCKET) as i32);
+        let index = match self.bucket_lookup(cell.0, cell.1) {
+            Some(index) => index,
+            None => {
+                let index = self.buckets.len();
+                let members = self.spare_bucket_members.pop().unwrap_or_default();
+                self.buckets.push((cell, members));
+                self.bucket_set(cell.0, cell.1, index);
+                index
+            }
+        };
+        if !self.buckets[index].1.contains(&reference) {
+            self.buckets[index].1.push(reference);
+        }
+        self.buckets_dirty = true;
     }
 
     // Read-only users can stop early. Mutation callers collect current bucket
@@ -165,8 +233,8 @@ impl Battle {
         (min_i..=max_i)
             .flat_map(move |i| {
                 (min_j..=max_j)
-                    .filter_map(move |j| self.bucket_indices.get(&(i, j)))
-                    .flat_map(move |&index| self.buckets[index].1.iter().copied())
+                    .filter_map(move |j| self.bucket_lookup(i, j))
+                    .flat_map(move |index| self.buckets[index].1.iter().copied())
             })
             .filter(move |&reference| {
                 let unit = self.unit(reference);
@@ -210,22 +278,35 @@ impl Battle {
         }
     }
 
-    // battle.py:370-390: the red line follows standing footprints and walls;
-    // banners remain occupied, while Hidden Teslas never create a red line.
-    pub fn live_no_deploy(&mut self) -> &std::collections::HashSet<(i32, i32)> {
+    fn ensure_no_deploy_bitmap(&mut self) {
+        if self.nd_bitmap_version == Some(self.grid.version) && !self.nd_bitmap.is_empty() {
+            return;
+        }
         if self.nd_version == Some(self.grid.version) {
             // An exported current-version set is authoritative; materialize
             // its bitmap without recomputing the exported red line.
             if self.nd_bitmap.is_empty() {
                 self.rebuild_no_deploy_bitmap();
             }
-            return &self.nd_cache;
+            self.nd_bitmap_version = Some(self.grid.version);
+            return;
         }
-        self.nd_cache.clear();
+        let world = self.catalog.world;
+        let world_i = world as i32;
+        self.nd_bitmap.resize(world * world, false);
+        self.nd_bitmap.fill(false);
+        self.nd_oob_cache.clear();
+        let mut mark = |x: i32, y: i32| {
+            if x >= 0 && y >= 0 && x < world_i && y < world_i {
+                self.nd_bitmap[x as usize * world + y as usize] = true;
+            } else {
+                self.nd_oob_cache.insert((x, y));
+            }
+        };
         for &(tx, ty) in &self.banner_tiles {
             for dx in -1..=1 {
                 for dy in -1..=1 {
-                    self.nd_cache.insert((tx + dx, ty + dy));
+                    mark(tx + dx, ty + dy);
                 }
             }
         }
@@ -235,11 +316,9 @@ impl Battle {
             }
             let x0 = round_half_even(b.x - b.size as f64 / 2.0) as i32;
             let y0 = round_half_even(b.y - b.size as f64 / 2.0) as i32;
-            // Dilating a square footprint by one cell is another square.
-            // Insert its union directly instead of hashing each cell 9 times.
             for dx in -1..=b.size as i32 {
                 for dy in -1..=b.size as i32 {
-                    self.nd_cache.insert((x0 + dx, y0 + dy));
+                    mark(x0 + dx, y0 + dy);
                 }
             }
         }
@@ -247,13 +326,37 @@ impl Battle {
             if w.alive {
                 for dx in -1..=1 {
                     for dy in -1..=1 {
-                        self.nd_cache.insert((w.tx + dx, w.ty + dy));
+                        mark(w.tx + dx, w.ty + dy);
                     }
                 }
             }
         }
+        self.nd_bitmap_version = Some(self.grid.version);
+    }
+
+    // battle.py:370-390: the red line follows standing footprints and walls;
+    // banners remain occupied, while Hidden Teslas never create a red line.
+    pub fn live_no_deploy(&mut self) -> &std::collections::HashSet<(i32, i32)> {
+        if self.nd_version == Some(self.grid.version) {
+            if self.nd_bitmap.is_empty() {
+                self.rebuild_no_deploy_bitmap();
+            }
+            self.nd_bitmap_version = Some(self.grid.version);
+            return &self.nd_cache;
+        }
+        self.ensure_no_deploy_bitmap();
+        self.nd_cache.clear();
+        let world = self.catalog.world;
+        for x in 0..world {
+            let row = x * world;
+            for y in 0..world {
+                if self.nd_bitmap[row + y] {
+                    self.nd_cache.insert((x as i32, y as i32));
+                }
+            }
+        }
+        self.nd_cache.extend(self.nd_oob_cache.iter().copied());
         self.nd_version = Some(self.grid.version);
-        self.rebuild_no_deploy_bitmap();
         &self.nd_cache
     }
 
@@ -261,21 +364,50 @@ impl Battle {
         let world = self.catalog.world;
         self.nd_bitmap.resize(world * world, false);
         self.nd_bitmap.fill(false);
+        self.nd_oob_cache.clear();
         for &(x, y) in &self.nd_cache {
             if x >= 0 && y >= 0 && (x as usize) < world && (y as usize) < world {
                 self.nd_bitmap[x as usize * world + y as usize] = true;
+            } else {
+                self.nd_oob_cache.insert((x, y));
             }
         }
     }
 
-    // Call live_no_deploy first. Out-of-world red-line cells still matter to
-    // playbook.inside, and remain represented by the original set.
+    pub(crate) fn rebuild_initial_no_deploy_bitmap(&mut self) {
+        let world = self.catalog.world;
+        self.initial_nd_bitmap.resize(world * world, false);
+        self.initial_nd_bitmap.fill(false);
+        for &(x, y) in &self.no_deploy {
+            if x >= 0 && y >= 0 && (x as usize) < world && (y as usize) < world {
+                self.initial_nd_bitmap[x as usize * world + y as usize] = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn initial_no_deploy_tile(&self, x: i32, y: i32) -> bool {
+        let world = self.catalog.world;
+        if x >= 0
+            && y >= 0
+            && (x as usize) < world
+            && (y as usize) < world
+            && !self.initial_nd_bitmap.is_empty()
+        {
+            self.initial_nd_bitmap[x as usize * world + y as usize]
+        } else {
+            self.no_deploy.contains(&(x, y))
+        }
+    }
+
+    // Call live_no_deploy / ensure_no_deploy_bitmap first. Out-of-world
+    // red-line cells still matter to playbook.inside, and remain in nd_oob_cache.
     pub fn no_deploy_tile(&self, x: i32, y: i32) -> bool {
         let world = self.catalog.world;
         if x >= 0 && y >= 0 && (x as usize) < world && (y as usize) < world {
             self.nd_bitmap[x as usize * world + y as usize]
         } else {
-            self.nd_cache.contains(&(x, y))
+            self.nd_oob_cache.contains(&(x, y))
         }
     }
 
@@ -284,9 +416,7 @@ impl Battle {
         if !(0.0 <= x && x < world && 0.0 <= y && y < world) {
             return false;
         }
-        if self.nd_version != Some(self.grid.version) || self.nd_bitmap.is_empty() {
-            self.live_no_deploy();
-        }
+        self.ensure_no_deploy_bitmap();
         !self.nd_bitmap[x as usize * self.catalog.world + y as usize]
     }
 
@@ -294,11 +424,13 @@ impl Battle {
         if self.dt_version == Some(self.grid.version) {
             return &self.dt_cache;
         }
-        self.live_no_deploy();
+        self.ensure_no_deploy_bitmap();
         self.dt_cache.clear();
-        for x in 0..self.catalog.world as i32 {
-            for y in 0..self.catalog.world as i32 {
-                if !self.no_deploy_tile(x, y) {
+        let world = self.catalog.world;
+        for x in 0..world {
+            let row = x * world;
+            for y in 0..world {
+                if !self.nd_bitmap[row + y] {
                     self.dt_cache.push((x as f64 + 0.5, y as f64 + 0.5));
                 }
             }
@@ -310,7 +442,7 @@ impl Battle {
     // battle.py:409-424: walls, rather than red-line occupancy, enclose holes.
     pub fn inside_spots(&mut self) -> Vec<(f64, f64)> {
         use std::collections::HashSet;
-        self.live_no_deploy();
+        self.ensure_no_deploy_bitmap();
         let world = self.catalog.world as i32;
         let walls: HashSet<_> = self
             .walls
@@ -472,8 +604,12 @@ impl Battle {
             },
             damage_dealt: 0.0,
             in_pool: true,
+            cache: UnitCache::default(),
         };
+        let mut unit = unit;
+        unit.populate_cache(&self.catalog);
         let reference = unit.reference();
+        let is_aura_source = matches!(unit.name_id, Name::GrandWarden | Name::ApprenticeWarden);
         let pool = match team {
             Team::Atk => &mut self.attackers,
             Team::Def => &mut self.defenders,
@@ -481,8 +617,13 @@ impl Battle {
         let index = pool.len();
         pool.push(unit);
         self.register_unit(reference.id, team, index);
+        if is_aura_source {
+            self.aura_sources.push(reference);
+            self.any_active_aura = true;
+        }
         if team == Team::Atk {
             self.attacker_order.push(reference);
+            self.buckets_dirty = true;
         }
         units::on_spawn(self, reference);
         if team == Team::Atk {
@@ -543,12 +684,7 @@ impl Battle {
             },
         );
         let strength = self.plan.strength();
-        let default_mode = self.plan.attack().map_or("ground", |p| {
-            p.warden_mode
-                .as_deref()
-                .unwrap_or(if p.ground { "ground" } else { "air" })
-        });
-        let default_mode = default_mode.to_owned();
+        let default_mode = self.plan.default_warden_mode().to_owned();
         let warden_air_range = if self.flyer_range == "gamedata" {
             self.catalog.game_ranges.get("Grand Warden|alt").copied()
         } else {
@@ -609,8 +745,7 @@ impl Battle {
         }
         // battle.py:502-518: donated sieges still count for Eagle activation,
         // but carry their own source and do not count for Monolith Arrow.
-        let donated_siege =
-            kind == "siege" && self.plan.attack().is_some_and(|plan| plan.siege_donated);
+        let donated_siege = kind == "siege" && self.plan.siege_donated();
         let source = if donated_siege {
             "donated_siege"
         } else {
@@ -656,6 +791,47 @@ impl Battle {
         self.result()
     }
 
+    /// Run the battle to completion while capturing a compact v1 `ReplayTrace`
+    /// compatible with the offline HTML5 Canvas replay viewer.
+    pub fn run_with_replay(
+        &mut self,
+        attacker_label: &str,
+        base_label: &str,
+    ) -> (BattleResult, crate::replay::ReplayTrace) {
+        self.replay = Some(crate::replay::ReplayRecorder::new(
+            self,
+            attacker_label.to_owned(),
+            base_label.to_owned(),
+        ));
+        let result = self.run();
+        let recorder = self.replay.take().expect("active replay recorder");
+        let trace = recorder.finish(self);
+        (result, trace)
+    }
+
+    /// Run the battle to completion while capturing first-principles `BattleTelemetry`
+    /// (44x44 village trajectory heatmaps, spell-forcing, trap, CC, and hero metrics).
+    pub fn run_with_telemetry(&mut self) -> (BattleResult, crate::telemetry::BattleTelemetry) {
+        self.telemetry = Some(crate::telemetry::TelemetryRecorder::new(self));
+        let result = self.run();
+        let recorder = self.telemetry.take().expect("active telemetry recorder");
+        let telemetry = recorder.finish(self);
+        (result, telemetry)
+    }
+
+    #[inline]
+    pub fn record_replay_event(
+        &mut self,
+        kind: &'static str,
+        x: f64,
+        y: f64,
+        label: impl Into<String>,
+    ) {
+        if let Some(recorder) = &mut self.replay {
+            recorder.push_event(kind, x, y, label.into());
+        }
+    }
+
     pub fn offense_finished(&self) -> bool {
         // battle.py:821-855: Stage has no spell inventory or deferred callbacks.
         if self.attackers_pool().any(|unit| {
@@ -671,7 +847,7 @@ impl Battle {
             || match &self.plan {
                 Plan::Attack(p) => p.has_offensive_pending(self),
                 Plan::Playbook(p) => p.has_offensive_pending(self),
-                Plan::Stage { .. } => self.plan.has_pending(),
+                Plan::Running(_) | Plan::Stage { .. } => self.plan.has_pending(),
             }
         {
             return false;
@@ -685,15 +861,17 @@ impl Battle {
                 }
             }
         }
-        // battle.py:853-858: an offensive quake remains active through its last hit.
+        // battle.py:853-858: an offensive quake or delayed Blimp CC cargo stays active.
         if self.pending.iter().any(|pending| {
-            matches!(
-                pending.actor,
-                Some(EntityRef::Unit(UnitRef {
-                    team: Team::Atk,
-                    ..
-                }))
-            ) || pending.extra.quake.is_some() && pending.team == Team::Def
+            pending.extra.blimp_cc.is_some()
+                || matches!(
+                    pending.actor,
+                    Some(EntityRef::Unit(UnitRef {
+                        team: Team::Atk,
+                        ..
+                    }))
+                )
+                || pending.extra.quake.is_some() && pending.team == Team::Def
         }) {
             return false;
         }
@@ -789,24 +967,24 @@ impl Battle {
             self.deploy(self.deployments[self.next_deploy].clone());
             self.next_deploy += 1;
         }
-        self.rebuild_buckets();
+        self.rebuild_buckets_if_dirty();
         self.plan_on_tick();
         if self.ended {
             return;
         }
-        self.refresh_buckets();
+        self.refresh_buckets_if_dirty();
         self.src_obj = None;
         self.src = Source::Literal("spell");
         self.effect = Tag::Spell;
         spells::tick(self);
-        self.refresh_buckets();
+        self.refresh_buckets_if_dirty();
         self.resolve_pending();
-        self.refresh_buckets();
+        self.refresh_buckets_if_dirty();
         self.src = Source::Literal("trap");
         self.src_obj = None;
         self.effect = Tag::Trap;
         traps::tick(self);
-        self.refresh_buckets();
+        self.refresh_buckets_if_dirty();
         self.castle();
         heroes::guardians_tick(self);
         defense::bell_tick(self);
@@ -828,10 +1006,11 @@ impl Battle {
         }
         actors.clear();
         self.actor_scratch = actors;
-        self.refresh_buckets();
+        self.refresh_buckets_if_dirty();
         self.separate();
-        self.rebuild_buckets();
-        for index in 0..self.buildings.len() {
+        self.rebuild_buckets_if_dirty();
+        let spatial = Arc::clone(&self.spatial);
+        for &index in &spatial.armed_buildings {
             let building = &self.buildings[index];
             if building.alive && building.weapon.is_some() {
                 let id = building.id;
@@ -887,6 +1066,7 @@ impl Battle {
             for unit in &mut self.attackers {
                 if unit.in_pool && !unit.alive && !unit.is_hero && unit.extra.recalled.is_none() {
                     unit.in_pool = false;
+                    self.buckets_dirty = true;
                 }
             }
         }
@@ -900,22 +1080,103 @@ impl Battle {
         if self.record && round_half_even(t * 10.0) as i64 % 5 == 0 {
             self.frames.push(self.snapshot());
         }
+        if self.telemetry.is_some() {
+            let mut recorder = self.telemetry.take().expect("telemetry recorder");
+            recorder.sample_tick(self);
+            self.telemetry = Some(recorder);
+        }
         self.t = round6(t + self.dt);
+        if self.replay.is_some() {
+            let mut recorder = self.replay.take().expect("replay recorder");
+            recorder.sample(self, false);
+            self.replay = Some(recorder);
+        }
     }
 
     fn plan_on_tick(&mut self) {
-        if let Plan::Attack(plan) = &self.plan {
-            let mut running = (**plan).clone();
-            running.on_tick(self);
-            running.cc_released |= self.plan.cc_released();
-            self.plan = Plan::Attack(Box::new(running));
-        } else if let Plan::Playbook(plan) = &self.plan {
-            // Callbacks read the previous plan while on_tick updates its own
-            // copy. SharedVec keeps these lists shared until the first write.
-            let mut running = (**plan).clone();
-            running.on_tick(self);
-            running.attack.cc_released |= self.plan.cc_released();
-            self.plan = Plan::Playbook(Box::new(running));
+        let placeholder = match &mut self.plan {
+            Plan::Attack(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.config),
+                snipe_claimed: std::mem::take(&mut plan.snipe_claimed),
+                cc_released: plan.cc_released,
+            }),
+            Plan::Playbook(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.attack.config),
+                snipe_claimed: std::mem::take(&mut plan.attack.snipe_claimed),
+                cc_released: plan.attack.cc_released,
+            }),
+            Plan::Stage { .. } | Plan::Running(_) => return,
+        };
+        let mut active = std::mem::replace(&mut self.plan, placeholder);
+        match &mut active {
+            Plan::Attack(running) => {
+                running.on_tick(self);
+                if let Plan::Running(done) = &mut self.plan {
+                    running.snipe_claimed = std::mem::take(&mut done.snipe_claimed);
+                    running.cc_released |= done.cc_released;
+                }
+            }
+            Plan::Playbook(running) => {
+                running.on_tick(self);
+                if let Plan::Running(done) = &mut self.plan {
+                    running.attack.snipe_claimed = std::mem::take(&mut done.snipe_claimed);
+                    running.attack.cc_released |= done.cc_released;
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.plan = active;
+    }
+
+    pub(crate) fn populate_runtime_caches(&mut self) {
+        let catalog = Arc::clone(&self.catalog);
+        self.rebuild_initial_no_deploy_bitmap();
+        self.spatial = Arc::new(crate::compiled::StaticSpatialGrid::build(
+            &self.buildings,
+            &self.walls,
+        ));
+        for building in &mut self.buildings {
+            defense::populate_weapon_cache(&catalog, building);
+        }
+        for index in 0..self.builders.len() {
+            let owner_id = self.builders[index].owner;
+            let owner = self.building(owner_id);
+            let speed = catalog.stats.attrs(&owner.name).at("speed_display").f64() / 8.0;
+            let repair_per_hit = catalog
+                .stats
+                .get(
+                    &owner.name,
+                    owner.level.as_ref().expect("Builder's Hut level"),
+                    &["Repair per Hit"],
+                    None,
+                )
+                .expect("Builder's Hut repair per hit");
+            self.builders[index].speed = speed;
+            self.builders[index].repair_per_hit = repair_per_hit;
+        }
+        self.aura_sources.clear();
+        self.has_crown = false;
+        self.any_active_aura = false;
+        for unit in self.attackers.iter_mut().chain(self.defenders.iter_mut()) {
+            unit.populate_cache(&catalog);
+            if let Some(kit) = &mut unit.kit {
+                kit.populate_cache(&catalog);
+                if kit.has_dark_crown {
+                    self.has_crown = true;
+                    self.any_active_aura = true;
+                }
+            }
+            if matches!(unit.name_id, Name::GrandWarden | Name::ApprenticeWarden) {
+                self.aura_sources.push(unit.reference());
+                self.any_active_aura = true;
+            }
+            if unit.aura_bonus != 0.0
+                || unit.aura_dmg != 1.0
+                || !unit.extra.rage_auras.is_empty()
+                || unit.extra.meteor_aura_transfer
+            {
+                self.any_active_aura = true;
+            }
         }
     }
 

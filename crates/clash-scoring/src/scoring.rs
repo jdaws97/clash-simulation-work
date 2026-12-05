@@ -13,6 +13,109 @@ use crate::runner::{Job, JobResult, PreparedInputs, Runner};
 pub const SCOUT: usize = 2;
 pub const MAX_SIDES: usize = 64;
 pub const SKILL_ORDER: [i64; 5] = [1, 3, 2, 0, 4];
+pub const BATTLE_TIME_LIMIT_S: f64 = 180.0;
+const Z_95: f64 = 1.959_963_984_540_054;
+
+/// Explicit attacker skill tiers replacing legacy HP/DPS stat-fudging.
+/// Every tier uses exact `1.0` game stats (`stat_multiplier == 1.0`); skill
+/// differences are modeled exclusively through scouting depth and execution
+/// parameters (`reaction_delay_s`, `spell_aim_jitter_tiles`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SkillTier {
+    Casual,
+    #[default]
+    Legends,
+    WarPro,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExecutionProfile {
+    pub tier: SkillTier,
+    /// Strictly `1.0` across all v2 tiers (zero HP/DPS stat-fudging).
+    pub stat_multiplier: f64,
+    pub scout_sides: usize,
+    pub hidden_samples: usize,
+    pub reaction_delay_s: f64,
+    pub spell_aim_jitter_tiles: f64,
+    pub full_scout: bool,
+}
+
+impl SkillTier {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "casual" => Ok(Self::Casual),
+            "legends" | "legend" => Ok(Self::Legends),
+            "war-pro" | "warpro" | "war_pro" | "pro" => Ok(Self::WarPro),
+            _ => Err("skill_tier must be casual, legends, or war-pro".to_owned()),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Casual => "casual",
+            Self::Legends => "legends",
+            Self::WarPro => "war-pro",
+        }
+    }
+
+    pub const fn stat_multiplier(self) -> f64 {
+        1.0
+    }
+
+    pub const fn profile(self) -> ExecutionProfile {
+        match self {
+            Self::Casual => ExecutionProfile {
+                tier: self,
+                stat_multiplier: 1.0,
+                scout_sides: 4,
+                hidden_samples: 1,
+                reaction_delay_s: 1.4,
+                spell_aim_jitter_tiles: 1.2,
+                full_scout: false,
+            },
+            Self::Legends => ExecutionProfile {
+                tier: self,
+                stat_multiplier: 1.0,
+                scout_sides: 8,
+                hidden_samples: 3,
+                reaction_delay_s: 0.6,
+                spell_aim_jitter_tiles: 0.5,
+                full_scout: true,
+            },
+            Self::WarPro => ExecutionProfile {
+                tier: self,
+                stat_multiplier: 1.0,
+                scout_sides: 12,
+                hidden_samples: 5,
+                reaction_delay_s: 0.25,
+                spell_aim_jitter_tiles: 0.15,
+                full_scout: true,
+            },
+        }
+    }
+}
+
+impl ExecutionProfile {
+    pub fn to_json(&self) -> Json {
+        object(vec![
+            ("skill_tier", Json::Str(self.tier.name().to_owned())),
+            ("stat_multiplier", Json::Num(self.stat_multiplier)),
+            ("scout_sides", Json::Num(self.scout_sides as f64)),
+            ("hidden_samples", Json::Num(self.hidden_samples as f64)),
+            ("reaction_delay_s", Json::Num(self.reaction_delay_s)),
+            (
+                "spell_aim_jitter_tiles",
+                Json::Num(self.spell_aim_jitter_tiles),
+            ),
+            ("full_scout", Json::Bool(self.full_scout)),
+        ])
+    }
+}
+
+/// Raw unscaled unit strength for v2 scoring modes (zero HP/DPS stat-fudging).
+pub const fn v2_strength() -> f64 {
+    1.0
+}
 
 pub(crate) fn sum(values: impl IntoIterator<Item = f64>) -> f64 {
     let mut total = 0.0;
@@ -313,15 +416,15 @@ impl Strength {
 // meta_armies.py:282-298,315-343: explicit archetype mappings precede troops.
 pub fn playbook_family(archetype: &str) -> Option<&'static str> {
     match archetype {
-        "root-rider" | "user-rr" => Some("root-rider"),
-        "mass-thrower" => Some("thrower"),
-        "mass-dragons" => Some("dragon"),
-        "e-drag-spam" => Some("electro-dragon"),
+        "root-rider" | "user-rr" | "rc-charge-root-rider" => Some("root-rider"),
+        "mass-thrower" | "thrower-smash" => Some("thrower"),
+        "mass-dragons" | "clone-blimp-hydra" | "zap-totem-dragons" => Some("dragon"),
+        "e-drag-spam" | "electro-dragon" => Some("electro-dragon"),
         "super-bowler-smash" => Some("super-bowler"),
-        "mass-super-yeti" => Some("yeti"),
-        "mass-meteor-golem" => Some("meteor-golem"),
+        "mass-super-yeti" | "super-yeti-smash" => Some("yeti"),
+        "mass-meteor-golem" | "meteor-golem-smash" => Some("meteor-golem"),
         "user-air" => Some("super-minion-air"),
-        "user-fireball-warden" => Some("fireball-warden"),
+        "user-fireball-warden" | "fireball-warden" => Some("fireball-warden"),
         "user-druid-ruin" => Some("druid-ruin-witch"),
         "mass-dragon-rider" => Some("dragon-rider"),
         "mass-super-dragon" => Some("super-dragon"),
@@ -858,6 +961,18 @@ pub struct MetaOptions {
     pub angle_offset: f64,
     pub budget: Option<f64>,
     pub playbooks: bool,
+    /// Defender Town Hall used for same-TH War mode matching (TH16..=18).
+    /// When `None`, legacy War callers default to TH16 for backwards
+    /// compatibility; prefer passing `Some(layout_th)` or calling
+    /// `meta_th_mix_for_defender`.
+    pub defender_th: Option<i64>,
+    /// Optional v2 attacker skill tier. When `Some`, replaces legacy 5-bin
+    /// `exp(0.15*Z)` HP/DPS stat-fudging with raw `1.0` game stats and
+    /// profile-driven scouting depth.
+    pub skill_tier: Option<SkillTier>,
+    /// When `true`, scenarios use full-base visible scouting across all
+    /// candidate sides instead of legacy `SCOUT=2` random pairs.
+    pub full_scout: bool,
 }
 
 impl Default for MetaOptions {
@@ -873,6 +988,9 @@ impl Default for MetaOptions {
             angle_offset: 0.0,
             budget: None,
             playbooks: std::env::var("BASELAB_PLAYBOOKS").as_deref() == Ok("1"),
+            defender_th: None,
+            skill_tier: None,
+            full_scout: false,
         }
     }
 }
@@ -905,6 +1023,15 @@ impl MetaOptions {
         if let Some(on) = value.get("playbooks") {
             out.playbooks = on.bool();
         }
+        if let Some(th) = value.get("defender_th").filter(|v| !v.is_null()) {
+            out.defender_th = Some(th.i64());
+        }
+        if let Some(tier) = string(value, "skill_tier") {
+            out.skill_tier = Some(SkillTier::parse(&tier)?);
+        }
+        if let Some(full) = value.get("full_scout").filter(|v| !v.is_null()) {
+            out.full_scout = full.bool();
+        }
         Ok(out)
     }
 }
@@ -917,7 +1044,11 @@ pub fn meta_th_mix(
     let (mix, source) = if let Some(mix) = &options.th_mix {
         (mix.clone(), "th_mix argument")
     } else if options.mode != "ranked" {
-        (vec![(16, 1.0)], "same-TH war")
+        let th = options.defender_th.unwrap_or(16);
+        if !(16..=18).contains(&th) {
+            return Err(format!("war mode defender_th must be in 16..=18, got {th}"));
+        }
+        (vec![(th, 1.0)], "same-TH war")
     } else if let Some(text) = &options.th_mix_env {
         let mut mix = Vec::new();
         let error = "BASELAB_TH_MIX must look like '16:0.3,17:0.7'";
@@ -962,6 +1093,19 @@ pub fn meta_th_mix(
     Ok((normalized, source.to_owned()))
 }
 
+/// Resolve Town Hall mix with automatic defender-TH matching in War mode.
+pub fn meta_th_mix_for_defender(
+    options: &MetaOptions,
+    observed: &Observations,
+    defender_th: i64,
+) -> Result<(Vec<(i64, f64)>, String), String> {
+    let mut resolved = options.clone();
+    if resolved.defender_th.is_none() {
+        resolved.defender_th = Some(defender_th);
+    }
+    meta_th_mix(&resolved, observed)
+}
+
 #[derive(Clone, Debug)]
 pub struct MetaScenarios {
     pub scenarios: Vec<Scenario>,
@@ -976,6 +1120,7 @@ pub fn meta_scenarios(data: &ScoringData, options: &MetaOptions) -> Result<MetaS
     if options.seeds.is_empty() && options.budget.is_some() {
         return Err("division by zero".to_owned());
     }
+    let profile = options.skill_tier.map(SkillTier::profile);
     let mut scenarios = Vec::new();
     let mut build_shares = Vec::new();
     for (th, tw) in &th_mix {
@@ -1037,6 +1182,8 @@ pub fn meta_scenarios(data: &ScoringData, options: &MetaOptions) -> Result<MetaS
             };
             let offset =
                 0.31 * *th as f64 + 0.07 * army.chars().count() as f64 + options.angle_offset;
+            let tactic = profile.map_or(Json::Null, |p| p.to_json());
+            let full_scout = options.full_scout || profile.is_some_and(|p| p.full_scout);
             for (k, angle) in angles(sides, offset).into_iter().enumerate() {
                 for seed in &options.seeds {
                     for charge in &techniques {
@@ -1049,21 +1196,190 @@ pub fn meta_scenarios(data: &ScoringData, options: &MetaOptions) -> Result<MetaS
                                 / (sides * options.seeds.len() * techniques.len()) as f64,
                             modifier: options.modifier.clone(),
                             group: *seed,
-                            tactic: Json::Null,
+                            tactic: tactic.clone(),
                             charge: charge.clone(),
-                            full_scout: false,
+                            full_scout,
                         });
                     }
                 }
             }
         }
     }
+    let scenarios = if profile.is_some() {
+        // Explicit v2 SkillTier mode uses raw 1.0 unit stats (zero HP/DPS
+        // stat-fudging) and does not expand into 5 synthetic strength bins.
+        scenarios
+    } else {
+        assign_skill(&scenarios)
+    };
     Ok(MetaScenarios {
-        scenarios: assign_skill(&scenarios),
+        scenarios,
         th_mix,
         source,
         build_shares,
     })
+}
+
+/// Generate v2 meta scenarios using `clash_plans::meta_v2` with automatic
+/// defender-TH matching in War mode, full-base visible scouting (for Legends
+/// and WarPro tiers), and raw `1.0` game stats (zero HP/DPS stat-fudging).
+pub fn meta_v2_scenarios(
+    defender_th: i64,
+    mode: &str,
+    skill_tier: SkillTier,
+    seeds: &[i64],
+    modifier: Option<String>,
+    th_mix: Option<Vec<(i64, f64)>>,
+) -> Result<MetaScenarios, String> {
+    if !(16..=18).contains(&defender_th) {
+        return Err(format!(
+            "meta_v2_scenarios supports defender TH16..=18, got {defender_th}"
+        ));
+    }
+    if seeds.is_empty() {
+        return Err("meta_v2_scenarios requires at least one seed".to_owned());
+    }
+    let profile = skill_tier.profile();
+    let pool_mode = clash_plans::meta_v2::MetaPoolMode::from_mode(mode);
+    let (raw_mix, source) = if let Some(mix) = th_mix {
+        (mix, "th_mix argument")
+    } else if mode != "ranked" && mode != "ranked-th" {
+        (vec![(defender_th, 1.0)], "same-TH war")
+    } else {
+        match defender_th {
+            16 => (vec![(16, 0.55), (17, 0.45)], "ranked TH16 v2 default"),
+            17 => (vec![(17, 0.60), (18, 0.40)], "ranked TH17 v2 default"),
+            _ => (vec![(18, 1.0)], "ranked TH18 v2 default"),
+        }
+    };
+    if raw_mix.is_empty() || raw_mix.iter().any(|(_, w)| !w.is_finite() || *w < 0.0) {
+        return Err("th_mix needs finite nonnegative weights".to_owned());
+    }
+    let total = sum(raw_mix.iter().map(|(_, w)| *w));
+    if !total.is_finite() || total <= 0.0 {
+        return Err("th_mix must have a finite positive total weight".to_owned());
+    }
+    let th_mix: Vec<(i64, f64)> = raw_mix
+        .into_iter()
+        .filter(|(_, w)| *w > 0.0)
+        .map(|(th, w)| (th, w / total))
+        .collect();
+
+    let sides = profile.scout_sides;
+    let tactic = profile.to_json();
+    let mut scenarios = Vec::new();
+    let mut build_shares = Vec::new();
+    for &(th, tw) in &th_mix {
+        let weighted = clash_plans::meta_v2::weighted_builds(th, pool_mode);
+        if weighted.is_empty() {
+            return Err(format!("no meta_v2 builds for attacker TH{th}"));
+        }
+        let mut shares = Vec::new();
+        for (spec, weight) in &weighted {
+            put(&mut shares, spec.id(), *weight);
+        }
+        build_shares.push((th, shares));
+        for (spec, weight) in weighted {
+            let army = spec.army_key();
+            let offset = 0.31 * th as f64 + 0.07 * army.chars().count() as f64;
+            let charge = spec.charge_hero.map(|hero| {
+                let healers = if hero == "Archer Queen" { 5 } else { 0 };
+                (hero.to_owned(), healers)
+            });
+            for (k, angle) in angles(sides, offset).into_iter().enumerate() {
+                for &seed in seeds {
+                    scenarios.push(Scenario {
+                        army: army.clone(),
+                        town_hall: th,
+                        angle,
+                        seed: seed * sides as i64 + k as i64,
+                        weight: tw * weight / (sides * seeds.len()) as f64,
+                        modifier: modifier.clone(),
+                        group: seed,
+                        tactic: tactic.clone(),
+                        charge: charge.clone(),
+                        full_scout: profile.full_scout,
+                    });
+                }
+            }
+        }
+    }
+    Ok(MetaScenarios {
+        scenarios,
+        th_mix,
+        source: source.to_owned(),
+        build_shares,
+    })
+}
+
+/// Compile a `meta_v2` scenario into a legal prepared plan with raw `1.0`
+/// strength (zero HP/DPS stat-fudging), wiring `scenario.charge` onto
+/// non-playbook `AttackPlan`s (e.g., Queen Charge LaLo / Hybrid).
+pub fn prepare_meta_v2_plan(
+    compiler: &clash_plans::compile::Compiler,
+    scenario: &Scenario,
+) -> Result<Json, String> {
+    let spec = clash_plans::meta_v2::by_id(&scenario.army)
+        .ok_or_else(|| format!("unknown meta_v2 army {}", scenario.army))?;
+    let build = spec.to_build_json();
+    let mut plan =
+        compiler.plan_for_build(&build, scenario.angle, scenario.seed, &Default::default())?;
+    crate::armies::put(&mut plan, "strength", Json::Num(v2_strength()));
+    if plan.get("$type").and_then(Json::opt_str) == Some("AttackPlan") {
+        if let Some((charge_hero, requested_healers)) = &scenario.charge {
+            let funnel: Vec<Json> = crate::armies::list(&plan, "funnel_heroes")
+                .iter()
+                .filter(|entry| entry.arr()[0].opt_str() != Some(charge_hero.as_str()))
+                .cloned()
+                .collect();
+            let push: Vec<Json> = crate::armies::list(&plan, "push_heroes")
+                .iter()
+                .filter(|entry| entry.opt_str() != Some(charge_hero.as_str()))
+                .cloned()
+                .collect();
+            let removed = funnel.len() < crate::armies::list(&plan, "funnel_heroes").len()
+                || push.len() < crate::armies::list(&plan, "push_heroes").len();
+            if removed {
+                crate::armies::put(&mut plan, "funnel_heroes", Json::Arr(funnel));
+                crate::armies::put(&mut plan, "push_heroes", Json::Arr(push));
+                crate::armies::put(&mut plan, "charge_hero", Json::Str(charge_hero.clone()));
+                let mut assigned_healers = 0_i64;
+                if *requested_healers > 0 {
+                    let mut need = *requested_healers;
+                    let mut new_support = Vec::new();
+                    for wave in crate::armies::list(&plan, "support") {
+                        let mut wave_copy = wave.clone();
+                        let mut kept_units = Vec::new();
+                        for entry in crate::armies::list(wave, "units") {
+                            let name = entry.arr()[0].str();
+                            let count = entry.arr()[1].i64();
+                            if name == "Healer" && need > 0 {
+                                let take = count.min(need);
+                                assigned_healers += take;
+                                need -= take;
+                                if count > take {
+                                    kept_units.push(Json::Arr(vec![
+                                        Json::Str("Healer".to_owned()),
+                                        Json::Num((count - take) as f64),
+                                    ]));
+                                }
+                            } else {
+                                kept_units.push(entry.clone());
+                            }
+                        }
+                        if !kept_units.is_empty() {
+                            crate::armies::put(&mut wave_copy, "units", Json::Arr(kept_units));
+                            new_support.push(wave_copy);
+                        }
+                    }
+                    crate::armies::put(&mut plan, "support", Json::Arr(new_support));
+                }
+                crate::armies::put(&mut plan, "_charge_n", Json::Num(assigned_healers as f64));
+            }
+        }
+    }
+    compiler.require_legal(&mut plan)?;
+    Ok(plan)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1385,6 +1701,352 @@ pub fn objective(ev: &Evaluation, mode: &str, holes: usize, per_tile: Option<f64
     }
 }
 
+/// 95% confidence interval for an evaluation metric.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConfidenceInterval {
+    pub low: f64,
+    pub high: f64,
+}
+
+impl ConfidenceInterval {
+    pub fn to_json(&self) -> Json {
+        object(vec![
+            ("low", Json::Num(self.low)),
+            ("high", Json::Num(self.high)),
+        ])
+    }
+}
+
+/// Extended Clash Lab v2 evaluation summary adding timefail rate, worst-10%
+/// tail risk (`p10_trophies` and `cvar10_trophies`), worst-archetype 3-star
+/// vulnerability, and 95% confidence intervals while preserving `Evaluation`
+/// unchanged for backwards compatibility.
+#[derive(Clone, Debug)]
+pub struct EvaluationV2 {
+    pub base: Evaluation,
+    pub timefail_rate: f64,
+    pub p10_trophies: f64,
+    pub cvar10_trophies: f64,
+    pub worst_archetype: Option<String>,
+    pub worst_archetype_rate: f64,
+    pub trophy_ci95: ConfidenceInterval,
+    pub three_star_ci95: ConfidenceInterval,
+    pub destruction_ci95: ConfidenceInterval,
+    pub effective_samples: f64,
+    pub skill_tier: SkillTier,
+}
+
+impl EvaluationV2 {
+    pub fn to_json(&self) -> Json {
+        object(vec![
+            ("base", self.base.to_json()),
+            ("ranked_trophies", Json::Num(self.base.ranked_trophies)),
+            ("three_star_rate", Json::Num(self.base.three_star_rate)),
+            ("avg_stars", Json::Num(self.base.avg_stars)),
+            ("avg_destruction", Json::Num(self.base.avg_destruction)),
+            ("th_kill_rate", Json::Num(self.base.th_kill_rate)),
+            ("timefail_rate", Json::Num(self.timefail_rate)),
+            ("p10_trophies", Json::Num(self.p10_trophies)),
+            ("cvar10_trophies", Json::Num(self.cvar10_trophies)),
+            (
+                "worst_archetype",
+                self.worst_archetype.clone().map_or(Json::Null, Json::Str),
+            ),
+            ("worst_archetype_rate", Json::Num(self.worst_archetype_rate)),
+            ("trophy_ci95", self.trophy_ci95.to_json()),
+            ("three_star_ci95", self.three_star_ci95.to_json()),
+            ("destruction_ci95", self.destruction_ci95.to_json()),
+            ("effective_samples", Json::Num(self.effective_samples)),
+            ("skill_tier", Json::Str(self.skill_tier.name().to_owned())),
+        ])
+    }
+}
+
+fn continuous_ci95(samples: &[(f64, f64)], mean: f64, lo: f64, hi: f64) -> ConfidenceInterval {
+    if samples.is_empty() {
+        return ConfidenceInterval { low: lo, high: lo };
+    }
+    let w2: f64 = samples.iter().map(|&(_, w)| w * w).sum();
+    if w2 <= 0.0 || w2 >= 1.0 - 1e-12 {
+        let clamped = mean.clamp(lo, hi);
+        return ConfidenceInterval {
+            low: clamped,
+            high: clamped,
+        };
+    }
+    let n_eff = 1.0 / w2;
+    let var = sum(samples.iter().map(|&(x, w)| w * (x - mean) * (x - mean))) / (1.0 - w2);
+    let se = (var.max(0.0) / n_eff).sqrt();
+    let half = Z_95 * se;
+    ConfidenceInterval {
+        low: (mean - half).clamp(lo, hi),
+        high: (mean + half).clamp(lo, hi),
+    }
+}
+
+fn wilson_ci95(rate: f64, n_eff: f64) -> ConfidenceInterval {
+    if n_eff <= 0.0 {
+        return ConfidenceInterval {
+            low: 0.0,
+            high: 1.0,
+        };
+    }
+    let p = rate.clamp(0.0, 1.0);
+    let z2 = Z_95 * Z_95;
+    let denom = 1.0 + z2 / n_eff;
+    let center = (p + z2 / (2.0 * n_eff)) / denom;
+    let margin = (Z_95 / denom) * ((p * (1.0 - p) / n_eff) + z2 / (4.0 * n_eff * n_eff)).sqrt();
+    ConfidenceInterval {
+        low: (center - margin).clamp(0.0, 1.0),
+        high: (center + margin).clamp(0.0, 1.0),
+    }
+}
+
+fn weighted_p10_and_cvar10(values: &[(f64, f64)]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let alpha = 0.10;
+    let mut cumulative = 0.0;
+    let mut p10 = sorted.last().unwrap().0;
+    for &(val, w) in &sorted {
+        cumulative += w;
+        if cumulative >= alpha - 1e-12 {
+            p10 = val;
+            break;
+        }
+    }
+    let mut remaining = alpha;
+    let mut weighted_tail = 0.0;
+    let mut consumed = 0.0;
+    for &(val, w) in &sorted {
+        if remaining <= 1e-12 {
+            break;
+        }
+        let take = w.min(remaining);
+        weighted_tail += take * val;
+        consumed += take;
+        remaining -= take;
+    }
+    let cvar10 = if consumed > 0.0 {
+        weighted_tail / consumed
+    } else {
+        p10
+    };
+    (p10, cvar10)
+}
+
+fn summarise_selected_v2(
+    scenarios: &[Scenario],
+    results: &[Outcome],
+    rows: Vec<Selection>,
+    skill_tier: SkillTier,
+) -> Result<EvaluationV2, String> {
+    // Aggregate duplicate Selection rows per unique scenario index (e.g.
+    // C(n, k) SubsetPairs picking the same winning side repeatedly) so
+    // Kish effective_samples and 95% CIs are never artificially inflated.
+    let mut aggregated: Vec<Selection> = Vec::new();
+    for row in rows {
+        if let Some(existing) = aggregated.iter_mut().find(|s| s.scenario == row.scenario) {
+            existing.weight += row.weight;
+        } else {
+            aggregated.push(row);
+        }
+    }
+    let total = sum(aggregated.iter().map(|row| row.weight));
+    if !aggregated.is_empty() && total == 0.0 {
+        return Err("summary weights sum to zero".to_owned());
+    }
+    let mut ev = Evaluation {
+        ranked_trophies: 0.0,
+        three_star_rate: 0.0,
+        avg_stars: 0.0,
+        avg_destruction: 0.0,
+        th_kill_rate: 0.0,
+        per_army: Vec::new(),
+        worst_side: Vec::new(),
+    };
+    let mut armies: Vec<(String, ArmyTotals)> = Vec::new();
+    let mut timefail_rate = 0.0;
+    let mut trophy_samples = Vec::with_capacity(aggregated.len());
+    let mut destruction_samples = Vec::with_capacity(aggregated.len());
+    let mut w2_sum = 0.0;
+
+    for row in aggregated {
+        let sc = &scenarios[row.scenario];
+        let r = &results[row.scenario];
+        let weight = row.weight / total;
+        let trophies = defender_trophies(r.stars, r.destruction) as f64;
+        let three = f64::from(u8::from(r.stars >= 3));
+        let timefail = f64::from(u8::from(r.stars < 3 && r.time >= BATTLE_TIME_LIMIT_S - 0.5));
+        ev.ranked_trophies += weight * trophies;
+        ev.three_star_rate += weight * three;
+        ev.avg_stars += weight * r.stars as f64;
+        ev.avg_destruction += weight * r.destruction;
+        ev.th_kill_rate += weight * f64::from(u8::from(r.th_destroyed));
+        timefail_rate += weight * timefail;
+        trophy_samples.push((trophies, weight));
+        destruction_samples.push((r.destruction, weight));
+        w2_sum += weight * weight;
+
+        let key = format!("{}@TH{}", sc.army, sc.town_hall);
+        if !armies.iter().any(|(name, _)| name == &key) {
+            armies.push((key.clone(), ArmyTotals::default()));
+        }
+        let values = &mut armies.iter_mut().find(|(name, _)| name == &key).unwrap().1;
+        values.weight += row.weight;
+        values.stars += row.weight * r.stars as f64;
+        values.pct += row.weight * r.destruction;
+        values.three += row.weight * three;
+        values.troph += row.weight * trophies;
+        let current = ev.worst_side.iter().find(|(name, _)| name == &key);
+        if current
+            .is_none_or(|(_, (s, p, _))| r.stars > *s || (r.stars == *s && r.destruction > *p))
+        {
+            put(
+                &mut ev.worst_side,
+                key,
+                (r.stars, r.destruction, round_decimal(sc.angle, 2)),
+            );
+        }
+    }
+
+    let mut worst_archetype: Option<String> = None;
+    let mut worst_tuple: Option<(f64, f64, f64)> = None;
+    for (key, values) in armies {
+        if values.weight == 0.0 {
+            return Err(format!("summary army {key} has zero weight"));
+        }
+        let three_raw = values.three / values.weight;
+        let stars_raw = values.stars / values.weight;
+        let pct_raw = values.pct / values.weight;
+        let candidate = (three_raw, stars_raw, pct_raw);
+        if worst_tuple.is_none_or(|best| candidate > best) {
+            worst_tuple = Some(candidate);
+            worst_archetype = Some(key.clone());
+        }
+        let averages = ArmySummary {
+            stars: round_decimal(stars_raw, 3),
+            pct: round_decimal(pct_raw, 3),
+            three: round_decimal(three_raw, 3),
+            troph: round_decimal(values.troph / values.weight, 3),
+        };
+        ev.per_army.push((key, averages));
+    }
+
+    let effective_samples = if w2_sum > 0.0 { 1.0 / w2_sum } else { 0.0 };
+    let (p10_trophies, cvar10_trophies) = weighted_p10_and_cvar10(&trophy_samples);
+    let trophy_ci95 = continuous_ci95(&trophy_samples, ev.ranked_trophies, 0.0, 40.0);
+    let three_star_ci95 = wilson_ci95(ev.three_star_rate, effective_samples);
+    let destruction_ci95 = continuous_ci95(&destruction_samples, ev.avg_destruction, 0.0, 100.0);
+    let worst_archetype_rate = worst_tuple.map_or(0.0, |(three, _, _)| three);
+
+    Ok(EvaluationV2 {
+        base: ev,
+        timefail_rate,
+        p10_trophies,
+        cvar10_trophies,
+        worst_archetype,
+        worst_archetype_rate,
+        trophy_ci95,
+        three_star_ci95,
+        destruction_ci95,
+        effective_samples,
+        skill_tier,
+    })
+}
+
+/// Summarise battles with extended v2 risk, timefail, worst-archetype, and 95%
+/// confidence-interval metrics.
+pub fn summarise_v2(
+    scenarios: &[Scenario],
+    results: &[Outcome],
+    scout: Option<usize>,
+    skill_tier: SkillTier,
+) -> Result<EvaluationV2, String> {
+    let rows = scouted(scenarios, results, scout);
+    summarise_selected_v2(scenarios, results, rows, skill_tier)
+}
+
+/// Summarise already-committed `ScoutRun` scenarios/outcomes without re-running
+/// oracle side selection (preserves strict visible-only scouting).
+pub fn summarise_preselected_v2(
+    scenarios: &[Scenario],
+    results: &[Outcome],
+    skill_tier: SkillTier,
+) -> Result<EvaluationV2, String> {
+    let count = scenarios.len().min(results.len());
+    let rows = (0..count)
+        .map(|scenario| Selection {
+            scenario,
+            weight: scenarios[scenario].weight,
+        })
+        .collect();
+    summarise_selected_v2(scenarios, results, rows, skill_tier)
+}
+
+/// Risk-aware v2 base-defense objective combining expected performance with
+/// CVaR10 tail resilience and a worst-archetype anti-exploit penalty.
+pub fn objective_v2(ev: &EvaluationV2, mode: &str, holes: usize, per_tile: Option<f64>) -> f64 {
+    let base = objective(&ev.base, mode, holes, per_tile);
+    if mode == "ranked" || mode == "ranked-th" {
+        base + 0.15 * ev.cvar10_trophies - 5.0 * ev.worst_archetype_rate
+    } else {
+        base - 15.0 * ev.worst_archetype_rate + 0.10 * ev.cvar10_trophies
+    }
+}
+
+/// Expected CWL stars saved relative to a 3-star concede (`3.0 - avg_stars`).
+/// Each 2-star hold saves 1.0★, each 1-star upset saves 2.0★, and each 0-star saves 3.0★.
+#[inline]
+pub fn cwl_stars_saved(avg_stars: f64) -> f64 {
+    (3.0 - avg_stars).clamp(0.0, 3.0)
+}
+
+/// Pure CWL Star-Value defensive score (independent of Legends trophies).
+/// Rewards 3-star holds, expected stars saved (`3 - avg_stars`), <=1-star upsets,
+/// Town Hall survival, and 180s timefails while penalizing raw destruction conceded.
+pub fn cwl_star_value_score(
+    three_star_rate: f64,
+    avg_stars: f64,
+    one_star_or_less_rate: f64,
+    th_survival_rate: f64,
+    timefail_rate: f64,
+    avg_destruction: f64,
+) -> f64 {
+    let hold_rate = (1.0 - three_star_rate).clamp(0.0, 1.0);
+    let stars_saved = cwl_stars_saved(avg_stars);
+    let one_star = one_star_or_less_rate.clamp(0.0, 1.0);
+    let th_surv = th_survival_rate.clamp(0.0, 1.0);
+    let timefail = timefail_rate.clamp(0.0, 1.0);
+    let destr = avg_destruction.clamp(0.0, 100.0);
+    120.0 * hold_rate + 60.0 * stars_saved + 35.0 * one_star + 20.0 * th_surv + 25.0 * timefail
+        - 0.15 * destr
+}
+
+/// CWL Star-Value objective over an `EvaluationV2` summary plus `one_star_or_less_rate`
+/// and interior deploy-hole count, preserving `objective` / `objective_v2` unchanged.
+pub fn objective_cwl_v2(
+    ev: &EvaluationV2,
+    one_star_or_less_rate: f64,
+    holes: usize,
+    per_tile: Option<f64>,
+) -> f64 {
+    let th_survival_rate = (1.0 - ev.base.th_kill_rate).clamp(0.0, 1.0);
+    let base = cwl_star_value_score(
+        ev.base.three_star_rate,
+        ev.base.avg_stars,
+        one_star_or_less_rate,
+        th_survival_rate,
+        ev.timefail_rate,
+        ev.base.avg_destruction,
+    );
+    let hole_pen = holes as f64 * per_tile.unwrap_or(0.8);
+    base - 30.0 * ev.worst_archetype_rate.clamp(0.0, 1.0) - hole_pen
+}
+
 /// M2 implements this trait with native plan construction. A plan must already
 /// include tactics, charges and strength * skill, as rust_bridge.py:129-149.
 pub trait PlanProvider {
@@ -1412,9 +2074,19 @@ impl PlanProvider for PreparedPlans {
             .plans
             .get(*plan)
             .ok_or("prepared plan index out of range")?;
-        let expected = strength * skill(scenario.seed);
+        let is_v2_profile = scenario.tactic.get("skill_tier").is_some()
+            || scenario.tactic.get("stat_multiplier") == Some(&Json::Num(v2_strength()));
+        let expected = if is_v2_profile {
+            v2_strength()
+        } else {
+            strength * skill(scenario.seed)
+        };
         if plan.at("strength").f64().to_bits() != expected.to_bits() {
-            return Err("prepared plan strength differs from calibration * skill".to_owned());
+            return Err(if is_v2_profile {
+                "prepared v2 plan strength must equal 1.0".to_owned()
+            } else {
+                "prepared plan strength differs from calibration * skill".to_owned()
+            });
         }
         Ok(plan.clone())
     }
@@ -1485,5 +2157,51 @@ impl Scorer {
             .chunks(self.scenarios.len())
             .map(|rows| rows.iter().copied().map(Outcome::from).collect())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod cwl_scoring_tests {
+    use super::*;
+
+    #[test]
+    fn cwl_star_value_ranks_1star_upset_above_2star_hold_above_3star_concede() {
+        let one_star = cwl_star_value_score(0.0, 1.0, 1.0, 1.0, 0.5, 68.0);
+        let two_star = cwl_star_value_score(0.0, 2.0, 0.0, 0.0, 0.4, 84.0);
+        let three_star = cwl_star_value_score(1.0, 3.0, 0.0, 0.0, 0.0, 100.0);
+        assert!(one_star > two_star);
+        assert!(two_star > three_star);
+        assert!((cwl_stars_saved(1.75) - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn objective_cwl_v2_penalizes_worst_breaker_and_holes() {
+        let mut ev = EvaluationV2 {
+            base: Evaluation {
+                ranked_trophies: 14.0,
+                three_star_rate: 0.25,
+                avg_stars: 2.1,
+                avg_destruction: 86.0,
+                th_kill_rate: 0.85,
+                per_army: Vec::new(),
+                worst_side: Vec::new(),
+            },
+            timefail_rate: 0.30,
+            p10_trophies: 0.0,
+            cvar10_trophies: 0.0,
+            worst_archetype: Some("thrower-ruin-smash-18-1".to_owned()),
+            worst_archetype_rate: 0.50,
+            trophy_ci95: ConfidenceInterval::default(),
+            three_star_ci95: ConfidenceInterval::default(),
+            destruction_ci95: ConfidenceInterval::default(),
+            effective_samples: 12.0,
+            skill_tier: SkillTier::WarPro,
+        };
+        let clean = objective_cwl_v2(&ev, 0.15, 0, None);
+        let with_holes = objective_cwl_v2(&ev, 0.15, 3, None);
+        assert!(clean > with_holes);
+        ev.worst_archetype_rate = 1.0;
+        let weak_tail = objective_cwl_v2(&ev, 0.15, 0, None);
+        assert!(clean > weak_tail);
     }
 }

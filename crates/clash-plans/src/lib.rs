@@ -4,7 +4,8 @@
 
 pub mod armies;
 pub mod compile;
-pub mod moves;
+pub mod meta_v2;
+pub mod tactical;
 pub use clash_engine::*;
 #[cfg(test)]
 mod test_support;

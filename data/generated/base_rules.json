@@ -2,7 +2,7 @@
   "schema_version": 1.0,
   "preset": "fully-merged-th16-18; model compatibility, not account ownership",
   "patch": "local v18.200.9 / crafting phase 4",
-  "catalog_identity": "fnv128:8afb7618a8db19895a5a14b7b3c82dac",
+  "catalog_identity": "fnv128:8b56cba0a98c4792ef21805a2f3abfe9",
   "source_identity": "fnv128:bdcd3ce777b16d1ed0b946bd595e2602",
   "village": 44.0,
   "margin": 3.0,

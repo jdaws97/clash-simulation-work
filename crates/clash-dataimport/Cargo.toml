@@ -9,4 +9,3 @@ workspace = true
 
 [dependencies]
 clash-data.workspace = true
-clash-layout.workspace = true

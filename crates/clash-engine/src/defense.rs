@@ -7,9 +7,10 @@ use crate::catalog::game_required_int;
 use crate::combat::SplashUnitsOptions;
 use crate::geom::{dist, py_hypot};
 use crate::labels::{Name, Tag};
+use crate::source::Source;
 use crate::state::{
-    Battle, BuildingId, EntityRef, Field, Pending, PoisonConfig, Team, Unit, UnitRef, Weapon,
-    WeaponTrigger,
+    Battle, Building, BuildingId, EntityRef, Field, Pending, PoisonConfig, Team, Unit, UnitRef,
+    Weapon, WeaponCache, WeaponTrigger,
 };
 use crate::stats::Level;
 use crate::{effects, geom, spells, units};
@@ -161,6 +162,14 @@ pub fn eagle_pick(battle: &Battle, owner: BuildingId, pool: &[UnitRef]) -> UnitR
 }
 
 fn tesla_target_priority(battle: &Battle, pref: &Tag, target: EntityRef) -> i32 {
+    if let EntityRef::Unit(uid) = target {
+        if matches!(pref, Tag::Defense | Tag::AirDefense)
+            && Battle::is_defending_warden_statue(battle.unit(uid))
+        {
+            return 1;
+        }
+        return 0;
+    }
     let EntityRef::Building(owner) = target else {
         return 0;
     };
@@ -199,15 +208,22 @@ fn tesla_keeps_target(battle: &mut Battle, reference: UnitRef) -> bool {
         if !battle.unit(target).targetable(battle) || battle.t < unit.extra.angry_until {
             return false;
         }
+        if Battle::is_defending_warden_statue(battle.unit(target))
+            && matches!(unit.spec.prefer, Tag::Defense | Tag::AirDefense)
+        {
+            return true;
+        }
         let retaliation = matches!(unit.name_id, Name::RoyalChampion | Name::GiantGiant)
             || unit
                 .pet
                 .is_some_and(|pet| battle.unit(pet).attached(battle));
         let preferred = match &unit.spec.prefer {
             Tag::Wall => battle.walls.iter().any(|wall| wall.alive),
-            Tag::Defense | Tag::AirDefense => battle.buildings.iter().any(|building| {
-                building.targetable(battle.t) && battle.is_defense_target(building.id)
-            }),
+            Tag::Defense | Tag::AirDefense => {
+                battle.buildings.iter().any(|building| {
+                    building.targetable(battle.t) && battle.is_defense_target(building.id)
+                }) || battle.defending_warden_statue(reference).is_some()
+            }
             Tag::Resource => battle
                 .buildings
                 .iter()
@@ -297,11 +313,28 @@ pub fn reveal_tesla(battle: &mut Battle, owner: BuildingId) {
     // https://clashofclans.fandom.com/wiki/Baby_Dragon
     // https://www.clash.ninja/blog/october-2020-update-is-here
     // https://clashofclans.fandom.com/wiki/Hidden_Tesla/Home_Village
+    let (tx, ty) = battle.entity_position(EntityRef::Building(owner));
+    battle.record_replay_event("reveal", tx, ty, "Hidden Tesla");
     let attackers: Vec<_> = battle.attackers_pool().map(Unit::reference).collect();
-    // Warden follow_target reads allies' targets: decide before clearing any.
+    // Localized Tesla reveal: only retarget attackers that do not keep target AND
+    // are plausibly affected (within 10 tiles, no current target, or Tesla is
+    // strictly closer than their current target) rather than wiping the whole map.
     let retarget: Vec<_> = attackers
         .into_iter()
-        .filter(|&reference| !tesla_keeps_target(battle, reference))
+        .filter(|&reference| {
+            if tesla_keeps_target(battle, reference) {
+                return false;
+            }
+            let u = battle.unit(reference);
+            let d_tesla = dist(u.x, u.y, tx, ty);
+            if d_tesla <= 10.0 {
+                return true;
+            }
+            match u.target {
+                None => true,
+                Some(current) => d_tesla < battle.entity_edge_distance(current, u.x, u.y),
+            }
+        })
         .collect();
     for reference in retarget {
         battle.force_retarget(reference, crate::targeting::ForcedRetarget::Tesla);
@@ -382,22 +415,34 @@ pub fn on_destroyed(battle: &mut Battle, owner: BuildingId) {
 }
 
 // defense.py:574-590: the bucket helper already applies the outer radius.
-fn ordered_attackers_near(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<UnitRef> {
+fn ordered_attackers_near_into(
+    battle: &Battle,
+    x: f64,
+    y: f64,
+    radius: f64,
+    out: &mut Vec<UnitRef>,
+) {
     // output/hunt/r10/t3.out #2: bucket alignment must not decide target ties.
     // local/research/usage/dealing-with-monolith-and-inferno-towers.md:
     // https://clashofclans.fandom.com/wiki/Monolith
     // Stable spawn IDs define candidate and accumulation order. This is a
     // deterministic tie policy, not a sourced game tie-break rule.
-    let mut units = battle.attackers_near(x, y, radius);
-    units.sort_by_key(|reference| battle.unit(*reference).id.0);
+    out.clear();
+    out.extend(battle.attackers_near_iter(x, y, radius));
+    out.sort_by_key(|reference| reference.id.0);
+}
+
+fn ordered_attackers_near(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<UnitRef> {
+    let mut units = Vec::new();
+    ordered_attackers_near_into(battle, x, y, radius, &mut units);
     units
 }
 
-pub fn visible(battle: &Battle, owner: BuildingId, radius: f64) -> Vec<UnitRef> {
+fn visible_into(battle: &Battle, owner: BuildingId, radius: f64, out: &mut Vec<UnitRef>) {
     let building = battle.building(owner);
     let w = weapon(battle, owner);
-    let mut out = Vec::new();
-    for reference in ordered_attackers_near(battle, building.x, building.y, radius).into_iter() {
+    out.clear();
+    for reference in battle.attackers_near_iter(building.x, building.y, radius) {
         let unit = battle.unit(reference);
         if !unit.targetable(battle) {
             continue;
@@ -416,6 +461,12 @@ pub fn visible(battle: &Battle, owner: BuildingId, radius: f64) -> Vec<UnitRef> 
         }
         out.push(reference);
     }
+    out.sort_by_key(|reference| reference.id.0);
+}
+
+pub fn visible(battle: &Battle, owner: BuildingId, radius: f64) -> Vec<UnitRef> {
+    let mut out = Vec::new();
+    visible_into(battle, owner, radius, &mut out);
     out
 }
 
@@ -496,7 +547,7 @@ pub fn opening_damage(
     }
     // local/research/usage/hero-sniping-of-exposed-defenses.md: TH16 must wake.
     // https://clashofclans.fandom.com/wiki/Town_Hall/Giga_Inferno
-    if w.kind == Tag::GigaInferno && !battle.th_active() {
+    if matches!(w.kind, Tag::GigaInferno | Tag::InfernoArtillery) && !battle.th_active() {
         return 0.0;
     }
     if w.kind == Tag::SpellTower {
@@ -738,8 +789,8 @@ pub fn act(battle: &mut Battle, owner: BuildingId) {
         let Some(WeaponTrigger::Radius(radius)) = w.extra.trigger.as_ref() else {
             panic!("Hidden Tesla trigger radius");
         };
-        if ordered_attackers_near(battle, building.x, building.y, *radius)
-            .into_iter()
+        if battle
+            .attackers_near_iter(building.x, building.y, *radius)
             .any(|unit| {
                 let unit = battle.unit(unit);
                 unit.name_id != Name::Totem && !unit.underground
@@ -765,7 +816,11 @@ pub fn act(battle: &mut Battle, owner: BuildingId) {
         }
         return;
     }
-    if weapon(battle, owner).kind == Tag::GigaInferno && !battle.th_active() {
+    if matches!(
+        weapon(battle, owner).kind,
+        Tag::GigaInferno | Tag::InfernoArtillery
+    ) && !battle.th_active()
+    {
         return;
     }
     let cooldown = (weapon(battle, owner).cooldown - dt * slow(battle, owner)).max(-dt);
@@ -794,14 +849,31 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         if w.cooldown > 0.0 {
             return;
         }
-        let (range, damage, stun, interval) = (w.range, w.damage, w.extra.stun, w.interval);
+        let (range, min_range, damage, stun, interval) =
+            (w.range, w.min_range, w.damage, w.extra.stun, w.interval);
         let candidates = visible(battle, owner, range);
         let Some(target) = nearest(battle, &candidates, bx, by) else {
             return;
         };
-        battle.hit_unit(target, damage, None, "normal", None);
-        let unit = battle.unit_mut(target);
-        unit.stun_until = unit.stun_until.max(t + stun);
+        let spec = battle.catalog.hot.projectile("Fishing Hook");
+        let unit = battle.unit(target);
+        let distance = dist(bx, by, unit.x, unit.y);
+        let flight = 0.0_f64.max(distance - spec.start_offset) / spec.speed.max(1e-6);
+        let mut pending = Pending::new(
+            t + flight,
+            unit.x,
+            unit.y,
+            0.0,
+            damage,
+            unit.flying,
+            !unit.flying,
+            battle.building(owner).source.clone(),
+        );
+        pending.target = Some(EntityRef::Unit(target));
+        pending.extra.origin = Some((bx, by));
+        pending.extra.hook_pull = Some((owner, stun, min_range));
+        pending.extra.visual_kind = Some("hook");
+        battle.add_pending(pending);
         weapon_mut(battle, owner).cooldown += interval;
         return;
     }
@@ -841,8 +913,10 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         if t < idle_until {
             return;
         }
-        let mut pool = visible(battle, owner, range);
+        let mut pool = std::mem::take(&mut battle.defense_scratch);
+        visible_into(battle, owner, range, &mut pool);
         if pool.is_empty() {
+            battle.defense_scratch = pool;
             weapon_mut(battle, owner).idle_until = t + 0.25;
             return;
         }
@@ -850,6 +924,8 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
             pool.retain(|unit| battle.unit(*unit).is_hero);
         }
         target = nearest(battle, &pool, bx, by);
+        pool.clear();
+        battle.defense_scratch = pool;
         let actual = weapon_mut(battle, owner);
         actual.target = target;
         actual.lock_time = 0.0;
@@ -875,33 +951,33 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         }
         return;
     }
-    if weapon(battle, owner).cooldown > 0.0 {
+    let w = weapon(battle, owner);
+    if w.cooldown > 0.0 {
         return;
     }
-    // Specialized and cooling weapons never need an owning snapshot. Keep
-    // one only across firing callbacks, which can mutate this weapon.
-    let w = weapon(battle, owner).clone();
+    let w_damage = w.damage;
+    let w_shots = w.extra.shots;
+    let w_bounce_range = w.extra.bounce_range;
+    let w_bounce = w.extra.bounce;
+    let w_same_type = w.extra.same_type;
+    let w_targets = w.targets.clone();
+    let w_splash = w.extra.splash;
+    let w_cache = w.cache;
     if kind == Tag::Burst {
         if weapon(battle, owner).burst_left <= 0 {
-            weapon_mut(battle, owner).burst_left = w.extra.shots as i64;
+            weapon_mut(battle, owner).burst_left = w_shots as i64;
         }
-        if battle.building(owner).key == "mgt" {
-            let data = projectile_data(battle, owner, true);
-            let offset = game_required_int(data, "StartOffset") as f64 / 100.0;
-            projectile(battle, owner, target, w.damage * damage_rage, 12.0, offset);
-        } else if battle.building(owner).key == "cannon" {
-            // defense.py:744-748: geared Cannon projectile offset is level-specific.
-            let Level::Int(level) = battle.building(owner).level.as_ref().expect("Cannon level")
-            else {
-                panic!("integer Cannon level");
-            };
-            let minimum = battle.catalog.setup.at("gear_minimum").at("cannon").i64();
-            let offset = battle.catalog.setup.at("geared_cannon_offsets").arr()
-                [(*level - minimum) as usize]
-                .f64();
-            projectile(battle, owner, target, w.damage * damage_rage, 12.0, offset);
+        if matches!(battle.building(owner).key.as_str(), "mgt" | "cannon") {
+            projectile(
+                battle,
+                owner,
+                target,
+                w_damage * damage_rage,
+                w_cache.proj_speed,
+                w_cache.proj_offset,
+            );
         } else {
-            battle.hit_unit(target, w.damage * damage_rage, None, "normal", None);
+            battle.hit_unit(target, w_damage * damage_rage, None, "normal", None);
         }
         let actual = weapon_mut(battle, owner);
         actual.burst_left -= 1;
@@ -914,9 +990,9 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
     }
     if kind == Tag::MortarBurst {
         if weapon(battle, owner).burst_left <= 0 {
-            weapon_mut(battle, owner).burst_left = w.extra.shots as i64;
+            weapon_mut(battle, owner).burst_left = w_shots as i64;
         }
-        mortar_shell(battle, owner, target, w.damage * damage_rage);
+        mortar_shell(battle, owner, target, w_damage * damage_rage);
         let actual = weapon_mut(battle, owner);
         actual.burst_left -= 1;
         actual.cooldown += if actual.burst_left != 0 {
@@ -935,23 +1011,18 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
     if let Some(ammunition) = &mut actual.ammunition {
         *ammunition -= 1;
     }
-    let damage = w.damage * damage_rage;
+    let damage = w_damage * damage_rage;
     match kind {
         Tag::Single => match battle.building(owner).key.as_str() {
             "cannon" | "at" | "ad" | "xbow" | "bh" | "mgt" => {
-                let building = battle.building(owner);
-                let alternate = building.key == "at"
-                    && !matches!(building.mode.as_deref(), None | Some("normal"));
-                let data = projectile_data(battle, owner, alternate);
-                let offset = game_required_int(data, "StartOffset") as f64 / 100.0;
-                let speed = match building.key.as_str() {
-                    "cannon" => 12.0,
-                    "at" => 18.0,
-                    // defense.py:1090-1095: X-Bow arrows use the catalog projectile speed.
-                    "xbow" | "bh" => game_required_int(data, "Speed") as f64 / 100.0,
-                    _ => 8.0,
-                };
-                projectile(battle, owner, target, damage, speed, offset);
+                projectile(
+                    battle,
+                    owner,
+                    target,
+                    damage,
+                    w_cache.proj_speed,
+                    w_cache.proj_offset,
+                );
             }
             _ => {
                 battle.hit_unit(target, damage, None, "normal", None);
@@ -960,39 +1031,63 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         Tag::Monolith => {
             let unit = battle.unit(target);
             let amount = hit_damage(battle, owner, unit.max_hp, unit.is_hero, damage_rage, None);
-            battle.hit_unit(target, amount, None, "normal", None);
+            let spec = battle.catalog.hot.projectile("MonolithProjectileMin");
+            let flight = 0.0_f64.max(dist(bx, by, unit.x, unit.y) - spec.start_offset)
+                / spec.speed.max(1e-6);
+            let mut pending = Pending::new(
+                battle.t + flight,
+                unit.x,
+                unit.y,
+                0.0,
+                amount,
+                unit.flying,
+                !unit.flying,
+                battle.building(owner).source.clone(),
+            );
+            pending.extra.direct = true;
+            pending.extra.origin = Some((bx, by));
+            pending.extra.visual_kind = Some("monolith");
+            pending.target = Some(EntityRef::Unit(target));
+            battle.add_pending(pending);
         }
         Tag::Ricochet => {
-            battle.hit_unit(target, damage, None, "normal", None);
-            let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
-            let mut best = None;
-            let mut best_distance = w.extra.bounce_range;
-            for reference in ordered_attackers_near(battle, tx, ty, best_distance).into_iter() {
-                let unit = battle.unit(reference);
-                if reference != target && !unit.flying && unit.indirect_targetable(battle) {
-                    let distance = dist(unit.x, unit.y, tx, ty);
-                    if distance <= best_distance {
-                        best_distance = distance;
-                        best = Some(reference);
-                    }
-                }
-            }
-            if let Some(best) = best {
-                battle.hit_unit(best, w.extra.bounce * damage_rage, None, "normal", None);
-            }
+            let spec = battle.catalog.hot.projectile("MergedCannonProjectile");
+            let unit = battle.unit(target);
+            let flight = 0.0_f64.max(dist(bx, by, unit.x, unit.y) - spec.start_offset)
+                / spec.speed.max(1e-6);
+            let bounce_range = if w_bounce_range > 0.0 {
+                w_bounce_range
+            } else {
+                spec.max_bounce_distance
+            };
+            let mut pending = Pending::new(
+                battle.t + flight,
+                unit.x,
+                unit.y,
+                0.0,
+                damage,
+                false,
+                true,
+                battle.building(owner).source.clone(),
+            );
+            pending.extra.origin = Some((bx, by));
+            pending.extra.ricochet = Some((owner, w_bounce * damage_rage, bounce_range));
+            pending.extra.visual_kind = Some("ricochet");
+            pending.target = Some(EntityRef::Unit(target));
+            battle.add_pending(pending);
         }
         Tag::Splash => {
             let unit = battle.unit(target);
             let (tx, ty) = (unit.x, unit.y);
-            let air = if w.extra.same_type {
+            let air = if w_same_type {
                 unit.flying
             } else {
-                matches!(w.targets, Tag::Air | Tag::Both)
+                matches!(w_targets, Tag::Air | Tag::Both)
             };
-            let ground = if w.extra.same_type {
+            let ground = if w_same_type {
                 !unit.flying
             } else {
-                matches!(w.targets, Tag::Ground | Tag::Both)
+                matches!(w_targets, Tag::Ground | Tag::Both)
             };
             let building = battle.building(owner);
             if building.key == "wt" {
@@ -1009,21 +1104,20 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
                     t + flight,
                     tx,
                     ty,
-                    w.extra.splash,
+                    w_splash,
                     damage,
                     air,
                     ground,
                     "wizard_tower",
                 ));
             } else if building.key == "bt" {
-                let data = projectile_data(battle, owner, false);
-                let offset = game_required_int(data, "StartOffset") as f64 / 100.0;
-                let flight = 0.0_f64.max(dist(bx, by, tx, ty) - offset) / 8.0;
+                let flight =
+                    0.0_f64.max(dist(bx, by, tx, ty) - w_cache.proj_offset) / w_cache.proj_speed;
                 battle.add_pending(Pending::new(
                     t + flight,
                     tx,
                     ty,
-                    w.extra.splash,
+                    w_splash,
                     damage,
                     air,
                     ground,
@@ -1033,7 +1127,7 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
                 battle.splash_units(
                     tx,
                     ty,
-                    w.extra.splash,
+                    w_splash,
                     damage,
                     air,
                     ground,
@@ -1044,11 +1138,9 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         Tag::Mortar => mortar_shell(battle, owner, target, damage),
         Tag::Scatter => {
             // defense.py:1175-1196: track the primary and resolve the cone at impact.
-            let data = projectile_data(battle, owner, false);
-            let speed = game_required_int(data, "Speed") as f64 / 100.0;
-            let offset = game_required_int(data, "StartOffset") as f64 / 100.0;
             let unit = battle.unit(target);
-            let flight = 0.0_f64.max(dist(bx, by, unit.x, unit.y) - offset) / speed;
+            let flight = 0.0_f64.max(dist(bx, by, unit.x, unit.y) - w_cache.proj_offset)
+                / w_cache.proj_speed;
             let mut pending = Pending::new(
                 t + flight,
                 unit.x,
@@ -1085,12 +1177,14 @@ fn nearest(battle: &Battle, pool: &[UnitRef], x: f64, y: f64) -> Option<UnitRef>
 }
 
 // defense.py:872-889: supercharges retain the final integer level's projectile.
-fn projectile_data(battle: &Battle, owner: BuildingId, alternate: bool) -> &crate::json::Json {
-    let building = battle.building(owner);
+fn building_projectile_data<'a>(
+    catalog: &'a crate::catalog::Catalog,
+    building: &Building,
+    alternate: bool,
+) -> &'a crate::json::Json {
     let level = match building.level.as_ref().expect("defense level") {
         Level::Int(level) => *level,
-        Level::Text(_) => battle
-            .catalog
+        Level::Text(_) => catalog
             .stats
             .record(&building.name)
             .at("levels")
@@ -1109,9 +1203,7 @@ fn projectile_data(battle: &Battle, owner: BuildingId, alternate: bool) -> &crat
         "mgt" => "Multi Gear Tower",
         _ => &building.name,
     };
-    let row = battle
-        .catalog
-        .game_data("buildings", name, Some(&Level::Int(level)));
+    let row = catalog.game_data("buildings", name, Some(&Level::Int(level)));
     let projectile = row
         .at(if alternate {
             "AltProjectile"
@@ -1119,7 +1211,110 @@ fn projectile_data(battle: &Battle, owner: BuildingId, alternate: bool) -> &crat
             "Projectile"
         })
         .str();
-    battle.catalog.game_data("projectiles", projectile, None)
+    catalog.game_data("projectiles", projectile, None)
+}
+
+pub(crate) fn populate_weapon_cache(catalog: &crate::catalog::Catalog, building: &mut Building) {
+    let Some(w) = building.weapon.as_ref() else {
+        return;
+    };
+    let mut cache = WeaponCache::default();
+    match w.kind {
+        Tag::MultiArcher => {
+            let data = building_projectile_data(catalog, building, false);
+            cache.proj_offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+            cache.proj_speed = 18.0;
+        }
+        Tag::Burst => {
+            if building.key == "mgt" {
+                let data = building_projectile_data(catalog, building, true);
+                cache.proj_offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+                cache.proj_speed = 12.0;
+            } else if building.key == "cannon" {
+                if let Some(Level::Int(level)) = building.level.as_ref() {
+                    let minimum = catalog.setup.at("gear_minimum").at("cannon").i64();
+                    cache.proj_offset = catalog.setup.at("geared_cannon_offsets").arr()
+                        [(*level - minimum) as usize]
+                        .f64();
+                    cache.proj_speed = 12.0;
+                }
+            }
+        }
+        Tag::Single => match building.key.as_str() {
+            "cannon" | "at" | "ad" | "xbow" | "bh" | "mgt" => {
+                let alternate = building.key == "at"
+                    && !matches!(building.mode.as_deref(), None | Some("normal"));
+                let data = building_projectile_data(catalog, building, alternate);
+                cache.proj_offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+                cache.proj_speed = match building.key.as_str() {
+                    "cannon" => 12.0,
+                    "at" | "mgt" => 18.0,
+                    "xbow" | "bh" => game_required_int(data, "Speed") as f64 / 100.0,
+                    _ => 8.0,
+                };
+            }
+            _ => {}
+        },
+        Tag::Splash => {
+            if building.key == "bt" {
+                let data = building_projectile_data(catalog, building, false);
+                cache.proj_offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+                cache.proj_speed = 8.0;
+            }
+        }
+        Tag::Scatter => {
+            let data = building_projectile_data(catalog, building, false);
+            cache.proj_speed = game_required_int(data, "Speed") as f64 / 100.0;
+            cache.proj_offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+        }
+        Tag::Eagle => {
+            let data = building_projectile_data(catalog, building, false);
+            cache.proj_fixed_travel = game_required_int(data, "FixedTravelTime") as f64 / 1000.0;
+        }
+        Tag::Hunter => {
+            let level = Level::Int(w.extra.poison_level as i64);
+            cache.hunter_move_slow = catalog
+                .stats
+                .get("Poison Spell", &level, &["Speed Decrease"], Some(50.0))
+                .expect("Poison Spell movement slow")
+                / 100.0;
+            cache.hunter_atk_slow = catalog
+                .stats
+                .get(
+                    "Poison Spell",
+                    &level,
+                    &["Attack Rate Decrease"],
+                    Some(70.0),
+                )
+                .expect("Poison Spell attack slow")
+                / 100.0;
+        }
+        Tag::Revenge => {
+            if let Some(level) = building.level.as_ref() {
+                cache.revenge_primary = catalog
+                    .stats
+                    .get(&building.name, level, &["Damage per Shot (Primary)"], None)
+                    .unwrap_or(w.damage);
+                cache.revenge_secondary = catalog
+                    .stats
+                    .get(
+                        &building.name,
+                        level,
+                        &["Damage per Shot (Secondary)"],
+                        None,
+                    )
+                    .unwrap_or(0.0);
+                cache.revenge_tertiary = catalog
+                    .stats
+                    .get(&building.name, level, &["Damage per Shot (Tertiary)"], None)
+                    .unwrap_or(0.0);
+            }
+        }
+        _ => {}
+    }
+    if let Some(w) = building.weapon.as_mut() {
+        w.cache = cache;
+    }
 }
 
 // defense.py:892-906: tracking flight starts at the selected projectile offset.
@@ -1145,6 +1340,7 @@ pub fn projectile(
         building.source.clone(),
     );
     pending.extra.direct = true;
+    pending.extra.origin = Some((building.x, building.y));
     pending.target = Some(EntityRef::Unit(target));
     battle.add_pending(pending);
 }
@@ -1173,18 +1369,25 @@ pub fn mortar_shell(battle: &mut Battle, owner: BuildingId, target: UnitRef, dam
 
 // defense.py:845-894: stable sort and retained list mutation both matter.
 pub fn multi(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
-    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
-    let count = if w.kind == Tag::MultiArcher {
+    let w_kind = w.kind.clone();
+    let w_range = w.range;
+    let w_damage = w.damage;
+    let w_interval = w.interval;
+    let w_spare = w.extra.spare_target;
+    let w_proj_speed = w.cache.proj_speed;
+    let w_proj_offset = w.cache.proj_offset;
+    let count = if w_kind == Tag::MultiArcher {
         3
     } else {
         w.extra.targets
     };
-    let mut keep = if w.kind == Tag::Candle {
-        let mut pool = visible(battle, owner, w.range);
+    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
+    let mut keep = if w_kind == Tag::Candle {
+        let mut pool = visible(battle, owner, w_range);
         sort_concentrated(battle, &mut pool, bx, by);
         pool.truncate(count);
         pool
@@ -1194,12 +1397,13 @@ pub fn multi(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
             .copied()
             .filter(|reference| {
                 let unit = battle.unit(*reference);
-                unit.alive && unit.targetable(battle) && dist(unit.x, unit.y, bx, by) <= w.range
+                unit.alive && unit.targetable(battle) && dist(unit.x, unit.y, bx, by) <= w_range
             })
             .collect::<Vec<_>>()
     };
     if keep.len() < count {
-        let mut pool = visible(battle, owner, w.range);
+        let mut pool = std::mem::take(&mut battle.defense_scratch);
+        visible_into(battle, owner, w_range, &mut pool);
         pool.sort_by(|a, b| {
             let a = battle.unit(*a);
             let b = battle.unit(*b);
@@ -1207,7 +1411,7 @@ pub fn multi(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
                 .partial_cmp(&dist(b.x, b.y, bx, by))
                 .expect("finite distance")
         });
-        for reference in pool {
+        for &reference in &pool {
             if !keep.contains(&reference) {
                 keep.push(reference);
                 if keep.len() >= count {
@@ -1215,23 +1419,25 @@ pub fn multi(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
                 }
             }
         }
+        pool.clear();
+        battle.defense_scratch = pool;
     }
     weapon_mut(battle, owner).multi = keep.clone().into();
     if keep.is_empty() {
         return;
     }
-    if matches!(w.kind, Tag::MultiArcher | Tag::Candle) {
+    if matches!(w_kind, Tag::MultiArcher | Tag::Candle) {
         sort_concentrated(battle, &mut keep, bx, by);
         weapon_mut(battle, owner).multi = keep.clone().into();
         // defense.py:1009-1023: only pairs within one tile alternate the spare.
-        let spare = if w.kind == Tag::MultiArcher
+        let spare = if w_kind == Tag::MultiArcher
             && keep.len() == 2
             && battle
                 .unit(keep[0])
                 .dist(battle.unit(keep[1]).x, battle.unit(keep[1]).y)
                 <= 1.0
         {
-            let spare = if w.extra.spare_target == Some(keep[0]) {
+            let spare = if w_spare == Some(keep[0]) {
                 keep[1]
             } else {
                 keep[0]
@@ -1247,32 +1453,30 @@ pub fn multi(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
             } else {
                 keep[index % keep.len()]
             };
-            if w.kind == Tag::MultiArcher {
-                let data = projectile_data(battle, owner, false);
-                let offset = game_required_int(data, "StartOffset") as f64 / 100.0;
+            if w_kind == Tag::MultiArcher {
                 projectile(
                     battle,
                     owner,
                     reference,
-                    w.damage * damage_rage,
-                    18.0,
-                    offset,
+                    w_damage * damage_rage,
+                    w_proj_speed,
+                    w_proj_offset,
                 );
             } else {
-                battle.hit_unit(reference, w.damage * damage_rage, None, "normal", None);
+                battle.hit_unit(reference, w_damage * damage_rage, None, "normal", None);
             }
         }
-        weapon_mut(battle, owner).cooldown += w.interval;
+        weapon_mut(battle, owner).cooldown += w_interval;
         return;
     }
-    let damage = w.damage * damage_rage;
+    let damage = w_damage * damage_rage;
     if let Some(ammunition) = &mut weapon_mut(battle, owner).ammunition {
         *ammunition -= 1;
     }
     for reference in keep {
         battle.hit_unit(reference, damage, None, "normal", None);
     }
-    weapon_mut(battle, owner).cooldown += w.interval;
+    weapon_mut(battle, owner).cooldown += w_interval;
 }
 
 // defense.py:858-860,881: exact (distance, spawned_at, id) tuple ordering.
@@ -1294,13 +1498,26 @@ fn sort_concentrated(battle: &Battle, pool: &mut [UnitRef], x: f64, y: f64) {
 
 // defense.py:897-907.
 pub fn cake(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
+    let (w_range, w_splash, w_damage, w_bomb_delay, w_bomb_radius, w_bomb, w_interval) = (
+        w.range,
+        w.extra.splash,
+        w.damage,
+        w.extra.bomb_delay,
+        w.extra.bomb_radius,
+        w.extra.bomb,
+        w.interval,
+    );
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
-    let pool = visible(battle, owner, w.range);
-    let Some(target) = nearest(battle, &pool, bx, by) else {
+    let mut pool = std::mem::take(&mut battle.defense_scratch);
+    visible_into(battle, owner, w_range, &mut pool);
+    let target = nearest(battle, &pool, bx, by);
+    pool.clear();
+    battle.defense_scratch = pool;
+    let Some(target) = target else {
         weapon_mut(battle, owner).target = None;
         return;
     };
@@ -1312,8 +1529,8 @@ pub fn cake(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
     battle.splash_units(
         x,
         y,
-        w.extra.splash,
-        w.damage * damage_rage,
+        w_splash,
+        w_damage * damage_rage,
         flying,
         !flying,
         SplashUnitsOptions::default(),
@@ -1321,42 +1538,27 @@ pub fn cake(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
     // The target may move in a damage callback; Python reads it again here.
     let (x, y) = battle.entity_position(EntityRef::Unit(target));
     battle.add_pending(Pending::new(
-        battle.t + w.extra.bomb_delay,
+        battle.t + w_bomb_delay,
         x,
         y,
-        w.extra.bomb_radius,
-        w.extra.bomb * damage_rage,
+        w_bomb_radius,
+        w_bomb * damage_rage,
         true,
         true,
         "cake",
     ));
-    weapon_mut(battle, owner).cooldown += w.interval;
+    weapon_mut(battle, owner).cooldown += w_interval;
 }
 
 // defense.py:910-919.
 pub fn hunter_hit(battle: &mut Battle, owner: BuildingId, target: UnitRef, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
+    let movement = w.cache.hunter_move_slow;
+    let attack = w.cache.hunter_atk_slow;
+    let poison_time = w.extra.poison_time;
     let unit = battle.unit(target);
     let damage = hit_damage(battle, owner, unit.max_hp, unit.is_hero, damage_rage, None);
     battle.hit_unit(target, damage, None, "normal", None);
-    let level = Level::Int(w.extra.poison_level as i64);
-    let movement = battle
-        .catalog
-        .stats
-        .get("Poison Spell", &level, &["Speed Decrease"], Some(50.0))
-        .expect("Poison Spell movement slow")
-        / 100.0;
-    let attack = battle
-        .catalog
-        .stats
-        .get(
-            "Poison Spell",
-            &level,
-            &["Attack Rate Decrease"],
-            Some(70.0),
-        )
-        .expect("Poison Spell attack slow")
-        / 100.0;
     let t = battle.t;
     let unit = battle.unit_mut(target);
     let previous_movement = if t < unit.move_slow_until {
@@ -1365,14 +1567,14 @@ pub fn hunter_hit(battle: &mut Battle, owner: BuildingId, target: UnitRef, damag
         1.0
     };
     unit.move_slow = previous_movement.min(1.0 - movement);
-    unit.move_slow_until = t + w.extra.poison_time;
+    unit.move_slow_until = t + poison_time;
     let previous_attack = if t < unit.atk_slow_until {
         unit.atk_slow
     } else {
         1.0
     };
     unit.atk_slow = previous_attack.min(1.0 - attack);
-    unit.atk_slow_until = t + w.extra.poison_time;
+    unit.atk_slow_until = t + poison_time;
 }
 
 // defense.py:922-948: native atan2, Python positive-divisor modulo.
@@ -1383,15 +1585,17 @@ pub fn scatter(
     damage: f64,
     damage_rage: f64,
 ) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
+    let splash_max = w.extra.splash_max * damage_rage;
+    let splash_min = w.extra.splash_min * damage_rage;
+    let inner_min = w.extra.inner_min.unwrap_or(w.extra.splash_max) * damage_rage;
     battle.hit_unit(target, damage, None, "normal", None);
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
     let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
     let angle = geom::py_atan2(ty - by, tx - bx);
-    let splash_max = w.extra.splash_max * damage_rage;
-    let splash_min = w.extra.splash_min * damage_rage;
-    let inner_min = w.extra.inner_min.unwrap_or(w.extra.splash_max) * damage_rage;
-    for reference in ordered_attackers_near(battle, tx, ty, 5.0) {
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    ordered_attackers_near_into(battle, tx, ty, 5.0, &mut near);
+    for &reference in &near {
         let unit = battle.unit(reference);
         if reference == target
             || (unit.name_id != Name::Totem && unit.flying != battle.unit(target).flying)
@@ -1416,6 +1620,8 @@ pub fn scatter(
         };
         battle.hit_unit(reference, amount, None, "normal", None);
     }
+    near.clear();
+    battle.defense_scratch = near;
 }
 
 // defense.py:951-1009: wake once, choose per volley, launch only this shell pair.
@@ -1461,16 +1667,24 @@ pub fn eagle(battle: &mut Battle, owner: BuildingId) {
         weapon_mut(battle, owner).target = target;
     }
     let target = target.expect("Eagle shell target");
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
+    let (w_splash, w_damage, w_shock_radius, w_shock, w_min_range, w_range, flight) = (
+        w.extra.splash,
+        w.damage,
+        w.extra.shock_radius,
+        w.extra.shock,
+        w.min_range,
+        w.range,
+        w.cache.proj_fixed_travel,
+    );
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
-    // defense.py:1435-1442: catalog flight time; damage delay remains explicitly unused.
-    let data = projectile_data(battle, owner, false);
-    let flight = game_required_int(data, "FixedTravelTime") as f64 / 1000.0;
-    let damage_delay = 0.0;
-    for (radius, damage, shock) in [
-        (w.extra.splash, w.damage, false),
-        (w.extra.shock_radius, w.extra.shock, true),
-    ] {
+    // projectiles.csv (Artillery Ammo1): DamageDelay = 580 ms.
+    let damage_delay = battle
+        .catalog
+        .hot
+        .projectile("Artillery Ammo1")
+        .damage_delay;
+    for (radius, damage, shock) in [(w_splash, w_damage, false), (w_shock_radius, w_shock, true)] {
         let (x, y) = battle.entity_position(EntityRef::Unit(target));
         let mut pending = Pending::new(
             battle.t + flight,
@@ -1485,8 +1699,8 @@ pub fn eagle(battle: &mut Battle, owner: BuildingId) {
         pending.extra.damage_delay = damage_delay;
         pending.extra.track = Some(EntityRef::Unit(target));
         pending.extra.origin = Some((bx, by));
-        pending.extra.min_range = w.min_range;
-        pending.extra.max_range = w.range;
+        pending.extra.min_range = w_min_range;
+        pending.extra.max_range = w_range;
         pending.extra.push = if shock { 0.5 } else { 0.0 };
         pending.extra.push_housing = 3.0;
         battle.add_pending(pending);
@@ -1503,28 +1717,42 @@ pub fn eagle(battle: &mut Battle, owner: BuildingId) {
     };
 }
 
+// buildings.csv:386 (Air Sweeper): ShockwaveArcLength=700 (7.0 tiles),
+// ShockwaveExpandRadius=250 (2.5 tiles); Air_Sweeper.txt:74 confirms a 60° sector
+// capped at 5 tiles width. Shared identically between launch and arrival checks.
+pub fn sweeper_in_cone(dx: f64, dy: f64, aim: f64) -> bool {
+    let d = py_hypot(dx, dy);
+    let angle = geom::py_atan2(dy, dx);
+    let half = geom::py_atan2(2.5, d.max(0.01)).min(30.0 * (PI / 180.0));
+    ((angle - aim + PI).rem_euclid(2.0 * PI) - PI).abs() <= half
+}
+
 // defense.py:1110-1167: aim at the first nearest flyer, then enqueue wave arrivals.
 pub fn sweeper(battle: &mut Battle, owner: BuildingId) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
+    let (w_range, w_min_range, w_facing, w_push, w_interval) =
+        (w.range, w.min_range, w.facing, w.extra.push, w.interval);
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    ordered_attackers_near_into(battle, bx, by, w_range, &mut near);
     let mut aim = None;
     let mut best_distance = 0.0;
     let mut best_id = usize::MAX;
-    for reference in ordered_attackers_near(battle, bx, by, w.range) {
+    for &reference in &near {
         let unit = battle.unit(reference);
         if !unit.flying || unit.name_id == Name::Totem || !unit.targetable(battle) {
             continue;
         }
         let distance = dist(unit.x, unit.y, bx, by);
-        if distance < w.min_range {
+        if distance < w_min_range {
             continue;
         }
         let angle = geom::py_atan2(unit.y - by, unit.x - bx);
         // defense.py:1038: math.radians multiplies by the rounded PI / 180.0.
-        if ((angle - w.facing + PI).rem_euclid(2.0 * PI) - PI).abs() <= 52.5 * (PI / 180.0)
+        if ((angle - w_facing + PI).rem_euclid(2.0 * PI) - PI).abs() <= 52.5 * (PI / 180.0)
             && (aim.is_none()
                 || distance < best_distance
                 || distance == best_distance && unit.id.0 < best_id)
@@ -1535,42 +1763,44 @@ pub fn sweeper(battle: &mut Battle, owner: BuildingId) {
         }
     }
     let Some(aim) = aim else {
+        near.clear();
+        battle.defense_scratch = near;
         return;
     };
-    let mut arrivals = ordered_attackers_near(battle, bx, by, w.range);
-    arrivals.sort_by(|a, b| {
+    near.sort_by(|a, b| {
         let a = battle.unit(*a);
         let b = battle.unit(*b);
         (dist(a.x, a.y, bx, by), a.id.0)
             .partial_cmp(&(dist(b.x, b.y, bx, by), b.id.0))
             .expect("Sweeper arrival order")
     });
-    for reference in arrivals {
+    for &reference in &near {
         let unit = battle.unit(reference);
         if !unit.flying || unit.name_id == Name::Totem {
             continue;
         }
-        let angle = geom::py_atan2(unit.y - by, unit.x - bx);
-        if ((angle - aim + PI).rem_euclid(2.0 * PI) - PI).abs() <= 5.0 * (PI / 180.0) {
+        if sweeper_in_cone(unit.x - bx, unit.y - by, aim) {
             let flight = 0.0_f64.max(dist(unit.x, unit.y, bx, by) - 1.25) / 6.0;
             let mut pending = Pending::new(
                 battle.t + flight,
                 bx,
                 by,
-                w.range,
+                w_range,
                 0.0,
                 true,
                 false,
                 &battle.building(owner).key,
             );
             pending.extra.sweeper_aim = Some(aim);
-            pending.extra.push = w.extra.push;
+            pending.extra.push = w_push;
             pending.actor = Some(EntityRef::Building(owner));
             pending.target = Some(EntityRef::Unit(reference));
             battle.add_pending(pending);
         }
     }
-    weapon_mut(battle, owner).cooldown += w.interval;
+    near.clear();
+    battle.defense_scratch = near;
+    weapon_mut(battle, owner).cooldown += w_interval;
 }
 
 // defense.py:1053-1061.
@@ -1591,13 +1821,13 @@ pub fn tower_candidates(battle: &Battle, owner: BuildingId) -> Vec<UnitRef> {
 
 // defense.py:1064-1095: hit_triggers is an insertion-ordered Python dictionary.
 pub fn spell_tower(battle: &mut Battle, owner: BuildingId) {
-    let w = weapon(battle, owner).clone();
-    if w.cooldown > 0.0 {
+    if weapon(battle, owner).cooldown > 0.0 {
         return;
     }
+    let w_mode = weapon(battle, owner).mode.clone();
     let t = battle.t;
-    let (unit, since) = if w.mode.as_deref() == Some("invis") {
-        let triggers: Vec<_> = w
+    let (unit, since) = if w_mode.as_deref() == Some("invis") {
+        let triggers: Vec<_> = weapon(battle, owner)
             .extra
             .hit_triggers
             .iter()
@@ -1618,21 +1848,22 @@ pub fn spell_tower(battle: &mut Battle, owner: BuildingId) {
     } else {
         let near = tower_candidates(battle, owner);
         // defense.py:1201-1207: each eligible unit retains its own timer.
-        let previous = match w.extra.trigger.as_ref() {
-            Some(WeaponTrigger::Units(triggers)) => triggers.as_slice(),
-            None => &[],
-            Some(WeaponTrigger::Radius(_)) => panic!("Spell Tower unit trigger"),
+        let triggers: Vec<_> = {
+            let previous = match weapon(battle, owner).extra.trigger.as_ref() {
+                Some(WeaponTrigger::Units(triggers)) => triggers.as_slice(),
+                None => &[],
+                Some(WeaponTrigger::Radius(_)) => panic!("Spell Tower unit trigger"),
+            };
+            near.into_iter()
+                .map(|unit| {
+                    let since = previous
+                        .iter()
+                        .find(|(candidate, _)| *candidate == unit)
+                        .map_or(t, |(_, since)| *since);
+                    (unit, since)
+                })
+                .collect()
         };
-        let triggers: Vec<_> = near
-            .into_iter()
-            .map(|unit| {
-                let since = previous
-                    .iter()
-                    .find(|(candidate, _)| *candidate == unit)
-                    .map_or(t, |(_, since)| *since);
-                (unit, since)
-            })
-            .collect();
         weapon_mut(battle, owner).extra.trigger =
             Some(WeaponTrigger::Units(triggers.clone().into()));
         let Some(&(mut unit, mut since)) = triggers.first() else {
@@ -1649,7 +1880,7 @@ pub fn spell_tower(battle: &mut Battle, owner: BuildingId) {
     if t - since < 1.2 {
         return;
     }
-    let mode = w.mode.as_deref().expect("Spell Tower mode");
+    let mode = w_mode.as_deref().expect("Spell Tower mode");
     spells::tower_cast(battle, owner, mode, Some(&[unit]));
     let actual = weapon_mut(battle, owner);
     actual.extra.trigger = None;
@@ -1699,16 +1930,48 @@ pub fn builder_spell(battle: &mut Battle, field: &Field) {
 
 // defense.py:1144-1204: groups retain first target occurrence and builder order.
 pub fn builders_tick(battle: &mut Battle) {
+    if battle.builders.is_empty() {
+        return;
+    }
     let mut groups: Vec<(BuildingId, Vec<(usize, f64)>)> = Vec::new();
     let t = battle.t;
     for index in 0..battle.builders.len() {
-        let builder = battle.builders[index].clone();
-        let building = battle.building(builder.owner);
+        let (
+            owner,
+            bx_pos,
+            by_pos,
+            cur_target,
+            frozen_until,
+            stun_until,
+            rage_until,
+            repair_boost,
+            rage_speed,
+            slow_until,
+            repair_slow,
+            base_speed,
+        ) = {
+            let b = &battle.builders[index];
+            (
+                b.owner,
+                b.x,
+                b.y,
+                b.target,
+                b.frozen_until,
+                b.stun_until,
+                b.rage_until,
+                b.repair_boost,
+                b.rage_speed,
+                b.slow_until,
+                b.repair_slow,
+                b.speed,
+            )
+        };
+        let building = battle.building(owner);
         if !building.alive || building.extra.unavailable {
             continue;
         }
         let (bx, by) = (building.x, building.y);
-        let repair_range = weapon(battle, builder.owner).extra.repair_range;
+        let repair_range = weapon(battle, owner).extra.repair_range;
         let available = |id: BuildingId| {
             let other = battle.building(id);
             other.alive
@@ -1718,7 +1981,7 @@ pub fn builders_tick(battle: &mut Battle) {
                 && t >= other.overgrown_until
                 && dist(other.x, other.y, bx, by) <= repair_range
         };
-        let mut target = builder.target;
+        let mut target = cur_target;
         if target.is_none_or(|target| !available(target)) {
             target = None;
             let mut best_ratio = 0.0;
@@ -1736,26 +1999,16 @@ pub fn builders_tick(battle: &mut Battle) {
         let Some(target) = target else {
             continue;
         };
-        if t < builder.frozen_until.max(builder.stun_until) {
+        if t < frozen_until.max(stun_until) {
             continue;
         }
-        let mut speed = battle
-            .catalog
-            .stats
-            .attrs(&battle.building(builder.owner).name)
-            .at("speed_display")
-            .f64()
-            / 8.0;
-        let boost = if t < builder.rage_until {
-            builder.repair_boost
-        } else {
-            1.0
-        };
-        if t < builder.rage_until {
-            speed += builder.rage_speed;
+        let mut speed = base_speed;
+        let boost = if t < rage_until { repair_boost } else { 1.0 };
+        if t < rage_until {
+            speed += rage_speed;
         }
         let (tx, ty) = battle.entity_position(EntityRef::Building(target));
-        let distance = dist(builder.x, builder.y, tx, ty);
+        let distance = dist(bx_pos, by_pos, tx, ty);
         if distance > 0.5 {
             let step = (speed * battle.dt).min(distance - 0.5);
             let actual = &mut battle.builders[index];
@@ -1765,11 +2018,7 @@ pub fn builders_tick(battle: &mut Battle) {
                 continue;
             }
         }
-        let slow = if t < builder.slow_until {
-            builder.repair_slow
-        } else {
-            1.0
-        };
+        let slow = if t < slow_until { repair_slow } else { 1.0 };
         let actual = &mut battle.builders[index];
         actual.cooldown = (actual.cooldown - battle.dt * slow).max(-battle.dt);
         if let Some((_, builders)) = groups.iter_mut().find(|(id, _)| *id == target) {
@@ -1780,25 +2029,9 @@ pub fn builders_tick(battle: &mut Battle) {
     }
     for (target, builders) in groups {
         let weights = [1.0, 1.0, 0.9, 0.9, 0.7];
-        let amounts: Vec<_> = builders
-            .iter()
-            .map(|(index, boost)| {
-                let owner = battle.building(battle.builders[*index].owner);
-                battle
-                    .catalog
-                    .stats
-                    .get(
-                        &owner.name,
-                        owner.level.as_ref().expect("Builder's Hut level"),
-                        &["Repair per Hit"],
-                        None,
-                    )
-                    .expect("Builder's Hut repair per hit")
-                    * boost
-            })
-            .collect();
         // defense.py:1253-1259: marginal weights follow battle.builders order.
-        for (position, ((index, _), amount)) in builders.into_iter().zip(amounts).enumerate() {
+        for (position, (index, boost)) in builders.into_iter().enumerate() {
+            let amount = battle.builders[index].repair_per_hit * boost;
             let efficiency = weights[position.min(weights.len() - 1)];
             if battle.builders[index].cooldown <= 0.0 {
                 let target = battle.building_mut(target);
@@ -1809,81 +2042,301 @@ pub fn builders_tick(battle: &mut Battle) {
     }
 }
 
-// defense.py:1207-1234: four projectiles, even when they share a target.
+// TH17 Inferno Artillery: four homing mortar-arc fireballs whose flight time
+// scales with distance; direct damage and lava pools land upon projectile impact.
 fn inferno_artillery(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
+    let (
+        w_range,
+        w_targets,
+        w_damage,
+        w_pool_radius,
+        w_pool_time,
+        w_pool_dps,
+        w_pool_hits,
+        w_pool_gap,
+        w_interval,
+    ) = (
+        w.range,
+        w.extra.targets,
+        w.damage,
+        w.extra.pool_radius,
+        w.extra.pool_time,
+        w.extra.pool_dps,
+        w.extra.pool_hits,
+        w.extra.pool_gap,
+        w.interval,
+    );
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
-    let mut pool = visible(battle, owner, w.range);
+    let mut pool = std::mem::take(&mut battle.defense_scratch);
+    visible_into(battle, owner, w_range, &mut pool);
     pool.sort_by(|a, b| {
         let a = battle.unit(*a);
         let b = battle.unit(*b);
-        dist(a.x, a.y, bx, by)
-            .partial_cmp(&dist(b.x, b.y, bx, by))
+        geom::dist_sq(a.x, a.y, bx, by)
+            .partial_cmp(&geom::dist_sq(b.x, b.y, bx, by))
             .expect("finite distance")
     });
-    pool.truncate(w.extra.targets);
+    pool.truncate(w_targets);
     if pool.is_empty() {
+        battle.defense_scratch = pool;
         return;
     }
-    for index in 0..w.extra.targets {
+    let spec = battle.catalog.hot.projectile("InfernoArtilleryProjectile");
+    let src = battle.building(owner).source.clone();
+    for index in 0..w_targets {
         let target = pool[index % pool.len()];
-        battle.hit_unit(target, w.damage * damage_rage, None, "normal", None);
-        let (x, y) = battle.entity_position(EntityRef::Unit(target));
-        let mut field = Field::new(
-            "def_burn",
-            x,
-            y,
-            w.extra.pool_radius,
-            battle.t + w.extra.pool_time,
+        let u = battle.unit(target);
+        let flight = 0.0_f64.max(dist(bx, by, u.x, u.y) - spec.start_offset) / spec.speed.max(1e-6);
+        let mut pending = Pending::new(
+            battle.t + flight,
+            u.x,
+            u.y,
+            0.0,
+            w_damage * damage_rage,
+            true,
+            true,
+            src.clone(),
         );
-        field.team = Team::Def;
-        field.value = w.extra.pool_dps;
-        field.extra.pulses = w.extra.pool_hits;
-        field.extra.has_pulses = true;
-        field.extra.gap = Some(w.extra.pool_gap);
-        field.started = battle.t;
-        battle.fields.push(field);
+        pending.target = Some(EntityRef::Unit(target));
+        pending.extra.origin = Some((bx, by));
+        pending.extra.inferno_artillery = Some((
+            owner,
+            w_pool_radius,
+            w_pool_time,
+            w_pool_dps,
+            w_pool_hits,
+            w_pool_gap,
+        ));
+        pending.extra.visual_kind = Some("inferno_artillery");
+        battle.add_pending(pending);
     }
-    weapon_mut(battle, owner).cooldown += w.interval;
+    pool.clear();
+    battle.defense_scratch = pool;
+    weapon_mut(battle, owner).cooldown += w_interval;
 }
 
-// defense.py:1236-1270: one choice draw on acquiring a target; every chain
-// starts at the primary, with <= deliberately choosing the last equal unit.
+pub fn inferno_artillery_impact(battle: &mut Battle, pending: Pending) {
+    let (_owner, pool_radius, pool_time, pool_dps, pool_hits, pool_gap) = pending
+        .extra
+        .inferno_artillery
+        .expect("Inferno Artillery payload");
+    let (x, y) = if let Some(EntityRef::Unit(target)) = pending.target {
+        let u = battle.unit(target);
+        let pos = (u.x, u.y);
+        if u.indirect_targetable(battle) {
+            battle.hit_unit(target, pending.damage, None, "normal", None);
+        }
+        pos
+    } else {
+        (pending.x, pending.y)
+    };
+    let mut field = Field::new("def_burn", x, y, pool_radius, battle.t + pool_time);
+    field.team = Team::Def;
+    field.value = pool_dps;
+    field.extra.pulses = pool_hits;
+    field.extra.has_pulses = true;
+    field.extra.gap = Some(pool_gap);
+    field.extra.hits_air = true;
+    field.extra.hits_ground = true;
+    field.extra.src = Some(Source::Literal("th"));
+    field.started = battle.t;
+    battle.fields.push(field);
+}
+
+pub fn hook_impact(battle: &mut Battle, pending: Pending) {
+    let (owner, stun, min_range) = pending.extra.hook_pull.expect("Hook Tower payload");
+    let Some(EntityRef::Unit(target)) = pending.target else {
+        return;
+    };
+    if !battle.unit(target).indirect_targetable(battle) {
+        return;
+    }
+    battle.hit_unit(target, pending.damage, None, "normal", None);
+    let t = battle.t;
+    let unit = battle.unit_mut(target);
+    unit.stun_until = unit.stun_until.max(t + stun);
+    // Wiki (Hook Tower): if Hook Tower is destroyed before anchor hits, stun only;
+    // Siege Machines and Totems cannot be pulled (only stunned).
+    let tower = battle.building(owner);
+    if !tower.alive {
+        return;
+    }
+    let (bx, by) = (tower.x, tower.y);
+    let unit = battle.unit(target);
+    if !unit.alive
+        || unit.underground
+        || unit.name_id == Name::Totem
+        || matches!(unit.kind, Tag::Siege | Tag::SiegeIdle)
+    {
+        return;
+    }
+    let d = dist(unit.x, unit.y, bx, by);
+    let stop = (min_range - 0.5).max(2.0);
+    if d <= stop + 1e-6 {
+        return;
+    }
+    let ux = (unit.x - bx) / d;
+    let uy = (unit.y - by) / d;
+    let world = battle.catalog.world as f64;
+    let mut nx = (bx + ux * stop).clamp(0.5, world - 0.5);
+    let mut ny = (by + uy * stop).clamp(0.5, world - 0.5);
+    // For ground units, avoid placing them directly inside a solid building footprint.
+    if !unit.flying {
+        let (ci, cj) = battle.grid.cell(nx, ny);
+        if battle.grid.blocked[battle.grid.index(ci, cj)] {
+            for step_dist in [stop + 0.5, stop + 1.0, stop - 0.5] {
+                let cx = (bx + ux * step_dist).clamp(0.5, world - 0.5);
+                let cy = (by + uy * step_dist).clamp(0.5, world - 0.5);
+                let (gi, gj) = battle.grid.cell(cx, cy);
+                if !battle.grid.blocked[battle.grid.index(gi, gj)] {
+                    nx = cx;
+                    ny = cy;
+                    break;
+                }
+            }
+        }
+    }
+    let unit = battle.unit_mut(target);
+    unit.x = nx;
+    unit.y = ny;
+    unit.wall_target = None;
+    unit.target = None;
+    units::reset_beam(unit);
+    if target.team == Team::Atk {
+        battle.buckets_dirty = true;
+    }
+    battle.record_replay_event("ability", nx, ny, "Hook Pull");
+}
+
+pub fn ricochet_impact(battle: &mut Battle, pending: Pending) {
+    let (owner, bounce_damage, bounce_range) = pending.extra.ricochet.expect("Ricochet payload");
+    let Some(EntityRef::Unit(target)) = pending.target else {
+        return;
+    };
+    let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
+    if battle.unit(target).indirect_targetable(battle) {
+        battle.hit_unit(target, pending.damage, None, "normal", None);
+    }
+    let mut best = None;
+    let mut best_distance = bounce_range;
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    ordered_attackers_near_into(battle, tx, ty, best_distance, &mut near);
+    for &reference in &near {
+        let unit = battle.unit(reference);
+        if reference != target && !unit.flying && unit.indirect_targetable(battle) {
+            let distance = dist(unit.x, unit.y, tx, ty);
+            if distance <= best_distance {
+                best_distance = distance;
+                best = Some(reference);
+            }
+        }
+    }
+    near.clear();
+    battle.defense_scratch = near;
+    if let Some(best) = best {
+        let spec = battle.catalog.hot.projectile("MergedCannonProjectile");
+        let u = battle.unit(best);
+        let flight = dist(tx, ty, u.x, u.y) / spec.speed.max(1e-6);
+        let mut bounce = Pending::new(
+            battle.t + flight,
+            u.x,
+            u.y,
+            0.0,
+            bounce_damage,
+            false,
+            true,
+            battle.building(owner).source.clone(),
+        );
+        bounce.extra.direct = true;
+        bounce.extra.origin = Some((tx, ty));
+        bounce.extra.visual_kind = Some("ricochet");
+        bounce.target = Some(EntityRef::Unit(best));
+        battle.add_pending(bounce);
+    }
+}
+
+// TH18 Super Wizard Tower: primary bolt travels before chaining from impact.
 fn super_wizard(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
-    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
+    let (w_range, w_damage, w_chain, w_chain_range, w_secondary, w_interval) = (
+        w.range,
+        w.damage,
+        w.extra.chain,
+        w.extra.chain_range,
+        w.extra.secondary,
+        w.interval,
+    );
     let mut target = w.target;
+    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
     if let Some(reference) = target {
         let unit = battle.unit(reference);
-        if !unit.alive || !unit.targetable(battle) || dist(unit.x, unit.y, bx, by) > w.range {
+        if !unit.alive || !unit.targetable(battle) || !geom::within(unit.x, unit.y, bx, by, w_range)
+        {
             target = None;
         }
     }
     if target.is_none() {
-        let mut pool = visible(battle, owner, w.range);
+        let mut pool = std::mem::take(&mut battle.defense_scratch);
+        visible_into(battle, owner, w_range, &mut pool);
         if pool.is_empty() {
+            battle.defense_scratch = pool;
             weapon_mut(battle, owner).target = None;
             return;
         }
-        pool.sort_by_key(|unit| unit.id.0);
         let index = battle.rng_mut().below(pool.len());
         target = Some(pool[index]);
+        pool.clear();
+        battle.defense_scratch = pool;
         weapon_mut(battle, owner).target = target;
     }
     let target = target.expect("Super Wizard Tower target");
-    battle.hit_unit(target, w.damage * damage_rage, None, "normal", None);
+    let spec = battle.catalog.hot.projectile("SuperWizardTowerProjectile");
+    let u = battle.unit(target);
+    let flight = 0.0_f64.max(dist(bx, by, u.x, u.y) - spec.start_offset) / spec.speed.max(1e-6);
+    let mut pending = Pending::new(
+        battle.t + flight,
+        u.x,
+        u.y,
+        0.0,
+        w_damage * damage_rage,
+        true,
+        true,
+        battle.building(owner).source.clone(),
+    );
+    pending.target = Some(EntityRef::Unit(target));
+    pending.extra.origin = Some((bx, by));
+    pending.extra.super_wizard = Some((owner, w_chain, w_chain_range, w_secondary * damage_rage));
+    pending.extra.visual_kind = Some("super_wizard");
+    battle.add_pending(pending);
+    weapon_mut(battle, owner).cooldown += w_interval;
+}
+
+pub fn super_wizard_impact(battle: &mut Battle, pending: Pending) {
+    let (_owner, chain, chain_range, secondary_damage) = pending
+        .extra
+        .super_wizard
+        .expect("Super Wizard Tower payload");
+    let Some(EntityRef::Unit(target)) = pending.target else {
+        return;
+    };
+    let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
+    if battle.unit(target).indirect_targetable(battle) {
+        battle.hit_unit(target, pending.damage, None, "normal", None);
+    }
     let mut hit = vec![target.id];
-    for _ in 0..w.extra.chain {
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    for _ in 0..chain {
         let mut next = None;
-        let mut next_distance = w.extra.chain_range;
-        let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
-        for reference in ordered_attackers_near(battle, tx, ty, next_distance) {
+        let mut next_distance = chain_range;
+        ordered_attackers_near_into(battle, tx, ty, next_distance, &mut near);
+        for &reference in &near {
             let unit = battle.unit(reference);
             if !hit.contains(&unit.id) && unit.indirect_targetable(battle) {
                 let distance = dist(unit.x, unit.y, tx, ty);
@@ -1897,9 +2350,10 @@ fn super_wizard(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
             break;
         };
         hit.push(next.id);
-        battle.hit_unit(next, w.extra.secondary * damage_rage, None, "normal", None);
+        battle.hit_unit(next, secondary_damage, None, "normal", None);
     }
-    weapon_mut(battle, owner).cooldown += w.interval;
+    near.clear();
+    battle.defense_scratch = near;
 }
 
 pub fn firespitter_in_sector(battle: &Battle, owner: BuildingId, x: f64, y: f64) -> bool {
@@ -1911,32 +2365,49 @@ pub fn firespitter_in_sector(battle: &Battle, owner: BuildingId, x: f64, y: f64)
     ((angle - w.facing + PI).rem_euclid(2.0 * PI) - PI).abs() <= w.extra.arc
 }
 
-// defense.py:1273-1334: native atan2 and Python modulo for sector tests.
+// Firespitter: non-tracking piercing bullets (GatlingGunAmmo DontTrackTarget=TRUE).
 fn firespitter(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
-    let w = weapon(battle, owner).clone();
+    let w = weapon(battle, owner);
     if w.cooldown > 0.0 {
         return;
     }
-    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
+    let (w_range, w_shots, w_damage, w_interval, was_mid_burst) = (
+        w.range,
+        w.extra.shots,
+        w.damage,
+        w.interval,
+        w.burst_left > 0,
+    );
     let mut target = w.target;
+    let (bx, by) = battle.entity_position(EntityRef::Building(owner));
     let in_sector = target.is_some_and(|target| {
         let unit = battle.unit(target);
         firespitter_in_sector(battle, owner, unit.x, unit.y)
     });
     if target.is_none_or(|target| {
         let unit = battle.unit(target);
-        !unit.alive || !unit.targetable(battle) || dist(unit.x, unit.y, bx, by) > w.range
+        !unit.alive || !unit.targetable(battle) || !geom::within(unit.x, unit.y, bx, by, w_range)
     }) || !in_sector
     {
-        weapon_mut(battle, owner).burst_left = 0;
-        let mut candidates = Vec::new();
-        for reference in visible(battle, owner, w.range) {
-            let unit = battle.unit(reference);
-            if firespitter_in_sector(battle, owner, unit.x, unit.y) {
-                candidates.push(reference);
-            }
+        if was_mid_burst {
+            // B6: losing target mid-burst triggers the full reload cooldown instead of
+            // restarting a fresh 20-shot burst on the same tick.
+            let actual = weapon_mut(battle, owner);
+            actual.burst_left = 0;
+            actual.target = None;
+            actual.cooldown += w_interval;
+            return;
         }
-        target = nearest(battle, &candidates, bx, by);
+        weapon_mut(battle, owner).burst_left = 0;
+        let mut pool = std::mem::take(&mut battle.defense_scratch);
+        visible_into(battle, owner, w_range, &mut pool);
+        pool.retain(|&reference| {
+            let unit = battle.unit(reference);
+            firespitter_in_sector(battle, owner, unit.x, unit.y)
+        });
+        target = nearest(battle, &pool, bx, by);
+        pool.clear();
+        battle.defense_scratch = pool;
         if target.is_none() {
             return;
         }
@@ -1944,35 +2415,31 @@ fn firespitter(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
     }
     let target = target.expect("Firespitter target");
     if weapon(battle, owner).burst_left <= 0 {
-        weapon_mut(battle, owner).burst_left = w.extra.shots as i64;
+        weapon_mut(battle, owner).burst_left = w_shots as i64;
     }
     let unit = battle.unit(target);
     let length = dist(unit.x, unit.y, bx, by);
     let ux = (unit.x - bx) / length.max(1e-9);
     let uy = (unit.y - by) / length.max(1e-9);
-    let mut path = vec![(length, target.id.0, target)];
-    for reference in ordered_attackers_near(battle, bx, by, length + 2.0) {
-        let unit = battle.unit(reference);
-        if reference == target || !unit.indirect_targetable(battle) {
-            continue;
-        }
-        let along = (unit.x - bx) * ux + (unit.y - by) * uy;
-        if !(1.7 <= along && along <= length + 2.0) {
-            continue;
-        }
-        if ((unit.x - bx) * uy - (unit.y - by) * ux).abs() > 0.5 {
-            continue;
-        }
-        path.push((along, unit.id.0, reference));
-    }
-    path.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .expect("finite path distance")
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    for &(_, _, reference) in path.iter().take(2) {
-        projectile(battle, owner, reference, w.damage * damage_rage, 20.0, 1.7);
-    }
+    // buildings.csv (Firespitter): PenetratingExtraRange=100 (1.0 tile),
+    // PenetratingHitBoxWidth=40 (0.4 tiles); projectiles.csv Speed=2000, StartOffset=170.
+    let spec = battle.catalog.hot.projectile("GatlingGunAmmo");
+    let max_along = length + 1.0;
+    let flight = 0.0_f64.max(length - spec.start_offset) / spec.speed.max(1e-6);
+    let mut pending = Pending::new(
+        battle.t + flight,
+        bx + ux * max_along,
+        by + uy * max_along,
+        0.0,
+        w_damage * damage_rage,
+        true,
+        true,
+        battle.building(owner).source.clone(),
+    );
+    pending.extra.origin = Some((bx, by));
+    pending.extra.firespitter_ray = Some((bx, by, ux, uy, max_along));
+    pending.extra.visual_kind = Some("firespitter");
+    battle.add_pending(pending);
     let actual = weapon_mut(battle, owner);
     actual.burst_left -= 1;
     actual.cooldown += if actual.burst_left > 0 {
@@ -1980,6 +2447,41 @@ fn firespitter(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
     } else {
         actual.interval
     };
+}
+
+pub fn firespitter_impact(battle: &mut Battle, pending: Pending) {
+    let (bx, by, ux, uy, max_along) = pending
+        .extra
+        .firespitter_ray
+        .expect("Firespitter ray payload");
+    let mut path: Vec<(f64, usize, UnitRef)> = Vec::new();
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    ordered_attackers_near_into(battle, bx, by, max_along, &mut near);
+    for &reference in &near {
+        let unit = battle.unit(reference);
+        if !unit.indirect_targetable(battle) {
+            continue;
+        }
+        let along = (unit.x - bx) * ux + (unit.y - by) * uy;
+        // Firespitter has 0 min-range and half_hit=1.0; melee troops stand at ~1.4-1.6.
+        if !(0.4 <= along && along <= max_along) {
+            continue;
+        }
+        if ((unit.x - bx) * uy - (unit.y - by) * ux).abs() > 0.4 {
+            continue;
+        }
+        path.push((along, unit.id.0, reference));
+    }
+    near.clear();
+    battle.defense_scratch = near;
+    path.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .expect("finite path distance")
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for &(_, _, reference) in path.iter().take(2) {
+        battle.hit_unit(reference, pending.damage, None, "normal", None);
+    }
 }
 
 struct RevengeShot {
@@ -2040,30 +2542,30 @@ pub fn revenge_impact(battle: &mut Battle, pending: Pending) {
     }
     let unit = battle.unit(target);
     let (x, y) = (unit.x, unit.y);
-    // Keep the wiki's two-tile radius: projectiles.csv MaxBounceDistance=450
-    // conflicts with it (output/hunt/r9/s5.out #1).
-    let next = ordered_attackers_near(battle, x, y, 2.0)
-        .into_iter()
-        .find(|reference| {
-            let unit = battle.unit(*reference);
-            !shot.hit.contains(&EntityRef::Unit(*reference)) && unit.indirect_targetable(battle)
-        });
+    // projectiles.csv RevengeTowerProjectile*: MaxBounceDistance = 450 (4.5 tiles).
+    let bounce_radius = battle
+        .catalog
+        .hot
+        .projectile("RevengeTowerProjectile1")
+        .max_bounce_distance;
+    let mut near = std::mem::take(&mut battle.defense_scratch);
+    ordered_attackers_near_into(battle, x, y, bounce_radius, &mut near);
+    let next = near.iter().copied().find(|reference| {
+        let unit = battle.unit(*reference);
+        !shot.hit.contains(&EntityRef::Unit(*reference)) && unit.indirect_targetable(battle)
+    });
+    near.clear();
+    battle.defense_scratch = near;
     let Some(next) = next else {
         return;
     };
-    let column = ["Damage per Shot (Secondary)", "Damage per Shot (Tertiary)"][shot.hit.len() - 1];
-    let owner = battle.building(shot.owner);
-    let damage = battle
-        .catalog
-        .stats
-        .get(
-            &owner.name,
-            owner.level.as_ref().expect("Revenge Tower level"),
-            &[column],
-            None,
-        )
-        .expect("Revenge Tower chain damage")
-        * pending.extra.rage;
+    let cache = weapon(battle, shot.owner).cache;
+    let base = if shot.hit.len() == 1 {
+        cache.revenge_secondary
+    } else {
+        cache.revenge_tertiary
+    };
+    let damage = base * pending.extra.rage;
     let mut following = shot;
     following.hit.push(EntityRef::Unit(next));
     revenge_projectile(
@@ -2096,20 +2598,11 @@ fn revenge_profile(
     } else {
         1
     };
-    let building = battle.building(owner);
+    let w = weapon(battle, owner);
     let damage = if stage == 1 {
-        weapon(battle, owner).damage
+        w.damage
     } else {
-        battle
-            .catalog
-            .stats
-            .get(
-                &building.name,
-                building.level.as_ref().expect("Revenge Tower level"),
-                &["Damage per Shot (Primary)"],
-                None,
-            )
-            .expect("Revenge Tower primary damage")
+        w.cache.revenge_primary
     } * damage_rage;
     let interval = if stage == 1 {
         1.2
@@ -2139,25 +2632,30 @@ fn revenge(battle: &mut Battle, owner: BuildingId, target: UnitRef, damage_rage:
 
 // defense.py:1373-1409: health rescales immediately; damage lingers one second.
 pub fn bell_tick(battle: &mut Battle) {
+    if battle.spatial.hero_bells.is_empty() {
+        return;
+    }
     let bells: Vec<_> = battle
-        .buildings
+        .spatial
+        .hero_bells
         .iter()
-        .filter(|building| building.alive && building.name_id == Name::HeroBell && battle.t >= 2.2)
-        .map(|building| building.id)
+        .filter_map(|&idx| {
+            let b = &battle.buildings[idx];
+            (b.alive && b.name_id == Name::HeroBell && battle.t >= 2.2).then_some(b.id)
+        })
         .collect();
     let heroes: Vec<_> = battle
         .defenders_pool()
         .filter(|hero| hero.alive && hero.is_hero)
         .map(Unit::reference)
         .collect();
+    let bell_range = battle.catalog.hot.hero_bell_range;
     for hero in heroes {
         let (mut damage_boost, mut health_boost) = (0.0_f64, 0.0_f64);
         for &bell in &bells {
             let building = battle.building(bell);
             let unit = battle.unit(hero);
-            if dist(unit.x, unit.y, building.x, building.y)
-                > battle.catalog.stats.attrs("Hero Bell").at("range").f64()
-            {
+            if !geom::within(unit.x, unit.y, building.x, building.y, bell_range) {
                 continue;
             }
             let level = building.level.as_ref().expect("Hero Bell level");
@@ -2171,22 +2669,32 @@ pub fn bell_tick(battle: &mut Battle) {
                 .iter()
                 .find(|(key, _)| key == "crafting:health")
                 .map_or(level, |(_, level)| level);
-            damage_boost = damage_boost.max(
+            let dps_boost = match damage_level {
+                Level::Int(lv) => battle.catalog.hot.hero_bell_levels.get(lv).map(|&(d, _)| d),
+                _ => None,
+            }
+            .unwrap_or_else(|| {
                 battle
                     .catalog
                     .stats
                     .get("Hero Bell", damage_level, &["Hero DPS Boost"], None)
                     .expect("Hero Bell damage boost")
-                    / 100.0,
-            );
-            health_boost = health_boost.max(
+                    / 100.0
+            });
+            let hp_boost = match health_level {
+                Level::Int(lv) => battle.catalog.hot.hero_bell_levels.get(lv).map(|&(_, h)| h),
+                _ => None,
+            }
+            .unwrap_or_else(|| {
                 battle
                     .catalog
                     .stats
                     .get("Hero Bell", health_level, &["Hero HP Boost"], None)
                     .expect("Hero Bell health boost")
-                    / 100.0,
-            );
+                    / 100.0
+            });
+            damage_boost = damage_boost.max(dps_boost);
+            health_boost = health_boost.max(hp_boost);
         }
         let t = battle.t;
         let unit = battle.unit_mut(hero);

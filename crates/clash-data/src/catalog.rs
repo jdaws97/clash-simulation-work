@@ -240,6 +240,415 @@ pub struct BuildingType {
     pub weapon_key: Option<String>,
 }
 
+/// Precompiled projectile flight parameters (tiles/s, tiles, seconds).
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectileSpec {
+    pub speed: f64,
+    pub start_offset: f64,
+    pub fixed_travel: f64,
+    pub damage_delay: f64,
+    pub max_bounce_distance: f64,
+    pub dont_track_target: bool,
+}
+
+/// Precompiled Giga Inferno parameters for TH13–TH16.
+#[derive(Clone, Copy, Debug)]
+pub struct GigaInfernoProfile {
+    pub dps: f64,
+    pub targets: usize,
+    pub range: f64,
+    pub death: f64,
+    pub death_radius: f64,
+    pub poison_dps: f64,
+    pub poison_time: f64,
+    pub slow: f64,
+}
+
+/// Precompiled hot-path tables populated once at catalog load time to eliminate
+/// per-tick JSON and wiki-column substring lookups inside combat loops.
+#[derive(Clone, Debug)]
+pub struct HotCatalog {
+    pub does_not_open_cc: HashMap<String, bool>,
+    pub warden_hero_weight: f64,
+    pub warden_pet_weight: f64,
+    pub warden_weights: HashMap<String, f64>,
+    pub def_rage_gap: f64,
+    pub def_rage_boost_time: f64,
+    pub jump_boost_time: f64,
+    pub hero_patrol_radius: HashMap<String, f64>,
+    pub hero_alert_radius: HashMap<String, f64>,
+    pub hero_search_radius: HashMap<String, f64>,
+    pub hero_bell_range: f64,
+    pub hero_bell_levels: HashMap<i64, (f64, f64)>,
+    pub projectiles: HashMap<String, ProjectileSpec>,
+    pub giga_inferno: [GigaInfernoProfile; 4],
+}
+
+impl HotCatalog {
+    fn build(
+        stats: &Stats,
+        game_data: &HashMap<String, HashMap<String, Vec<Json>>>,
+        warden_weights_json: &Json,
+        setup: &Json,
+    ) -> Self {
+        let mut does_not_open_cc = HashMap::default();
+        for table in ["characters", "heroes", "pets"] {
+            if let Some(entries) = game_data.get(table) {
+                for (name, rows) in entries {
+                    if let Some(first) = rows.first() {
+                        if first.get("DoesNotOpenCC").and_then(Json::opt_str) == Some("TRUE") {
+                            does_not_open_cc.insert(name.clone(), true);
+                        }
+                    }
+                }
+            }
+        }
+        // Mirror game_unit_data aliases so lookups by display name hit in O(1).
+        for (alias, canonical) in [
+            ("Frostmite", "Icemite"),
+            ("Firemite", "Firemite Spawn"),
+            ("Ice Pup", "Ice Hound Pup"),
+            ("Lavaloon", "GW Equipment Lavaloon"),
+            ("Lavaloon Pup", "GW Equipment Lavaloon Pup"),
+            ("Snake", "BK Equipment Snake"),
+            ("Bat", "Spell Bat"),
+            ("Henchman", "MP Equipment Henchman"),
+            ("Spell Skeleton", "Spell Shielded Skeleton"),
+            ("L.A.S.S.I", "LASSI"),
+            ("Greedy Raven", "Crow"),
+        ] {
+            if does_not_open_cc.get(canonical).copied().unwrap_or(false) {
+                does_not_open_cc.insert(alias.to_owned(), true);
+            }
+        }
+
+        let warden_hero_weight = warden_weights_json
+            .get("heroes")
+            .and_then(|v| match v {
+                Json::Num(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(21.0);
+        let warden_pet_weight = warden_weights_json
+            .get("pets")
+            .and_then(|v| match v {
+                Json::Num(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(3.0);
+        let mut warden_weights = HashMap::default();
+        if let Some(Json::Obj(entries)) = warden_weights_json.get("weights") {
+            for (k, v) in entries {
+                if let Json::Num(n) = v {
+                    warden_weights.insert(k.clone(), *n);
+                }
+            }
+        }
+
+        let spell_row = |name: &str| -> Option<&Json> {
+            game_data
+                .get("spells")
+                .and_then(|m| m.get(name))
+                .and_then(|rows| rows.first())
+        };
+        let def_rage_row = spell_row("Spell Tower Rage");
+        let def_rage_gap = def_rage_row
+            .map(|r| game_int(r, "TimeBetweenHitsMS", 300) as f64 / 1000.0)
+            .unwrap_or(0.3);
+        let def_rage_boost_time = def_rage_row
+            .map(|r| game_int(r, "BoostTimeMS", 1000) as f64 / 1000.0)
+            .unwrap_or(1.0);
+        let jump_boost_time = spell_row("Jump")
+            .map(|r| game_int(r, "JumpBoostMS", 400) as f64 / 1000.0)
+            .unwrap_or(0.4);
+
+        let mut hero_patrol_radius = HashMap::default();
+        let mut hero_alert_radius = HashMap::default();
+        let mut hero_search_radius = HashMap::default();
+        if let Some(heroes) = game_data.get("heroes") {
+            for (name, rows) in heroes {
+                if let Some(first) = rows.first() {
+                    let patrol = game_int(first, "PatrolRadius", 0);
+                    if patrol > 0 {
+                        hero_patrol_radius.insert(name.clone(), patrol as f64 / 100.0);
+                    }
+                    let alert = game_int(first, "AlertRadius", 0);
+                    if alert > 0 {
+                        hero_alert_radius.insert(name.clone(), alert as f64 / 100.0);
+                    }
+                    let search = game_int(first, "MaxSearchRadiusForDefender", 0);
+                    if search > 0 {
+                        hero_search_radius.insert(name.clone(), search as f64 / 100.0);
+                    }
+                }
+            }
+        }
+        // Fallback defaults from v18.200.9 heroes.csv if omitted from trimmed game_data.
+        for (name, patrol, alert, search) in [
+            ("Barbarian King", 3.0, 12.0, 10.0),
+            ("Archer Queen", 3.0, 13.0, 10.0),
+            ("Grand Warden", 2.0, 13.0, 10.0),
+            ("Royal Champion", 3.0, 12.0, 10.0),
+            ("Minion Prince", 3.0, 12.0, 10.0),
+            ("Dragon Duke", 3.0, 12.0, 10.0),
+        ] {
+            hero_patrol_radius.entry(name.to_owned()).or_insert(patrol);
+            hero_alert_radius.entry(name.to_owned()).or_insert(alert);
+            hero_search_radius.entry(name.to_owned()).or_insert(search);
+        }
+
+        let hero_bell_range = stats
+            .registry
+            .get("Hero Bell")
+            .and_then(|rec| rec.get("attrs"))
+            .and_then(|attrs| attrs.get("range"))
+            .and_then(|v| match v {
+                Json::Num(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(50.0);
+        let mut hero_bell_levels = HashMap::default();
+        if let Some(rec) = stats.registry.get("Hero Bell") {
+            if let Some(Json::Arr(levels)) = rec.get("levels") {
+                for entry in levels {
+                    if let Some(Json::Num(lv)) = entry.get("level") {
+                        let lvl = *lv as i64;
+                        let key = Level::Int(lvl);
+                        let dps = stats
+                            .get("Hero Bell", &key, &["Hero DPS Boost"], Some(0.0))
+                            .unwrap_or(0.0)
+                            / 100.0;
+                        let hp = stats
+                            .get("Hero Bell", &key, &["Hero HP Boost"], Some(0.0))
+                            .unwrap_or(0.0)
+                            / 100.0;
+                        hero_bell_levels.insert(lvl, (dps, hp));
+                    }
+                }
+            }
+        }
+
+        let mut projectiles = HashMap::default();
+        if let Some(entries) = game_data.get("projectiles") {
+            for (name, rows) in entries {
+                if let Some(row) = rows.first() {
+                    let speed = game_int(row, "Speed", 0) as f64 / 100.0;
+                    let start_offset = game_int(row, "StartOffset", 0) as f64 / 100.0;
+                    let fixed_travel = game_int(row, "FixedTravelTime", 0) as f64 / 1000.0;
+                    let damage_delay = game_int(row, "DamageDelay", 0) as f64 / 1000.0;
+                    let max_bounce_distance = game_int(row, "MaxBounceDistance", 0) as f64 / 100.0;
+                    let dont_track_target =
+                        row.get("DontTrackTarget").and_then(Json::opt_str) == Some("TRUE");
+                    projectiles.insert(
+                        name.clone(),
+                        ProjectileSpec {
+                            speed,
+                            start_offset,
+                            fixed_travel,
+                            damage_delay,
+                            max_bounce_distance,
+                            dont_track_target,
+                        },
+                    );
+                }
+            }
+        }
+        // Authoritative v18.200.9 projectiles.csv defaults for key defenses.
+        for (name, spec) in [
+            (
+                "MonolithProjectileMin",
+                ProjectileSpec {
+                    speed: 22.0,
+                    start_offset: 0.6,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "MergedCannonProjectile",
+                ProjectileSpec {
+                    speed: 12.0,
+                    start_offset: 2.0,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 3.5,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "Fishing Hook",
+                ProjectileSpec {
+                    speed: 9.5,
+                    start_offset: 0.5,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "GatlingGunAmmo",
+                ProjectileSpec {
+                    speed: 20.0,
+                    start_offset: 1.7,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: true,
+                },
+            ),
+            (
+                "Artillery Ammo1",
+                ProjectileSpec {
+                    speed: 5.0,
+                    start_offset: 0.0,
+                    fixed_travel: 5.0,
+                    damage_delay: 0.58,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "RevengeTowerProjectile1",
+                ProjectileSpec {
+                    speed: 14.0,
+                    start_offset: 1.35,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 4.5,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "SuperWizardTowerProjectile",
+                ProjectileSpec {
+                    speed: 12.0,
+                    start_offset: 0.4,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: false,
+                },
+            ),
+            (
+                "InfernoArtilleryProjectile",
+                ProjectileSpec {
+                    speed: 9.0,
+                    start_offset: 0.5,
+                    fixed_travel: 0.0,
+                    damage_delay: 0.0,
+                    max_bounce_distance: 0.0,
+                    dont_track_target: false,
+                },
+            ),
+        ] {
+            projectiles.entry(name.to_owned()).or_insert(spec);
+        }
+
+        // TH13–TH16 Giga Inferno profiles (TH13–TH15 from wiki tables, TH16 from catalog setup).
+        let th16_json = setup.get("giga_inferno").and_then(|g| g.get("16"));
+        let th16_f = |k: &str, d: f64| -> f64 {
+            th16_json
+                .and_then(|o| o.get(k))
+                .and_then(|v| match v {
+                    Json::Num(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(d)
+        };
+        let giga_inferno = [
+            // TH13: Giga Inferno (freeze/slowdown on death, no poison DPS)
+            GigaInfernoProfile {
+                dps: 220.0,
+                targets: 4,
+                range: 10.0,
+                death: 700.0,
+                death_radius: 4.0,
+                poison_dps: 0.0,
+                poison_time: 8.0,
+                slow: 0.5,
+            },
+            // TH14: Giga Inferno (poison on death)
+            GigaInfernoProfile {
+                dps: 280.0,
+                targets: 4,
+                range: 10.0,
+                death: 900.0,
+                death_radius: 4.0,
+                poison_dps: 180.0,
+                poison_time: 12.0,
+                slow: 0.5,
+            },
+            // TH15: Giga Inferno
+            GigaInfernoProfile {
+                dps: 300.0,
+                targets: 4,
+                range: 10.0,
+                death: 1000.0,
+                death_radius: 4.5,
+                poison_dps: 180.0,
+                poison_time: 12.0,
+                slow: 0.5,
+            },
+            // TH16: Giga Inferno
+            GigaInfernoProfile {
+                dps: th16_f("dps", 300.0),
+                targets: th16_f("targets", 4.0) as usize,
+                range: th16_f("range", 10.0),
+                death: th16_f("death", 1100.0),
+                death_radius: th16_f("death_radius", 4.5),
+                poison_dps: th16_f("poison_dps", 180.0),
+                poison_time: th16_f("poison_time", 12.0),
+                slow: th16_f("slow", 0.5),
+            },
+        ];
+
+        Self {
+            does_not_open_cc,
+            warden_hero_weight,
+            warden_pet_weight,
+            warden_weights,
+            def_rage_gap,
+            def_rage_boost_time,
+            jump_boost_time,
+            hero_patrol_radius,
+            hero_alert_radius,
+            hero_search_radius,
+            hero_bell_range,
+            hero_bell_levels,
+            projectiles,
+            giga_inferno,
+        }
+    }
+
+    #[inline]
+    pub fn warden_weight(&self, name: &str, is_hero: bool, is_pet: bool) -> f64 {
+        if is_hero {
+            self.warden_hero_weight
+        } else if is_pet {
+            self.warden_pet_weight
+        } else {
+            self.warden_weights.get(name).copied().unwrap_or(0.0)
+        }
+    }
+
+    #[inline]
+    pub fn projectile(&self, name: &str) -> ProjectileSpec {
+        self.projectiles
+            .get(name)
+            .copied()
+            .expect("precompiled projectile spec")
+    }
+
+    #[inline]
+    pub fn giga_inferno_for_th(&self, town_hall: i64) -> GigaInfernoProfile {
+        let idx = (town_hall.clamp(13, 16) - 13) as usize;
+        self.giga_inferno[idx]
+    }
+}
+
 pub struct Catalog {
     pub stats: Stats,
     pub units: HashMap<String, CatalogUnit>,
@@ -267,6 +676,8 @@ pub struct Catalog {
     pub setup: Json,
     /// Resolved Python helpers, including ClashKing/CSV ability overlays.
     pub resolved: Json,
+    /// Precompiled zero-JSON combat tables populated once at load time.
+    pub hot: HotCatalog,
 }
 
 impl Catalog {
@@ -274,6 +685,223 @@ impl Catalog {
         let text =
             fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let value = json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self::from_json(&value, &path.display().to_string()))
+    }
+
+    /// Load `catalog.json` and append verified TH19 offense levels (`required_town_hall = 19`)
+    /// from `data/source/th19-offense-2026-12.json` (extracted from live `ClashKingAssets`).
+    ///
+    /// Existing TH16–TH18 level rows remain 100% untouched; TH19 levels activate ONLY when an
+    /// attacker plan explicitly targets `town_hall = 19`.
+    pub fn load_with_th19_offense(path: &Path, overlay_path: &Path) -> Result<Self, String> {
+        let text =
+            fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut value =
+            json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !overlay_path.is_file() {
+            return Ok(Self::from_json(&value, &path.display().to_string()));
+        }
+        let ov_text = fs::read_to_string(overlay_path)
+            .map_err(|error| format!("{}: {error}", overlay_path.display()))?;
+        let ov = json::parse(&ov_text)
+            .map_err(|error| format!("{}: {error}", overlay_path.display()))?;
+
+        // Collect (name, new_level, hp, dps) entries from heroes & troops sections.
+        let mut unit_upgrades: Vec<(String, i64, f64, f64)> = Vec::new();
+        for section in ["heroes", "troops"] {
+            if let Some(Json::Obj(entries)) = ov.get(section) {
+                for (name, rec) in entries {
+                    let lv = rec.get("level").and_then(Json::opt_f64).unwrap_or(0.0) as i64;
+                    let hp = rec.get("hitpoints").and_then(Json::opt_f64).unwrap_or(0.0);
+                    let dps = rec.get("dps").and_then(Json::opt_f64).unwrap_or(0.0);
+                    if lv > 0 && hp > 0.0 {
+                        unit_upgrades.push((name.clone(), lv, hp, dps));
+                    }
+                }
+            }
+        }
+        let mut spell_upgrades: Vec<(String, i64, f64)> = Vec::new();
+        if let Some(Json::Obj(entries)) = ov.get("spells") {
+            for (name, rec) in entries {
+                let lv = rec.get("level").and_then(Json::opt_f64).unwrap_or(0.0) as i64;
+                let dmg = rec.get("damage").and_then(Json::opt_f64).unwrap_or(0.0);
+                if lv > 0 {
+                    spell_upgrades.push((name.clone(), lv, dmg));
+                }
+            }
+        }
+
+        // 1. Append TH19 rows into `registry[name]["levels"]` (cloning TH18 max row & updating stats).
+        let mut prev_unit_levels: Vec<(String, i64, i64, f64, f64)> = Vec::new();
+        let mut prev_spell_levels: Vec<(String, i64, i64)> = Vec::new();
+        if let Json::Obj(ref mut root_map) = value {
+            if let Some((_, Json::Obj(ref mut registry))) =
+                root_map.iter_mut().find(|(k, _)| k == "registry")
+            {
+                for (name, new_lv, hp, dps) in &unit_upgrades {
+                    if let Some((_, Json::Obj(ref mut rec))) =
+                        registry.iter_mut().find(|(k, _)| k == name)
+                    {
+                        if let Some((_, Json::Arr(ref mut levels))) =
+                            rec.iter_mut().find(|(k, _)| k == "levels")
+                        {
+                            let already = levels.iter().any(|e| {
+                                e.get("level").and_then(Json::opt_f64) == Some(*new_lv as f64)
+                            });
+                            if !already {
+                                if let Some(last) = levels.last().cloned() {
+                                    let old_lv =
+                                        last.get("level").and_then(Json::opt_f64).unwrap_or(0.0)
+                                            as i64;
+                                    let mut next = last;
+                                    if let Json::Obj(ref mut m) = next {
+                                        for (k, v) in m.iter_mut() {
+                                            match k.as_str() {
+                                                "level" => *v = Json::Num(*new_lv as f64),
+                                                "hitpoints" | "hp" => *v = Json::Num(*hp),
+                                                "dps" | "damage_per_second" => {
+                                                    *v = Json::Num(dps.abs());
+                                                }
+                                                "required_town_hall"
+                                                | "town_hall_level_required" => {
+                                                    *v = Json::Num(19.0);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        if !m.iter().any(|(k, _)| k == "required_town_hall") {
+                                            m.push((
+                                                "required_town_hall".to_owned(),
+                                                Json::Num(19.0),
+                                            ));
+                                        }
+                                    }
+                                    levels.push(next);
+                                    prev_unit_levels.push((
+                                        name.clone(),
+                                        old_lv,
+                                        *new_lv,
+                                        *hp,
+                                        dps.abs(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (name, new_lv, dmg) in &spell_upgrades {
+                    if let Some((_, Json::Obj(ref mut rec))) =
+                        registry.iter_mut().find(|(k, _)| k == name)
+                    {
+                        if let Some((_, Json::Arr(ref mut levels))) =
+                            rec.iter_mut().find(|(k, _)| k == "levels")
+                        {
+                            let already = levels.iter().any(|e| {
+                                e.get("level").and_then(Json::opt_f64) == Some(*new_lv as f64)
+                            });
+                            if !already {
+                                if let Some(last) = levels.last().cloned() {
+                                    let old_lv =
+                                        last.get("level").and_then(Json::opt_f64).unwrap_or(0.0)
+                                            as i64;
+                                    let mut next = last;
+                                    if let Json::Obj(ref mut m) = next {
+                                        for (k, v) in m.iter_mut() {
+                                            match k.as_str() {
+                                                "level" => *v = Json::Num(*new_lv as f64),
+                                                "damage" | "total_damage" if *dmg != 0.0 => {
+                                                    *v = Json::Num(dmg.abs());
+                                                }
+                                                "required_town_hall"
+                                                | "town_hall_level_required" => {
+                                                    *v = Json::Num(19.0);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        if !m.iter().any(|(k, _)| k == "required_town_hall") {
+                                            m.push((
+                                                "required_town_hall".to_owned(),
+                                                Json::Num(19.0),
+                                            ));
+                                        }
+                                    }
+                                    levels.push(next);
+                                    prev_spell_levels.push((name.clone(), old_lv, *new_lv));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Append matching `"Name|NewLevel"` entries into `unit_numbers` with exact TH19 HP/DPS.
+            if let Some((_, Json::Obj(ref mut unit_nums))) =
+                root_map.iter_mut().find(|(k, _)| k == "unit_numbers")
+            {
+                for (name, old_lv, new_lv, hp, dps) in &prev_unit_levels {
+                    let old_key = format!("{name}|{old_lv}");
+                    let new_key = format!("{name}|{new_lv}");
+                    if unit_nums.iter().any(|(k, _)| k == &new_key) {
+                        continue;
+                    }
+                    if let Some((_, mut cloned)) =
+                        unit_nums.iter().find(|(k, _)| k == &old_key).cloned()
+                    {
+                        if let Json::Obj(ref mut m) = cloned {
+                            let old_dps = m
+                                .iter()
+                                .find(|(k, _)| k == "dps")
+                                .and_then(|(_, v)| v.opt_f64())
+                                .unwrap_or(0.0);
+                            let ratio = if old_dps > 0.0 && *dps > 0.0 {
+                                *dps / old_dps
+                            } else {
+                                1.0
+                            };
+                            for (k, v) in m.iter_mut() {
+                                match k.as_str() {
+                                    "hp" => *v = Json::Num(*hp),
+                                    "dps" if *dps > 0.0 => *v = Json::Num(*dps),
+                                    "dpa" if *dps > 0.0 => {
+                                        if let Some(dpa) = v.opt_f64() {
+                                            *v = Json::Num(dpa * ratio);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        unit_nums.push((new_key, cloned));
+                    }
+                }
+            }
+
+            // 3. Clone `"Spell|OldLv"` -> `"Spell|NewLv"` inside `resolved.{spell_radii,zap_radii}`
+            //    so TH19 spell levels (e.g. Totem Spell|5, Lightning Spell|14) resolve cleanly.
+            if let Some((_, Json::Obj(ref mut resolved))) =
+                root_map.iter_mut().find(|(k, _)| k == "resolved")
+            {
+                for table_name in ["spell_radii", "zap_radii"] {
+                    if let Some((_, Json::Obj(ref mut tbl))) =
+                        resolved.iter_mut().find(|(k, _)| k == table_name)
+                    {
+                        for (name, old_lv, new_lv) in &prev_spell_levels {
+                            let old_key = format!("{name}|{old_lv}");
+                            let new_key = format!("{name}|{new_lv}");
+                            if tbl.iter().any(|(k, _)| k == &new_key) {
+                                continue;
+                            }
+                            if let Some((_, val)) = tbl.iter().find(|(k, _)| k == &old_key).cloned()
+                            {
+                                tbl.push((new_key, val));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self::from_json(&value, &path.display().to_string()))
     }
 
@@ -380,6 +1008,29 @@ impl Catalog {
                 .map(|(k, v)| (k, v.number()))
                 .collect()
         };
+        let game_data: HashMap<String, HashMap<String, Vec<Json>>> = n
+            .field("game_data")
+            .object()
+            .into_iter()
+            .map(|(table, entries)| {
+                let entries = entries
+                    .object()
+                    .into_iter()
+                    .map(|(name, rows)| {
+                        let rows = rows
+                            .array()
+                            .into_iter()
+                            .map(|row| row.value.clone())
+                            .collect();
+                        (name, rows)
+                    })
+                    .collect();
+                (table, entries)
+            })
+            .collect();
+        let warden_weights = n.field("warden_weights").value.clone();
+        let setup = n.optional("setup").map_or(Json::Null, |v| v.value.clone());
+        let hot = HotCatalog::build(&stats, &game_data, &warden_weights, &setup);
         Self {
             stats,
             units,
@@ -391,32 +1042,14 @@ impl Catalog {
             new_target_delays: number_map("new_target_delays"),
             game_ranges: number_map("game_ranges"),
             pet_spawn_ranges: number_map("pet_spawn_ranges"),
-            game_data: n
-                .field("game_data")
-                .object()
-                .into_iter()
-                .map(|(table, entries)| {
-                    let entries = entries
-                        .object()
-                        .into_iter()
-                        .map(|(name, rows)| {
-                            let rows = rows
-                                .array()
-                                .into_iter()
-                                .map(|row| row.value.clone())
-                                .collect();
-                            (name, rows)
-                        })
-                        .collect();
-                    (table, entries)
-                })
-                .collect(),
-            warden_weights: n.field("warden_weights").value.clone(),
+            game_data,
+            warden_weights,
             poison_ramp: n.field("poison_ramp").number(),
             world: n.field("world").usize(),
             margin: n.field("margin").number(),
-            setup: n.optional("setup").map_or(Json::Null, |v| v.value.clone()),
+            setup,
             resolved: n.field("resolved").value.clone(),
+            hot,
         }
     }
 
@@ -531,5 +1164,36 @@ impl UnitSpec {
             flying_override: None,
             notes: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod th19_overlay_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn th19_offense_overlay_loads_heroes_troops_and_spell_radii() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let cat_path = root.join("data/generated/catalog.json");
+        let overlay_path = root.join("data/source/th19-offense-2026-12.json");
+        let cat = Catalog::load_with_th19_offense(&cat_path, &overlay_path)
+            .expect("load catalog with TH19 offense overlay");
+
+        assert_eq!(cat.stats.max_level("Barbarian King", 19), Some(115));
+        assert_eq!(cat.stats.max_level("Archer Queen", 19), Some(115));
+        assert_eq!(cat.stats.max_level("Dragon", 19), Some(14));
+        assert_eq!(cat.stats.max_level("Thrower", 19), Some(5));
+        assert_eq!(cat.stats.max_level("Totem Spell", 19), Some(5));
+        assert!(cat.numbers("Dragon", &Level::Int(14)).hp > 5000.0);
+        assert!(
+            cat.resolved
+                .at("spell_radii")
+                .get("Totem Spell|5")
+                .is_some(),
+            "TH19 Totem Spell|5 radius must be populated in resolved.spell_radii"
+        );
     }
 }

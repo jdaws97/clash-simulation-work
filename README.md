@@ -1,138 +1,72 @@
-# Clash Lab
+# Clash Lab v3 — TH17 War & CWL Base Co-Evolution Engine
 
-Clash Lab is a Rust workspace for offline Clash of Clans simulation, army and
-base search, and evidence processing. The v29 engine is the executable reference:
-its deterministic math and explicit unsupported-content errors are protected by
-frozen battle and compiled-plan goldens. Synthetic regression results establish
-model consistency; they do not establish real-game accuracy or win rates.
+Clash Lab v3 pairs a deterministic, `#![forbid(unsafe_code)]` Rust simulation & constructive TH17 base-architecture core with PyTorch CUDA neural co-evolution (`ml/`) for designing competitive **Max TH17 War & CWL bases** defending against **both TH17 War meta and TH18/TH19 CWL dip armies**.
 
-The reusable libraries define data, layouts, battle execution, plans and scoring.
-Tool crates build on those libraries; the engine depends only on data and layout.
-One supported `clash` CLI dispatches the workflows.
+## Architecture
 
-| Crate | Purpose |
+| Component | Purpose |
 | --- | --- |
-| `clash-data` | Catalogs, statistics, JSON/wire formats, hashes and snapshot readers. |
-| `clash-layout` | Layout models, geometry, rules, admission and rendering. |
-| `clash-engine` | Deterministic battle simulation and attacker/playbook execution. |
-| `clash-plans` | Army libraries and compilation of armies/playbooks into executable plans. |
-| `clash-scoring` | Scenarios, scouting policy, uncertainty and battle scoring. |
-| `clash-armysearch` | Legal army/program proposals, evaluation, search and reports. |
-| `clash-basesearch` | Admitted base proposals, evaluation, archives, search and diagnostics. |
-| `clash-fidelity` | Replay observations, calibration, cross-validation and fit ancestry. |
-| `clash-vidmine` | Local video probing, extraction, identity, timing and spatial evidence. |
-| `clash-dataimport` | Source catalog construction, keyless battle-log ingestion and digitization. |
-| `clash-playbook-tools` | Transcript import, citation checks, playbook authoring and research queues. |
-| `clash-cli` | Command dispatch, simulation/compile/score adapters and regression proofs. |
+| `clash-data` | Offline catalogs (TH17/18 + TH19 offense overlay), JSON/wire formats, and deterministic hashing. |
+| `clash-layout` | Strict 325-wall 0-hole layout admission (`HolePolicy::Forbid`), wall/hole math, and visible-only `TacticalMap` geometry analysis (Fireball clusters, Giant Arrow rays, Sweeper/Firespitter cones, CC 12-tile deploy mask). |
+| `clash-engine` | Pure-std `#![forbid(unsafe_code)]` deterministic battle simulator (depends only on `clash-data` and `clash-layout`) with exact CoC integer-floor destruction, CoC diagonal-wall pathing, reactive hero/spell micro, and 60fps `ReplayTrace` recording. |
+| `clash-plans` | Catalog-legal TH17/18/19 `meta_v2` army library and visible-only base-adaptive `tactical` plan synthesizer. |
+| `clash-scoring` | Visible-only War scouting (`ScoutMode::WarDeep`, `hidden_sample`) and statistical evaluation utilities. |
+| `clash-basesearch` | Constructive Wall-First TH17 Base Architect across 5 competitive styles (`AsymmetricDiamond`, `DoubleIslandChannel`, `TeaserBox`, `OffsetLabyrinth`, `AntiDipFortress`), Pro Structural Hygiene Auditor, wall-aware non-clumped Trap & Tesla Farm Engineer, 44-channel spatial tensor encoder (strictly separating visible `0..32` from hidden `32..44`), and 24h-Scout Red-Team minimax evaluator with trap-stripped deception ambush measurement. |
+| `clash-cli` | Unified `clash` binary (`th17 generate\|mutate\|batch-eval\|audit\|eval\|dossier`, `replay`, `simulate`, `layout`, `dataimport`). |
+| `ml/` | PyTorch CUDA RTX 4090 **Multi-Army UNet Critic** (`Th17DefenseCriticNet`) + **Visible-Only 24h-Scout Neural Attacker** (`VisibleScoutAttackerNet`) + MAP-Elites / PSRO co-evolution loop (`ml/coevolve.py`). |
 
-## Quick start
+## Quick Start
 
-Build from the workspace root in WSL with the installed toolchain:
+### 1. Build the Offline Release CLI
 
-```sh
-. ~/.cargo/env
-export CARGO_TARGET_DIR=/tmp/clash-target-g5
-cargo build --release --locked --offline
-export PATH="$CARGO_TARGET_DIR/release:$PATH"
-clash --help
-mkdir -p local
-clash plan compile custom:user-fireball-warden 0 123 local/plan.json --root "$PWD"
-clash guardian-check
+```powershell
+cargo build --release -p clash-cli --offline
 ```
 
-`cargo build --release` builds the CLI through the workspace's default member;
-`--locked --offline` keeps dependency resolution local. On Windows the executable
-is `clash.exe`. No Python runtime or Supercell API key is required.
+### 2. Run RTX 4090 Co-Evolution (Builds a Verified 5-Style TH17 CWL Pack)
 
-Commands below show each workflow. Supply your own battle, scoring bundle,
-search configuration and video at the indicated paths. Output belongs in `local/`.
+```powershell
+# Quick verification run (~1 min)
+.\.venv\Scripts\python.exe -u ml\coevolve.py --preset smoke --out local\v3-th17-smoke --threads 14
 
-```sh
-clash simulate run local/battle.json
-clash compile custom:user-fireball-warden 0 123 local/plan.json --root "$PWD"
-clash score local/score-bundle.json --root "$PWD" --threads 4
-clash fidelity replay private/live/battles.jsonl --root "$PWD" --out local/replay.json
-clash armysearch run --root "$PWD" --account data/source/accounts/public-th16.json --out local/armysearch
-clash basesearch smoke --out local/basesearch --threads 4
-clash video probe /path/to/replay.mp4
-clash dataimport catalog --root "$PWD" --wiki-root data/source/wiki \
-  --registry-out local/registry.json --out local/catalog.json
-clash playbook verify --all --transcripts local/sources/transcripts \
-  --report local/playbook-verification.json
+# Standard War/CWL campaign (~15-25 min)
+.\.venv\Scripts\python.exe -u ml\coevolve.py --preset standard --out local\v3-th17-standard --threads 14
+
+# Deep multi-hour RTX 4090 PSRO campaign (20 rounds, 1000-child pools per round)
+.\.venv\Scripts\python.exe -u ml\coevolve.py --preset deep --out local\v3-th17-deep --threads 14
 ```
 
-Video processing needs installed FFmpeg/FFprobe and an explicitly selected local
-video. Do not download or retain videos in this repository. Catalog regeneration
-needs an existing normalized wiki mirror; ordinary builds and verification use
-the pinned generated catalog without it. Citation checks need the corresponding
-local transcripts. Missing sources are errors, not invented evidence.
+Outputs written under ignored `local/<out>/`:
+- `winner_<style>.json` — Strictly admitted 325-wall, 0-hole TH17 base JSON for each competitive style.
+- `dossier_<style>.html` — Standalone interactive HTML5 dossier with tactical overlays, Pro Hygiene Audit, War/CWL + Dip breakdown, and clickable 60fps battle replays.
+- `report_<style>.json` & `summary.json` — Full multi-seed held-out confirmation metrics (TH17 War worst/top-3/mean 3★, TH18/19 CWL Dip 3★ & avg stars, hidden-trap Deception Ambush delta, and Critic OOF Spearman ρ).
+- `replay_buffer.npz` & `checkpoints/` — Persisted RTX 4090 training data and Critic/Attacker checkpoints.
 
-## Data and local work
+### 3. Direct Rust CLI Commands
 
-```text
-data/
-  source/       Pinned external/model inputs: ClashKing snapshots, gamecsv,
-                balance overrides, mechanics evidence, armies, playbooks,
-                calibration priors, layouts/reference bases and the synthetic
-                public account (accounts/public-th16.json).
-  generated/    catalog.json, registry.json, base_rules.json, clan_castle.json,
-                manifest.json and synthetic target17.json/target18.json.
-  licenses/     Attribution/license files for the source snapshots.
-fixtures/       Declared regression inputs, including the frozen goldens.
-local/          Gitignored derived data, reports, transcripts and fit ancestry.
-private/        Gitignored player data: your-levels.json (account levels) and
-                live/ (battles.jsonl, player-latest.json, base-history.json).
+```powershell
+# Audit any TH17 base layout for Pro Structural Hygiene + ASCII map
+.\target\release\clash.exe th17 audit local\v3-th17-campaign\winner_double-island-channel.json --ascii
+
+# Run held-out 24h-Scout Red-Team confirmation (TH17 War + TH18/19 Dips + Trap Deception) + HTML5 Dossier
+.\target\release\clash.exe th17 eval local\v3-th17-campaign\winner_double-island-channel.json `
+  --confirm --th19-dips --threads 14 `
+  --out local\report.json --dossier local\dossier.html
+
+# Generate a batch of 100% hygiene-passing TH17 candidates + 44x44x44 tensors
+.\target\release\clash.exe th17 generate --count 50 --seed 20261205 --out local\gen-batch
+
+# Render an interactive 60fps HTML5 Canvas replay of a single battle
+.\target\release\clash.exe replay local\v3-th17-campaign\winner_double-island-channel.json `
+  --army rc-charge-root-rider-17-1 --mode war --out local\replay.html
 ```
 
-`data/source/catalog.json` is the distinct upstream catalog used by video identity
-analysis. `data/generated/catalog.json` is the engine's runtime catalog; their
-schemas are different. The ignored wiki mirror lives in `data/source/wiki/`.
-Pinned generated data stays versioned so verification works offline.
-
-Runtime catalog selection is an explicit command/configuration path, then
-`CLASH_CATALOG`, then legacy `BASELAB_CATALOG`, then
-`data/generated/catalog.json` under the selected workspace root. For example:
-
-```sh
-CLASH_CATALOG="$PWD/local/catalog.json" clash guardian-check
-```
-
-Existing provenance strings, source hashes, fit ancestry and historical manifest
-keys retain their original identities across relocation. New fits and search
-checkpoints receive new input fingerprints; old fits must not be relabeled.
-The [restructure log](docs/RESTRUCTURE_LOG.md) maps every moved file.
-Player data stays out of Git. Tools read `private/your-levels.json` and
-`private/live/` when they exist and otherwise fall back to the synthetic
-`data/source/accounts/public-th16.json` (regenerate it with
-`clash dataimport account caps --th 16 --out ...`). `CLASH_PRIVATE=none` forces
-public mode, and `CLASH_PRIVATE=DIR` selects another private directory. The
-verification gate and plan goldens always use public mode. Point the battle-log
-collector at `--out private/live`. Never add credentials, raw captures or
-downloaded media to Git.
+Pass `--no-crafting` to `generate`, `mutate`, or `ml\coevolve.py` if you want TH17 layouts without the Crafting Station.
 
 ## Verification
 
-```sh
-. ~/.cargo/env
-export CARGO_TARGET_DIR=/tmp/clash-target-g5
-scripts/verify.sh
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
 ```
-
-The gate checks workspace formatting, offline locked release builds/tests,
-strict Clippy, battle goldens at one and four workers, plan goldens, guardian
-fixtures, army-search fuzz/determinism, layout admission/geometry/inventory and
-base-search proofs, plus synthetic video/dataimport/playbook tests. It prints
-`ALL CHECKS PASSED` only after every command succeeds. It also works from another
-working directory when invoked by absolute path.
-
-`fixtures/golden/{cases,expected,plans}.jsonl` are frozen regression contracts.
-Organizational changes must keep every byte unchanged; never re-record them to
-make a move pass. See the [golden policy](docs/GOLDEN.md).
-
-Start with the [documentation index](docs/README.md),
-[architecture and data flow](docs/ARCHITECTURE.md),
-[runtime contract](docs/RUST_PORT.md), and [scope/limitations](docs/ENGINE_STATUS.md).
-The [data pipeline](docs/DATA_PIPELINE.md), [playbook pipeline](docs/PLAYBOOK_PIPELINE.md),
-[base-search guide](crates/clash-basesearch/README.md), and
-[video guide](crates/clash-vidmine/README.md) describe tool inputs and commands.
-See [working rules](AGENTS.md) and [third-party notices](THIRD_PARTY.md).

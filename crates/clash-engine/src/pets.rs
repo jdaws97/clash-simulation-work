@@ -762,7 +762,12 @@ pub fn passives(battle: &mut Battle, pet: UnitRef) {
         let hero = battle.unit(owner.expect("attached owner"));
         let (x, y) = (hero.x, hero.y);
         let unit = battle.unit_mut(pet);
-        unit.x = x;
-        unit.y = y;
+        if unit.x != x || unit.y != y {
+            unit.x = x;
+            unit.y = y;
+            if pet.team == crate::state::Team::Atk {
+                battle.buckets_dirty = true;
+            }
+        }
     }
 }

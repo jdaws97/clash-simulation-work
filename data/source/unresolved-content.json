@@ -1,25 +1,13 @@
 {
-  "checked_on": "2026-10-03",
-  "source": "https://supercell.com/en/games/clashofclans/blog/news/cosmic-curse-portal-panic-teleports-in/",
+  "checked_on": "2026-11-25",
+  "source": "https://supercell.com/en/games/clashofclans/blog/release-notes/welcome-to-town-hall-19/",
   "items": [
     {
       "id": "totem-thrower",
       "category": "temporary-troop",
       "announcement_window": "2026-10-01 through 2026-10-31",
-      "verified_announced_mechanics": {
-        "range_tiles": 6,
-        "target_type": "ground",
-        "totem_attacks": "first attack and every fourth attack thereafter",
-        "summon": "stationary decoy with passive health loss, targetable by ground and air defenses"
-      },
-      "unknown": [
-        "housing space",
-        "current per-level damage and hitpoints",
-        "attack interval and stun duration",
-        "Tiny Totem hitpoints, radius, and passive health loss",
-        "availability on this account and each mode"
-      ],
-      "status": "ANNOUNCED_CONTENT_MISSING_FROM_NUMERIC_SNAPSHOT"
+      "status": "EXPIRED_TEMPORARY_CONTENT",
+      "notes": "October 2026 temporary troop event ended 2026-10-31 and is no longer active."
     },
     {
       "id": "portal-pendant",
@@ -27,9 +15,51 @@
       "hero": "minion-prince",
       "announced_acquisition_window": "2026-10-08 through 2026-10-25 medal event",
       "announced_boost_window": "2026-10-20 through 2026-10-25",
+      "status": "RELEASED_IN_CATALOG_PENDING_ACCOUNT_OWNERSHIP",
+      "notes": "Released 2026-10-08; L1-27 numeric stats (including Oct 20 bonus HP buff) are present in data/generated/catalog.json and implemented in clash-engine (equipment#61). Account ownership must still be explicitly configured per profile."
+    },
+    {
+      "id": "heroic-spell",
+      "category": "elixir-spell",
+      "town_hall_unlock": 17,
+      "housing_space": 2,
+      "levels": "1-4",
+      "effective_date": "2026-11-16",
+      "status": "ANNOUNCED_CONTENT_MISSING_FROM_NUMERIC_SNAPSHOT",
+      "unknown": [
+        "per-level buff radius, duration, and boost multipliers from game CSV",
+        "exact interaction rules with Hero Equipment and Pets"
+      ],
+      "notes": "Released in the 2026-11-16 TH19 update (TH17 Elixir Spell, 2 housing space, L1-4). Requires pinned game CSV / ClashKing snapshot before numeric simulation."
+    },
+    {
+      "id": "squad-barracks",
+      "category": "army-building",
+      "town_hall_unlock": 8,
+      "footprint": "3x3",
+      "effective_date": "2026-11-16",
+      "status": "ANNOUNCED_CONTENT_MISSING_FROM_NUMERIC_SNAPSHOT",
+      "unknown": [
+        "per-level hitpoints and squad deployment stats from game CSV",
+        "exact 12-squad roster mechanics and targeting rules"
+      ],
+      "notes": "Released in the 2026-11-16 TH19 update (TH8-19 3x3 army building hosting 12 squads). Requires pinned game CSV / ClashKing snapshot before layout and combat modeling."
+    },
+    {
+      "id": "blizzard-axe",
+      "category": "hero-equipment",
+      "hero": "barbarian-king",
+      "rarity": "legendary",
+      "expected_window": "2026-12",
       "status": "FUTURE_CONTENT_NOT_ASSUMED_OWNED_OR_AVAILABLE",
-      "unknown": ["exact mechanics", "per-level statistics", "owned level"]
+      "unknown": [
+        "release date",
+        "exact mechanics",
+        "per-level statistics",
+        "owned level"
+      ],
+      "notes": "Upcoming December 2026 Barbarian King Legendary Equipment; excluded until released and captured in pinned source data."
     }
   ],
-  "coverage_consequence": "The permanent-content snapshot is not a complete current-season roster. Event branches require separate availability and numeric verification."
+  "coverage_consequence": "The pinned v18.200.9 + ClashKing b8f42a7 snapshot precedes the 2026-11-16 TH19 game-data drop. Official Nov 16 combat balance changes (Rage/Life Gem 260-HS cap, Ruin Witch damage-aura exclusion, Yeti/Super Yeti first-mite thresholds) are implemented in clash-engine; new TH19 entities (Heroic Spell, Squad Barracks) and Dec 2026 Blizzard Axe remain gated pending a newer pinned CSV/ClashKing snapshot."
 }

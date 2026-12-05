@@ -125,6 +125,54 @@ impl Battle {
             } else {
                 self.damage_by_source.push((label.into(), dealt));
             }
+            if self.telemetry.is_some() && dealt > 0.0 {
+                let is_trap = label.starts_with("trap:") || effect == Tag::Trap;
+                let hero_src = match source {
+                    Some(EntityRef::Unit(u_ref))
+                        if u_ref.team == Team::Def && self.unit(u_ref).is_hero =>
+                    {
+                        Some(self.unit(u_ref).name.clone())
+                    }
+                    _ => None,
+                };
+                let is_cc = match source {
+                    Some(EntityRef::Unit(u_ref)) => {
+                        crate::telemetry::is_defending_cc_source(self, u_ref)
+                    }
+                    _ => false,
+                };
+                let building_src = match source {
+                    Some(EntityRef::Building(b_id)) => Some(b_id),
+                    None if label == "th" => self.th,
+                    _ => None,
+                };
+                if let Some(tel) = &mut self.telemetry {
+                    if is_trap {
+                        tel.on_trap_damage(dealt);
+                    }
+                    if let Some(name) = hero_src {
+                        tel.on_def_hero_damage_dealt(&name, dealt);
+                    }
+                    if is_cc {
+                        tel.on_cc_damage(dealt);
+                    }
+                    if let Some(b_id) = building_src {
+                        tel.on_building_damage_dealt(b_id, dealt);
+                    }
+                }
+            }
+        } else if self.telemetry.is_some() && self.unit(victim).is_hero {
+            let absorbed = if armor > 0.0 {
+                amount
+            } else {
+                amount.min(self.unit(victim).hp)
+            };
+            if absorbed > 0.0 {
+                let name = self.unit(victim).name.clone();
+                if let Some(tel) = &mut self.telemetry {
+                    tel.on_def_hero_damage_tanked(&name, absorbed);
+                }
+            }
         }
         // Preserve the effect captured before on_damaged changes provenance.
         let aware = matches!(source, Some(EntityRef::Unit(v)) if v.team != victim.team)
@@ -198,6 +246,20 @@ impl Battle {
             }
             return;
         }
+        if self.telemetry.is_some() && victim.team == Team::Atk {
+            let u = self.unit(victim);
+            let is_rc = u.name_id == Name::RoyalChampion;
+            let blimp_shot_down = u.name_id == Name::BattleBlimp && u.hp <= 0.0;
+            let now = self.t;
+            if let Some(tel) = &mut self.telemetry {
+                if is_rc {
+                    tel.on_rc_recall_or_death(now);
+                }
+                if blimp_shot_down {
+                    tel.on_blimp_killed();
+                }
+            }
+        }
         let u = self.unit_mut(victim);
         u.alive = false;
         u.hp = 0.0;
@@ -205,6 +267,9 @@ impl Battle {
             // A terminal death consumes the Phoenix lifetime, including damage
             // on its expiry tick before the hero lifecycle tick runs.
             kit.doomed_at = None;
+        }
+        if victim.team == Team::Atk {
+            self.buckets_dirty = true;
         }
         heroes::summon_death(self, victim);
         units::on_death(self, victim);
@@ -243,12 +308,15 @@ impl Battle {
             if let Some(EntityRef::Unit(source)) = self.src_obj {
                 if source.team == Team::Atk
                     && !matches!(self.effect, Tag::Meteor | Tag::Spell | Tag::Poison)
+                    && !self.spatial.invis_towers.is_empty()
                 {
                     let (x, y) = self.entity_position(target);
                     let hp = self.building(id).hp;
                     let half_hit = self.building(id).half_hit;
                     let t = self.t;
-                    for tower in &mut self.buildings {
+                    let spatial = std::sync::Arc::clone(&self.spatial);
+                    for &tower_idx in &spatial.invis_towers {
+                        let tower = &mut self.buildings[tower_idx];
                         let Some(w) = &mut tower.weapon else {
                             continue;
                         };
@@ -257,7 +325,7 @@ impl Battle {
                             && w.mode.as_deref() == Some("invis")
                             && w.cooldown <= 0.0
                             // battle.py:731: Invisibility coverage includes building edges.
-                            && geom::edge_distance(tower.x, tower.y, x, y, half_hit) <= 4.5
+                            && geom::edge_distance_sq(tower.x, tower.y, x, y, half_hit) <= 20.25
                             && (hp > amount || tower.id == id)
                             && !w.extra.hit_triggers.iter().any(|(unit, _)| *unit == source)
                         {
@@ -268,6 +336,20 @@ impl Battle {
             }
             if Some(id) == self.th {
                 self.trigger_th();
+            }
+        } else if self.telemetry.is_some() {
+            if let EntityRef::Wall(wall_id) = target {
+                if let Some(EntityRef::Unit(u_ref)) = self.src_obj {
+                    if matches!(
+                        self.unit(u_ref).name_id,
+                        Name::WallBreaker | Name::SuperWallBreaker
+                    ) {
+                        let (wtx, wty) = (self.walls[wall_id.0].tx, self.walls[wall_id.0].ty);
+                        if let Some(tel) = &mut self.telemetry {
+                            tel.on_wb_wall(wtx, wty);
+                        }
+                    }
+                }
             }
         }
         let hp = match target {
@@ -312,12 +394,15 @@ impl Battle {
         defense::on_destroyed(self, id);
         if self.destruction() >= 51 {
             self.trigger_th();
-            for i in 0..self.buildings.len() {
-                if self.buildings[i].key == "tesla" {
-                    let tesla = self.buildings[i].id;
-                    defense::reveal_tesla(self, tesla);
-                }
+            let spatial = std::sync::Arc::clone(&self.spatial);
+            for &idx in &spatial.teslas {
+                let tesla = self.buildings[idx].id;
+                defense::reveal_tesla(self, tesla);
             }
+        }
+        if self.building(id).key == "th" {
+            let (tx, ty) = (self.building(id).x, self.building(id).y);
+            self.record_replay_event("th", tx, ty, "Town Hall Destroyed");
         }
         self.log_event(vec![
             round_decimal(self.t, 1).into(),
@@ -336,13 +421,22 @@ impl Battle {
         damage: f64,
         options: SplashBuildingsOptions<'_>,
     ) {
-        for i in 0..self.buildings.len() {
+        let mut nearby = std::mem::take(&mut self.spatial_scratch);
+        self.spatial
+            .buildings_in_box(x - radius, y - radius, x + radius, y + radius, &mut nearby);
+        let radius_sq = radius * radius;
+        for &i in &nearby {
             let b = &self.buildings[i];
             let target = EntityRef::Building(b.id);
-            if b.alive && Some(target) != options.exclude && b.edge_distance(x, y) <= radius {
+            if b.alive
+                && Some(target) != options.exclude
+                && geom::edge_distance_sq(x, y, b.x, b.y, b.half_hit) <= radius_sq
+            {
                 self.hit_building(target, damage, None, options.kind);
             }
         }
+        nearby.clear();
+        self.spatial_scratch = nearby;
         if options.walls && radius >= 0.5 {
             let r = radius as i32 + 1;
             for tx in x as i32 - r..=x as i32 + r {
@@ -411,24 +505,44 @@ impl Battle {
         if pending.released_at.is_none() {
             pending.released_at = Some(self.t);
         }
+        pending.extra.pending_seq = self.pending_seq;
+        self.pending_seq += 1;
+        if pending.at < self.min_pending_at {
+            self.min_pending_at = pending.at;
+        }
         self.pending.push(pending);
     }
 
-    // battle.py:_resolve_pending: newly queued impacts wait, except due Revenge hops.
+    // O(1) skip when nothing is due; reverse-sorted pop avoids O(N) Vec::remove(0).
     pub fn resolve_pending(&mut self) {
+        if self.pending.is_empty() || self.min_pending_at > self.t {
+            return;
+        }
         let mut due = Vec::new();
         let pending = std::mem::take(&mut self.pending);
+        let mut next_min = f64::INFINITY;
         for p in pending {
             if p.at <= self.t {
                 due.push(p);
             } else {
+                if p.at < next_min {
+                    next_min = p.at;
+                }
                 self.pending.push(p);
             }
         }
-        // battle.py:_resolve_pending: stable arrival order, including ties.
-        due.sort_by(|a, b| a.at.partial_cmp(&b.at).expect("pending arrival time"));
-        while !due.is_empty() {
-            let mut p = due.remove(0);
+        self.min_pending_at = next_min;
+        // Sort descending by (at, pending_seq) so `due.pop()` yields earliest first in O(1).
+        due.sort_by(|a, b| {
+            b.at.partial_cmp(&a.at)
+                .expect("pending arrival time")
+                .then_with(|| b.extra.pending_seq.cmp(&a.extra.pending_seq))
+        });
+        while let Some(mut p) = due.pop() {
+            if let Some(group) = p.extra.blimp_cc.take() {
+                units::release_cc_at(self, p.x, p.y, &group, true);
+                continue;
+            }
             if let Some(trap) = p.extra.trap_skeleton {
                 traps::spawn_skeleton(self, trap, p.x, p.y);
                 continue;
@@ -466,6 +580,7 @@ impl Battle {
                 // projectiles.csv RevengeTowerProjectile*: bounce flight begins
                 // at nominal arrival, including hops due in this same tick.
                 let pending = std::mem::take(&mut self.pending);
+                let mut next_min = f64::INFINITY;
                 for next in pending {
                     if next.at <= self.t
                         && next
@@ -475,10 +590,18 @@ impl Battle {
                     {
                         due.push(next);
                     } else {
+                        if next.at < next_min {
+                            next_min = next.at;
+                        }
                         self.pending.push(next);
                     }
                 }
-                due.sort_by(|a, b| a.at.partial_cmp(&b.at).expect("pending arrival time"));
+                self.min_pending_at = next_min;
+                due.sort_by(|a, b| {
+                    b.at.partial_cmp(&a.at)
+                        .expect("pending arrival time")
+                        .then_with(|| b.extra.pending_seq.cmp(&a.extra.pending_seq))
+                });
             }
         }
     }
@@ -498,11 +621,10 @@ impl Battle {
             if !unit.alive || !unit.flying || geom::dist(unit.x, unit.y, p.x, p.y) > p.radius {
                 return;
             }
-            let angle = geom::py_atan2(unit.y - p.y, unit.x - p.x);
-            let pi = std::f64::consts::PI;
-            if ((angle - aim + pi).rem_euclid(2.0 * pi) - pi).abs() > 5.0 * (pi / 180.0) {
+            if !defense::sweeper_in_cone(unit.x - p.x, unit.y - p.y, aim) {
                 return;
             }
+            let angle = geom::py_atan2(unit.y - p.y, unit.x - p.x);
             let (old_x, old_y) = (unit.x, unit.y);
             self.nudge(
                 target,
@@ -517,6 +639,47 @@ impl Battle {
             unit.extra.pushed_until = unit.extra.pushed_until.max(t + duration);
             units::reset_beam(unit);
             return;
+        }
+        if p.extra.inferno_artillery.is_some() {
+            defense::inferno_artillery_impact(self, p);
+            return;
+        }
+        if p.extra.ricochet.is_some() {
+            defense::ricochet_impact(self, p);
+            return;
+        }
+        if p.extra.super_wizard.is_some() {
+            defense::super_wizard_impact(self, p);
+            return;
+        }
+        if p.extra.firespitter_ray.is_some() {
+            defense::firespitter_impact(self, p);
+            return;
+        }
+        if p.extra.hook_pull.is_some() {
+            defense::hook_impact(self, p);
+            return;
+        }
+        // Homing Air Bomb: chase moving air targets until catch or chase timeout.
+        if let Some((speed, max_until)) = p.extra.airbomb_homing {
+            if let Some(EntityRef::Unit(target)) = p.target {
+                let u = self.unit(target);
+                if u.alive && self.t < max_until {
+                    let remaining = geom::dist(p.x, p.y, u.x, u.y);
+                    if remaining > 0.6 {
+                        let mut chased = p;
+                        let step_dt = (remaining / speed.max(1e-6)).min(0.4);
+                        let frac = ((speed * step_dt) / remaining).min(1.0);
+                        chased.extra.origin = Some((chased.x, chased.y));
+                        chased.x += (u.x - chased.x) * frac;
+                        chased.y += (u.y - chased.y) * frac;
+                        chased.released_at = Some(self.t);
+                        chased.at = self.t + step_dt;
+                        self.add_pending(chased);
+                        return;
+                    }
+                }
+            }
         }
         if p.extra.hero_impact.is_some() {
             heroes::projectile_impact(self, p);

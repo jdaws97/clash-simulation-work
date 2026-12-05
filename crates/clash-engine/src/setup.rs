@@ -133,6 +133,57 @@ fn deployments(plan: &Json, margin: f64) -> Vec<Deployment> {
     }
 }
 
+fn validate_layout_for_engine(
+    layout: &Json,
+    options: &Json,
+    catalog: &Catalog,
+) -> Result<(), crate::content::ContentError> {
+    let mut needs_craft_rewrite = false;
+    if let Some(Json::Arr(buildings)) = layout.get("buildings") {
+        for b in buildings {
+            if b.get("key").and_then(Json::opt_str) == Some("crafting") {
+                if let Some(mode) = b.get("mode").and_then(Json::opt_str) {
+                    if mode != "none" && !matches!(mode, "cake" | "candle" | "hunter") {
+                        if catalog.setup.at("crafted").get(mode).is_none() {
+                            return Err(crate::content::ContentError::unsupported(
+                                "defense mode",
+                                mode,
+                            ));
+                        }
+                        needs_craft_rewrite = true;
+                    }
+                }
+            }
+        }
+    }
+    if !needs_craft_rewrite {
+        return crate::layout::admit::validate_engine_content(layout, options, catalog);
+    }
+    // Validate all non-crafting admission rules via clash-layout while allowing
+    // every crafting defense registered in catalog.setup.crafted (e.g. hook, bell).
+    let mut normalized = layout.clone();
+    if let Json::Obj(entries) = &mut normalized {
+        for (key, value) in entries {
+            if key == "buildings" {
+                if let Json::Arr(buildings) = value {
+                    for b in buildings {
+                        if b.get("key").and_then(Json::opt_str) == Some("crafting") {
+                            if let Json::Obj(fields) = b {
+                                for (fk, fv) in fields {
+                                    if fk == "mode" {
+                                        *fv = Json::Str("cake".to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::layout::admit::validate_engine_content(&normalized, options, catalog)
+}
+
 pub fn build(
     layout: &Json,
     plan_json: &Json,
@@ -140,7 +191,7 @@ pub fn build(
     catalog: Arc<Catalog>,
 ) -> Result<Battle, crate::content::ContentError> {
     crate::content::validate_plan(plan_json)?;
-    crate::layout::admit::validate_engine_content(layout, options, &catalog)?;
+    validate_layout_for_engine(layout, options, &catalog)?;
     let modifier = options
         .get("modifier")
         .and_then(Json::opt_str)
@@ -152,6 +203,256 @@ pub fn build(
         ));
     }
     Ok(build_validated(layout, plan_json, options, catalog))
+}
+
+/// Precompile a layout and its defensive setup options into a reusable immutable
+/// `CompiledLayout` (with static 4x4 spatial grids and cached weapon/builder stats).
+pub fn compile_layout(
+    layout: &Json,
+    options: &Json,
+    catalog: Arc<Catalog>,
+) -> Result<Arc<crate::compiled::CompiledLayout>, crate::content::ContentError> {
+    validate_layout_for_engine(layout, options, &catalog)?;
+    let modifier = options
+        .get("modifier")
+        .and_then(Json::opt_str)
+        .unwrap_or("null");
+    if catalog.setup.at("modifiers").get(modifier).is_none() {
+        return Err(crate::content::ContentError::unsupported(
+            "ranked modifier",
+            modifier,
+        ));
+    }
+    let dummy_plan = Json::Obj(vec![
+        ("$type".to_owned(), Json::Str("Stage".to_owned())),
+        ("drops".to_owned(), Json::Arr(Vec::new())),
+        ("ticks".to_owned(), Json::Arr(Vec::new())),
+        (
+            "town_hall".to_owned(),
+            Json::Num(integer(options, "town_hall", 16) as f64),
+        ),
+        ("strength".to_owned(), Json::Num(1.0)),
+        ("loadouts".to_owned(), Json::Obj(Vec::new())),
+        ("revives_left".to_owned(), Json::Num(0.0)),
+    ]);
+    let battle = build_validated(layout, &dummy_plan, options, catalog);
+    Ok(Arc::new(crate::compiled::CompiledLayout {
+        catalog: Arc::clone(&battle.catalog),
+        town_hall: battle.town_hall,
+        hidden_information: battle.params.hidden_information,
+        modifier: battle.modifier,
+        def_mult: battle.def_mult,
+        def_hero_mult: battle.def_hero_mult,
+        guardian_mult: battle.guardian_mult,
+        atk_hero_mult: battle.atk_hero_mult,
+        battle_mode: battle.battle_mode,
+        crafting_phase: battle.crafting_phase,
+        crafting_date: battle.crafting_date,
+        allow_synthetic_cc: battle.allow_synthetic_cc,
+        defense_ammo: battle.defense_ammo,
+        upgrading: battle.upgrading,
+        builder_starts: battle.builder_starts,
+        buildings: battle.buildings,
+        walls: battle.walls,
+        traps: battle.traps,
+        builders: battle.builders,
+        defenders: battle.defenders,
+        uid: battle.uid,
+        unit_indices: battle.unit_indices,
+        building_indices: battle.building_indices,
+        wall_indices: battle.wall_indices,
+        th: battle.th,
+        th_on_at: battle.th_on_at,
+        cc_building: battle.cc_building,
+        cc_queue: battle.cc_queue,
+        guardian: battle.guardian,
+        aura_sources: battle.aura_sources,
+        defense_levels: battle.defense_levels,
+        hero_levels: battle.hero_levels,
+        wall_level: battle.wall_level,
+        cc_level: battle.cc_level,
+        total_counted: battle.total_counted,
+        banner_tiles: battle.banner_tiles,
+        initial_nd_bitmap: battle.initial_nd_bitmap,
+        no_deploy: battle.no_deploy,
+        grid_blocked: battle.grid.blocked,
+        grid_wall: battle.grid.wall,
+        spatial: battle.spatial,
+    }))
+}
+
+/// Instantiate a fresh battle directly from a precompiled `CompiledLayout`,
+/// skipping JSON layout parsing, catalog validation, and static grid construction.
+pub fn build_compiled(
+    compiled: &crate::compiled::CompiledLayout,
+    plan_json: &Json,
+    options: &Json,
+) -> Result<Battle, crate::content::ContentError> {
+    crate::content::validate_plan(plan_json)?;
+    let catalog = Arc::clone(&compiled.catalog);
+    let env = catalog.setup.at("env");
+    let params = crate::params::Params::resolve(&catalog, env, options)
+        .unwrap_or_else(|error| panic!("job.params: {error}"));
+    let deployments = deployments(plan_json, catalog.margin);
+    let plan = load::plan(Node::new(plan_json, "plan"), &deployments);
+    let mut grid = Grid::new(catalog.world);
+    grid.blocked.clone_from(&compiled.grid_blocked);
+    grid.wall.clone_from(&compiled.grid_wall);
+    grid.version = 1;
+    grid.profile_initial_state();
+    let has_aura = !compiled.aura_sources.is_empty();
+    let mut battle = Battle {
+        target_memory: crate::fast_hash::FastMap::default(),
+        cluster_cache: crate::plans::ClusterCache::default(),
+        opening_reachable: None,
+        follow_scores_scratch: Vec::new(),
+        pet_buildings_scratch: Vec::new(),
+        pet_defenders_scratch: Vec::new(),
+        healer_scratch: HealerScratch::default(),
+        healing_source_scratch: Vec::new(),
+        aura_want_scratch: Vec::new(),
+        building_geometry_scratch: Vec::new(),
+        wall_tiles_standard: true,
+        target_pool_scratch: Vec::new(),
+        actor_scratch: Vec::new(),
+        sep_units_scratch: Vec::new(),
+        sep_neighbors_scratch: Vec::new(),
+        defense_scratch: Vec::new(),
+        fields_keep_scratch: Vec::new(),
+        entity_scratch: Vec::new(),
+        wall_contact_scratch: Vec::new(),
+        spare_bucket_members: Vec::new(),
+        catalog: Arc::clone(&catalog),
+        rng: Some(PyRandom::new(integer(options, "seed", 0))),
+        dt: number(env, "dt", 0.1),
+        pace: params.pace,
+        pace_tap: params.pace_tap,
+        pace_switch: params.pace_switch,
+        pace_ability: params.pace_ability,
+        params,
+        windup: boolean(env, "windup", true),
+        fast_end: boolean(env, "fast_end", false),
+        flyer_range: load::flyer_range(env),
+        modifier: compiled.modifier.clone(),
+        def_mult: compiled.def_mult,
+        def_hero_mult: compiled.def_hero_mult,
+        guardian_mult: compiled.guardian_mult,
+        atk_hero_mult: compiled.atk_hero_mult,
+        portal_stash: Vec::new(),
+        first_destroy_t: None,
+        first_deploy_t: None,
+        defense_ammo: compiled.defense_ammo.clone(),
+        allow_synthetic_cc: compiled.allow_synthetic_cc,
+        battle_mode: compiled.battle_mode.clone(),
+        upgrading: compiled.upgrading.clone(),
+        crafting_phase: compiled.crafting_phase,
+        crafting_date: compiled.crafting_date.clone(),
+        builders: compiled.builders.clone(),
+        builder_starts: compiled.builder_starts.clone(),
+        portal_ready_at: 0.0,
+        t: 0.0,
+        scouting: boolean(options, "scouting", false),
+        scout_time: 0.0,
+        ended: false,
+        town_hall: compiled.town_hall,
+        record: boolean(options, "record", false),
+        max_time: number(options, "max_time", 180.0),
+        log: Vec::new(),
+        frames: Vec::new(),
+        grid,
+        jump_grid: None,
+        jump_grid_key: None,
+        buildings: compiled.buildings.clone(),
+        walls: compiled.walls.clone(),
+        traps: compiled.traps.clone(),
+        attacker_order: Vec::new(),
+        attackers: Vec::new(),
+        defenders: compiled.defenders.clone(),
+        fields: Vec::new(),
+        pending: Vec::new(),
+        deployed_housing: 0,
+        monolith_housing: 0,
+        uid: compiled.uid,
+        cc_building: compiled.cc_building,
+        cc_queue: compiled.cc_queue.clone(),
+        cc_released: false,
+        th: compiled.th,
+        th_on_at: compiled.th_on_at,
+        defense_levels: compiled.defense_levels.clone(),
+        hero_levels: compiled.hero_levels.clone(),
+        wall_level: compiled.wall_level.clone(),
+        cc_level: compiled.cc_level.clone(),
+        damage_by_source: Vec::new(),
+        kills_by_source: Vec::new(),
+        src: "?".into(),
+        src_obj: None,
+        effect: Tag::Attack,
+        poison: Vec::new(),
+        clones: Vec::new(),
+        total_counted: compiled.total_counted,
+        destroyed_counted: 0,
+        banner_tiles: compiled.banner_tiles.clone(),
+        nd_version: Some(1),
+        no_deploy: compiled.no_deploy.clone(),
+        initial_nd_bitmap: compiled.initial_nd_bitmap.clone(),
+        nd_cache: compiled.no_deploy.clone(),
+        nd_bitmap_version: Some(1),
+        nd_oob_cache: HashSet::new(),
+        nd_bitmap: compiled.initial_nd_bitmap.clone(),
+        dt_version: None,
+        dt_cache: Vec::new(),
+        onboard_cargo: Vec::new(),
+        deployments,
+        next_deploy: 0,
+        next_cc_exit: 0.0,
+        field_identity: 0,
+        field_serial: 0,
+        plan,
+        building_indices: compiled.building_indices.clone(),
+        wall_indices: compiled.wall_indices.clone(),
+        unit_indices: compiled.unit_indices.clone(),
+        buckets: Vec::new(),
+        bucket_grid: [crate::battle::NO_BUCKET; 169],
+        bucket_indices: HashMap::default(),
+        buckets_initialized: false,
+        buckets_dirty: true,
+        aura_sources: compiled.aura_sources.clone(),
+        has_crown: false,
+        any_active_aura: has_aura,
+        guardian: compiled.guardian,
+        spatial: Arc::clone(&compiled.spatial),
+        spatial_scratch: Vec::new(),
+        aura_dense_scratch: Vec::new(),
+        min_pending_at: f64::INFINITY,
+        pending_seq: 0,
+        replay: None,
+        telemetry: None,
+        unknown_scalars: Vec::new(),
+    };
+    battle.onboard_cargo = attack_cargo(&battle, plan_json);
+    if matches!(battle.plan, Plan::Attack(_) | Plan::Playbook(_)) {
+        let placeholder = match &battle.plan {
+            Plan::Attack(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.config),
+                snipe_claimed: plan.snipe_claimed.clone(),
+                cc_released: plan.cc_released,
+            }),
+            Plan::Playbook(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.attack.config),
+                snipe_claimed: plan.attack.snipe_claimed.clone(),
+                cc_released: plan.attack.cc_released,
+            }),
+            _ => unreachable!(),
+        };
+        let mut active = std::mem::replace(&mut battle.plan, placeholder);
+        battle.deployments = match &mut active {
+            Plan::Attack(opening) => opening.deployments(&mut battle),
+            Plan::Playbook(opening) => opening.deployments(&mut battle),
+            _ => unreachable!(),
+        };
+        battle.plan = active;
+    }
+    Ok(battle)
 }
 
 fn build_validated(
@@ -213,6 +514,10 @@ fn build_validated(
         wall_tiles_standard: true,
         target_pool_scratch: Vec::new(),
         actor_scratch: Vec::new(),
+        sep_units_scratch: Vec::new(),
+        sep_neighbors_scratch: Vec::new(),
+        defense_scratch: Vec::new(),
+        fields_keep_scratch: Vec::new(),
         entity_scratch: Vec::new(),
         wall_contact_scratch: Vec::new(),
         spare_bucket_members: Vec::new(),
@@ -295,7 +600,10 @@ fn build_validated(
         banner_tiles: HashSet::new(),
         nd_version: None,
         no_deploy: HashSet::new(),
+        initial_nd_bitmap: Vec::new(),
         nd_cache: HashSet::new(),
+        nd_bitmap_version: None,
+        nd_oob_cache: HashSet::new(),
         nd_bitmap: Vec::new(),
         dt_version: None,
         dt_cache: Vec::new(),
@@ -310,9 +618,21 @@ fn build_validated(
         wall_indices: HashMap::default(),
         unit_indices: Vec::new(),
         buckets: Vec::new(),
+        bucket_grid: [crate::battle::NO_BUCKET; 169],
         bucket_indices: HashMap::default(),
         buckets_initialized: false,
+        buckets_dirty: true,
+        aura_sources: Vec::new(),
+        has_crown: false,
+        any_active_aura: false,
         guardian: None,
+        spatial: Arc::new(crate::compiled::StaticSpatialGrid::default()),
+        spatial_scratch: Vec::new(),
+        aura_dense_scratch: Vec::new(),
+        min_pending_at: f64::INFINITY,
+        pending_seq: 0,
+        replay: None,
+        telemetry: None,
         unknown_scalars: Vec::new(),
     };
     assert!(
@@ -323,15 +643,29 @@ fn build_validated(
     battle.grid.profile_initial_state();
     battle.total_counted = battle.buildings.iter().filter(|b| b.counted).count();
     battle.no_deploy = battle.live_no_deploy().clone();
+    battle.populate_runtime_caches();
     battle.onboard_cargo = attack_cargo(&battle, plan_json);
-    if let Plan::Attack(plan) = &battle.plan {
-        let mut opening = (**plan).clone();
-        battle.deployments = opening.deployments(&mut battle);
-        battle.plan = Plan::Attack(Box::new(opening));
-    } else if let Plan::Playbook(plan) = &battle.plan {
-        let mut opening = (**plan).clone();
-        battle.deployments = opening.deployments(&mut battle);
-        battle.plan = Plan::Playbook(Box::new(opening));
+    if matches!(battle.plan, Plan::Attack(_) | Plan::Playbook(_)) {
+        let placeholder = match &battle.plan {
+            Plan::Attack(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.config),
+                snipe_claimed: plan.snipe_claimed.clone(),
+                cc_released: plan.cc_released,
+            }),
+            Plan::Playbook(plan) => Plan::Running(RunningPlan {
+                config: Arc::clone(&plan.attack.config),
+                snipe_claimed: plan.attack.snipe_claimed.clone(),
+                cc_released: plan.attack.cc_released,
+            }),
+            _ => unreachable!(),
+        };
+        let mut active = std::mem::replace(&mut battle.plan, placeholder);
+        battle.deployments = match &mut active {
+            Plan::Attack(opening) => opening.deployments(&mut battle),
+            Plan::Playbook(opening) => opening.deployments(&mut battle),
+            _ => unreachable!(),
+        };
+        battle.plan = active;
     }
     battle
 }
@@ -441,7 +775,11 @@ fn setup_layout(battle: &mut Battle, layout: &Json, options: &Json) {
         let (level, hp) = if banner {
             (None, 1.0)
         } else if key == "th" {
-            let level = Level::Int(battle.town_hall);
+            let max_th = catalog
+                .stats
+                .max_level("Town Hall", battle.town_hall)
+                .unwrap_or(battle.town_hall);
+            let level = Level::Int(battle.town_hall.min(max_th));
             let hp = get(battle, "Town Hall", &level, &["hitpoints"], Some(10000.0));
             (Some(level), hp)
         } else if key == "crafting" || !bt.counted && catalog.stats.registry.get(&bt.name).is_none()
@@ -632,7 +970,7 @@ fn setup_layout(battle: &mut Battle, layout: &Json, options: &Json) {
                 Level::Int(
                     catalog
                         .stats
-                        .max_level(name, 18)
+                        .max_level(name, battle.town_hall.max(18))
                         .expect("donated unit maximum"),
                 ),
             ));
@@ -856,16 +1194,36 @@ fn spawn_defending_hero(battle: &mut Battle, name: &str, banner: BuildingId) {
             ..SpawnOptions::default()
         },
     );
-    let leash = if name == "Barbarian King" {
-        7.0
+    let is_warden_statue = name == "Grand Warden";
+    let leash = if is_warden_statue {
+        0.0
     } else {
         battle
             .catalog
-            .stats
-            .attrs(name)
-            .get("search_radius")
-            .filter(|v| truth(v))
-            .map_or(9.0, Json::f64)
+            .hot
+            .hero_search_radius
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| {
+                battle
+                    .catalog
+                    .stats
+                    .attrs(name)
+                    .get("search_radius")
+                    .filter(|v| truth(v))
+                    .map_or(10.0, Json::f64)
+            })
+    };
+    let patrol_radius = if is_warden_statue {
+        0.0
+    } else {
+        battle
+            .catalog
+            .hot
+            .hero_patrol_radius
+            .get(name)
+            .copied()
+            .unwrap_or(3.0)
     };
     let multiplier = battle.def_hero_mult;
     let unit = battle.unit_mut(unit);
@@ -878,7 +1236,18 @@ fn spawn_defending_hero(battle: &mut Battle, name: &str, banner: BuildingId) {
     unit.is_hero = true;
     unit.home = Some((x, y));
     unit.leash = leash;
-    if matches!(name, "Minion Prince" | "Dragon Duke") {
+    unit.extra.patrol_radius = patrol_radius;
+    unit.extra.patrol_angle = (unit.id.0 as f64) * std::f64::consts::FRAC_PI_2;
+    if is_warden_statue {
+        // Authentic Clash of Clans defending Grand Warden Statue:
+        // stationary on his banner (never walks/chases), ground-anchored,
+        // fires his 7-tile beam at both ground & air, and grants passive Life Aura.
+        unit.speed = 0.0;
+        unit.flying = false;
+        unit.hits_air = true;
+        unit.hits_ground = true;
+        unit.range = 7.0;
+    } else if matches!(name, "Minion Prince" | "Dragon Duke") {
         unit.flying = true;
     }
 }
@@ -890,7 +1259,7 @@ fn spawn_guardian(battle: &mut Battle, name: &str, th: BuildingId) {
             battle
                 .catalog
                 .stats
-                .max_level(name, 18)
+                .max_level(name, battle.town_hall.max(18))
                 .filter(|v| *v != 0)
                 .map(Level::Int)
         })
@@ -1053,6 +1422,7 @@ fn weapon(
         burst_left: 0,
         ammunition: None,
         ammo_time: 0.0,
+        cache: WeaponCache::default(),
     }
 }
 
@@ -1106,20 +1476,27 @@ fn attach_weapon(battle: &mut Battle, building: &mut Building) {
             );
             w.extra = load::setup_weapon_extra(ia);
             building.weapon = Some(w);
-            battle.th_on_at = Some(f64::NEG_INFINITY);
+            // TH17 Inferno Artillery arms up shortly after battle start before
+            // firing or counting as an active defense (wiki: Inferno Artillery).
+            battle.th_on_at = Some(2.0);
             building.is_defense = true;
         } else if battle.town_hall >= 13 {
-            let g = catalog.setup.at("giga_inferno").at("16");
+            let g = catalog.hot.giga_inferno_for_th(battle.town_hall);
             let mut w = weapon(
                 building,
                 "giga_inferno",
                 "both",
-                g.at("range").f64(),
+                g.range,
                 0.0,
                 0.128,
-                g.at("dps").f64() * 0.128,
+                g.dps * 0.128,
             );
-            w.extra = load::setup_weapon_extra(g);
+            w.extra.targets = g.targets;
+            w.extra.death = g.death;
+            w.extra.death_radius = g.death_radius;
+            w.extra.poison_dps = g.poison_dps;
+            w.extra.poison_time = g.poison_time;
+            w.extra.slow = g.slow;
             building.weapon = Some(w);
             building.is_defense = true;
         }
@@ -1383,6 +1760,8 @@ fn attach_weapon(battle: &mut Battle, building: &mut Building) {
                 rage_until: 0.0,
                 rage_speed: 0.0,
                 repair_boost: 1.0,
+                speed: 0.0,
+                repair_per_hit: 0.0,
             });
             w
         }
@@ -1582,13 +1961,6 @@ fn gear_up(battle: &Battle, building: &Building, weapon: &mut Weapon) {
 
 fn attach_crafted(battle: &Battle, building: &mut Building) {
     let catalog = &battle.catalog;
-    let crafting = catalog.setup.at("crafting");
-    assert!(
-        battle.crafting_phase == crafting.at("phase").i64()
-            && crafting.at("start").str() <= battle.crafting_date.as_str()
-            && battle.crafting_date.as_str() <= crafting.at("end").str(),
-        "Only crafting phase 4 is supported"
-    );
     let mode = building.mode.as_deref();
     if matches!(mode, None | Some("none")) {
         building.hp = 1000.0;
@@ -1596,11 +1968,12 @@ fn attach_crafted(battle: &Battle, building: &mut Building) {
         return;
     }
     let mode = mode.expect("crafted mode");
-    assert!(
-        crafting.at("modes").arr().iter().any(|v| v.str() == mode),
-        "Crafted defense is unavailable in phase 4"
-    );
-    let name = catalog.setup.at("crafted").at(mode).str();
+    let name = catalog
+        .setup
+        .at("crafted")
+        .get(mode)
+        .and_then(Json::opt_str)
+        .unwrap_or_else(|| panic!("Unsupported crafted defense mode: {mode}"));
     let mut cap = 1;
     for entry in catalog.stats.record(name).at("levels").arr() {
         if let Json::Num(level) = entry.at("level") {
@@ -1632,6 +2005,17 @@ fn attach_crafted(battle: &Battle, building: &mut Building) {
     let s = |keys: &[&str]| get(battle, name, &damage, keys, None);
     let e = |keys: &[&str]| get(battle, name, &effect, keys, None);
     let w = match mode {
+        "bell" => {
+            // Hero Bell is a passive aura defense ticked via defense::bell_tick.
+            building.weapon = None;
+            return;
+        }
+        "hook" => {
+            let interval = s(&["Attack Cooldown"]);
+            let mut w = weapon(building, "hook", "both", 15.0, 4.0, interval, 1.0);
+            w.extra.stun = e(&["Stun Time"]);
+            w
+        }
         "cake" => {
             let mut w = weapon(
                 building,

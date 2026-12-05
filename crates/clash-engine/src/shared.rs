@@ -2,20 +2,20 @@
 //! snapshot while the running plan changes only the lists it actually writes.
 
 use std::ops::{Deref, DerefMut};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct SharedVec<T>(Rc<Vec<T>>);
+pub struct SharedVec<T>(Arc<Vec<T>>);
 
 impl<T> Default for SharedVec<T> {
     fn default() -> Self {
-        Self(Rc::new(Vec::new()))
+        Self(Arc::new(Vec::new()))
     }
 }
 
 impl<T> From<Vec<T>> for SharedVec<T> {
     fn from(values: Vec<T>) -> Self {
-        Self(Rc::new(values))
+        Self(Arc::new(values))
     }
 }
 
@@ -35,7 +35,7 @@ impl<T> Deref for SharedVec<T> {
 
 impl<T: Clone> DerefMut for SharedVec<T> {
     fn deref_mut(&mut self) -> &mut Vec<T> {
-        Rc::make_mut(&mut self.0)
+        Arc::make_mut(&mut self.0)
     }
 }
 

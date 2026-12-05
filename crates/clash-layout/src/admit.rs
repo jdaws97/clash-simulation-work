@@ -384,15 +384,15 @@ pub fn content_problems(layout: &Layout, catalog: &Catalog) -> AdmissionReport {
             );
         }
         if th >= 17
-            && key == "at"
+            && matches!(key, "at" | "cannon")
             && !geared.is_empty()
             && layout.buildings.iter().any(|b| b.key == "mgt")
         {
             report.push(
-                "geared_at_merged",
+                "geared_defense_merged",
                 "$.buildings",
-                "geared AT consumed by MGT",
-                string("geared AT + MGT"),
+                "geared AT/Cannon consumed by MGT",
+                string(format!("geared {key} + MGT")),
             );
         }
     }

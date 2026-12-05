@@ -1,6 +1,6 @@
 {
   "schema_version": 2.0,
-  "catalog_sha256": "91f122ee1649c50fca3cda9bb4d36b837dd2714e071e025b010613a5424979cc",
+  "catalog_sha256": "4ed9c67de7a8872a891f3811c69e4e83d02f993c0cb11f742e1200b5b62c2d2b",
   "mechanic_dependencies": ["M2-observation-and-human-costs"],
   "definitions": [
     {

@@ -526,3 +526,39 @@ fn missing_recall_keeps_the_opening_hero_and_healers_in_one_package() {
     }
     validate_dependencies(&steps).unwrap();
 }
+
+#[test]
+fn b8_camp_and_cc_caps_match_town_hall_levels() {
+    with_compiler(|compiler| {
+        for (th, expected_camp, expected_cc) in
+            [(16, 320.0, 50.0), (17, 340.0, 55.0), (18, 352.0, 55.0)]
+        {
+            let plan = json(&format!(
+                r#"{{"town_hall":{th},"clan_castle_level":null,"siege":null,"_camp0":{{}},"_cc0":{{}},"_spells0":{{}},"_cc_spells0":{{}}}}"#
+            ));
+            let totals = compiler.housing(&plan).unwrap();
+            assert_eq!(
+                totals.at("camp_cap").f64(),
+                expected_camp,
+                "TH{th} camp_cap"
+            );
+            assert_eq!(totals.at("cc_cap").f64(), expected_cc, "TH{th} cc_cap");
+        }
+    });
+}
+
+#[test]
+fn b12_family_of_selects_dominant_troop_by_housing_space() {
+    let build = json(r#"{"archetype":"custom","troops":{"Root Rider":2,"Dragon":10}}"#);
+    assert_eq!(
+        crate::armies::family_of(&build),
+        Some("dragon"),
+        "10 Dragons (200 HS) must dominate 2 Root Riders (40 HS)"
+    );
+    let tied = json(r#"{"archetype":"custom","troops":{"Root Rider":2,"Dragon":2}}"#);
+    assert_eq!(
+        crate::armies::family_of(&tied),
+        Some("root-rider"),
+        "equal housing space (40 vs 40) preserves deterministic signature order"
+    );
+}

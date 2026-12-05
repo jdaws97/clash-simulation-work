@@ -221,6 +221,7 @@ pub enum HurtValue {
 pub struct PlaybookPlan {
     pub attack: AttackPlan,
     pub steps: Rc<Vec<Step>>,
+    charge_hero_indices: Rc<Vec<usize>>,
     pub inventory: SharedVec<(String, i64)>,
     pub flank_offset: f64,
     pub charge_side: String,
@@ -247,9 +248,14 @@ pub struct PlaybookPlan {
     effect_ends: SharedVec<(String, f64)>,
     effect_starts: SharedVec<(String, f64)>,
     objective_jobs: SharedVec<(String, BuildingId)>,
+    spell_casts_done: SharedVec<(String, i64)>,
     // Immutable construction inputs remain available for export inspection.
     // Runtime fields have typed storage above and do not belong in this snapshot.
     pub constructed: Rc<Json>,
+    /// Opt-in Live Reactive Attacker V2 (zero outer-grass Tome/Rage/Invis drops,
+    /// reactive surprise-Tesla Fireball masking, TH17-19 live Freeze/Threat scoring).
+    /// Defaults to `false` on legacy/golden plans so all 868 goldens stay bit-exact!
+    pub reactive_v2: bool,
 }
 
 impl PlaybookPlan {
@@ -304,17 +310,29 @@ impl PlaybookPlan {
                 }
             })
             .collect();
+        let charge_hero_indices: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| {
+                step.action == Action::Deploy
+                    && step.group == "charge"
+                    && step.what.as_deref().is_some_and(plans::is_hero)
+            })
+            .map(|(index, _)| index)
+            .collect();
         Self {
             attack: AttackPlan::load(p),
             objectives: SharedVec::default(),
             effect_ends: SharedVec::default(),
             effect_starts: SharedVec::default(),
             objective_jobs: SharedVec::default(),
+            spell_casts_done: SharedVec::default(),
             entered: p.get("_entered").map_or_else(SharedVec::default, |v| {
                 v.arr().iter().map(|v| v.str().to_owned()).collect()
             }),
             charge_closed: flag(p, "_charge_closed"),
             steps: Rc::new(steps),
+            charge_hero_indices: Rc::new(charge_hero_indices),
             inventory: plans::counts(p, "inventory").into(),
             flank_offset: p.at("flank_offset").f64(),
             charge_side: p.at("charge_side").str().to_owned(),
@@ -404,6 +422,7 @@ impl PlaybookPlan {
                     .cloned()
                     .collect(),
             )),
+            reactive_v2: flag(p, "reactive_v2"),
         }
     }
 
@@ -411,12 +430,27 @@ impl PlaybookPlan {
         self.done.iter().any(|(key, _)| key == id)
     }
 
+    fn step_remaining_casts(&self, step: &Step) -> i64 {
+        if self.cancelled(&step.id) || (self.done(&step.id) && step.every.is_none()) {
+            return 0;
+        }
+        match step.action {
+            Action::Spell => {
+                let total = step.count.unwrap_or(1).max(0);
+                let cast = count(&self.spell_casts_done, &step.id);
+                (total - cast).max(0)
+            }
+            Action::Recall => i64::from(!self.done(&step.id)),
+            _ => 0,
+        }
+    }
+
     /// Read-only diagnostics for recipe replay witnesses.
     pub fn objective_bindings(&self) -> &[(String, BuildingId)] {
         &self.objectives
     }
 
-    // playbook.py:121-143 (port2.diff): only aimed abilities and siege releases reserve tools.
+    // playbook.py:121-143 (port2.diff): reserve planned heroes, explicit deploys and spell counts.
     pub(crate) fn sync_scouting(&mut self, battle: &Battle) {
         let mut context = plans::ScoutingContext {
             inventory: self.inventory.iter().cloned().collect(),
@@ -432,14 +466,26 @@ impl PlaybookPlan {
                     if !self.done(&step.id) && !self.cancelled(&step.id) {
                         context.pending_heroes.push(name.clone());
                     }
+                    // Exclude every hero owned by any Action::Deploy step from opening snipes,
+                    // plus Flame Flinger when given an explicit coordinate anchor.
+                    let explicit_flinger = name == "Flame Flinger"
+                        && (step.at.starts_with("deploy_point:") || step.at.starts_with("point:"));
+                    if (plans::is_hero(name) || explicit_flinger)
+                        && !context.unavailable.iter().any(|tool| tool == name)
+                    {
+                        context.unavailable.push(name.clone());
+                    }
                 }
             }
             let cancelled = self.cancelled(&step.id);
             let done = self.done(&step.id);
             if step.action == Action::Spell && !cancelled && !done {
                 if let Some(kind) = step.what.as_deref().and_then(spell_key) {
-                    let n = count(&context.pending_spells, kind) + 1;
-                    set(&mut context.pending_spells, kind.to_owned(), n);
+                    let rem = self.step_remaining_casts(step);
+                    if rem > 0 {
+                        let n = count(&context.pending_spells, kind).saturating_add(rem);
+                        set(&mut context.pending_spells, kind.to_owned(), n);
+                    }
                 }
             }
             if !cancelled {
@@ -455,7 +501,7 @@ impl PlaybookPlan {
                     let n = if step.every.is_some() || old == i64::MAX {
                         i64::MAX
                     } else {
-                        old + i64::from(!done)
+                        old.saturating_add(self.step_remaining_casts(step))
                     };
                     set(&mut context.reservations, kind.to_owned(), n);
                 }
@@ -583,17 +629,22 @@ impl PlaybookPlan {
         // Read the current _step_kinds result even before the first fallback
         // tick; this query runs through an immutable Battle snapshot.
         let auto_revive = self.auto_revive();
+        let has_explicit_revive = self.steps.iter().any(|s| {
+            (!self.done(&s.id) || s.every.is_some())
+                && !self.cancelled(&s.id)
+                && s.action == Action::Spell
+                && s.what.as_deref() == Some("Revive Spell")
+        });
+        let can_auto_revive = auto_revive
+            && self.main_started(battle)
+            && battle.attackers_pool().any(|h| {
+                !h.alive && h.extra.revivable && Self::has_nearby_friendly_support(battle, h.x, h.y)
+            });
         if self.have("revive")
             && battle
                 .attackers_pool()
                 .any(|h| !h.alive && h.extra.revivable)
-            && (auto_revive
-                || self.steps.iter().any(|s| {
-                    (!self.done(&s.id) || s.every.is_some())
-                        && !self.cancelled(&s.id)
-                        && s.action == Action::Spell
-                        && s.what.as_deref() == Some("Revive Spell")
-                }))
+            && (can_auto_revive || has_explicit_revive)
         {
             return true;
         }
@@ -642,21 +693,92 @@ impl PlaybookPlan {
         self.attack.angle + offset
     }
 
-    // playbook.py:156-157.
+    fn has_nearby_friendly_support(battle: &Battle, x: f64, y: f64) -> bool {
+        battle.attackers_pool().any(|ally| {
+            ally.alive
+                && ally.name_id != Name::Totem
+                && !matches!(ally.kind, Tag::Pet | Tag::SiegeIdle)
+                && ally.dist(x, y) <= 10.0
+        })
+    }
+
+    fn parse_point(battle: &Battle, arg: &str) -> Option<(f64, f64)> {
+        let (xs, ys) = arg.split_once(',')?;
+        let vx = xs.trim().parse::<f64>().ok()?;
+        let vy = ys.trim().parse::<f64>().ok()?;
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let world = battle.catalog.world as f64;
+        let margin = battle.catalog.margin;
+        Some((
+            (vx + margin).clamp(0.5, world - 0.5),
+            (vy + margin).clamp(0.5, world - 0.5),
+        ))
+    }
+
+    fn snap_deploy_point(battle: &mut Battle, point: (f64, f64)) -> (f64, f64) {
+        if battle.can_deploy(point.0, point.1) {
+            return point;
+        }
+        let mut best = None;
+        let mut best_distance = f64::INFINITY;
+        for &(x, y) in battle.deploy_tiles() {
+            let distance =
+                crate::geom::py_pow(x - point.0, 2.0) + crate::geom::py_pow(y - point.1, 2.0);
+            if best.is_none() || distance < best_distance {
+                best = Some((x, y));
+                best_distance = distance;
+            }
+        }
+        best.unwrap_or(point)
+    }
+
+    // Respect explicit charge deploy_point/point anchors and exact edge_angle instead of
+    // letting charge_point(...) shift the tactical opener off its intended tile.
     fn edge(&self, battle: &mut Battle, which: &str) -> (f64, f64) {
-        if which == "charge"
-            && self.steps.iter().any(|step| {
-                step.action == Action::Deploy
-                    && step.what.as_deref().is_some_and(plans::is_hero)
-                    && step.group == "charge"
-            })
-        {
+        if which == "charge" {
             if let Some(point) = self.charge_edge.get() {
                 return point;
             }
-            let point = self
-                .attack
-                .charge_point(battle, self.edge_angle(which), 0.0);
+            let explicit = self
+                .steps
+                .iter()
+                .filter(|step| step.action == Action::Deploy && step.group == "charge")
+                .find(|step| {
+                    step.what.as_deref().is_some_and(plans::is_hero)
+                        && (step.at.starts_with("deploy_point:") || step.at.starts_with("point:"))
+                })
+                .or_else(|| {
+                    self.steps.iter().find(|step| {
+                        step.action == Action::Deploy
+                            && step.group == "charge"
+                            && (step.at.starts_with("deploy_point:")
+                                || step.at.starts_with("point:"))
+                    })
+                })
+                .and_then(|step| {
+                    let coords = step
+                        .at
+                        .strip_prefix("deploy_point:")
+                        .or_else(|| step.at.strip_prefix("point:"))?;
+                    Self::parse_point(battle, coords).map(|p| Self::snap_deploy_point(battle, p))
+                });
+            // Without an explicit anchor, keep the legacy charge_point behaviour for
+            // playbooks that deploy a charge hero, so existing plans are unchanged.
+            let has_charge_hero = self.steps.iter().any(|step| {
+                step.action == Action::Deploy
+                    && step.what.as_deref().is_some_and(plans::is_hero)
+                    && step.group == "charge"
+            });
+            let point = match explicit {
+                Some(point) => point,
+                None if has_charge_hero => {
+                    self.attack
+                        .charge_point(battle, self.edge_angle(which), 0.0)
+                }
+                None => return plans::edge_point(battle, self.edge_angle(which), 0.0),
+            };
             self.charge_edge.set(Some(point));
             return point;
         }
@@ -675,6 +797,10 @@ impl PlaybookPlan {
     fn anchor(&self, battle: &mut Battle, at: &str, unclaimed: bool) -> Option<(f64, f64)> {
         let (kind, arg) = at.split_once(':').unwrap_or((at, ""));
         match kind {
+            "point" => Self::parse_point(battle, arg),
+            "deploy_point" => {
+                Self::parse_point(battle, arg).map(|p| Self::snap_deploy_point(battle, p))
+            }
             "edge" => Some(self.edge(battle, arg)),
             "unit" => self.unit(battle, arg).map(|r| {
                 let u = battle.unit(r);
@@ -886,7 +1012,7 @@ impl PlaybookPlan {
         [-2, 0, 2].iter().all(|dx| {
             [-2, 0, 2]
                 .iter()
-                .all(|dy| battle.no_deploy.contains(&(x + dx, y + dy)))
+                .all(|dy| battle.initial_no_deploy_tile(x + dx, y + dy))
         })
     }
 
@@ -998,9 +1124,22 @@ impl PlaybookPlan {
         step: &Step,
         pos: Option<(f64, f64)>,
     ) -> Option<(f64, f64)> {
-        // local/research/usage/invisibility-spell.md: cover advancing heroes.
-        // https://clashofclans.fandom.com/wiki/Invisibility_Spell
-        if step.what.as_deref() != Some("Invisibility Spell") || step.at != "group:charge" {
+        // Place RC / charge Invis *behind* the hero relative to its target defense so
+        // the target defense stays strictly outside the invisibility radius and visible.
+        if step.what.as_deref() != Some("Invisibility Spell") {
+            return pos;
+        }
+        let invis_r = plans::invis_spell_radius(battle);
+        if matches!(
+            step.at.as_str(),
+            "unit:Royal Champion" | "unit_ahead:Royal Champion"
+        ) {
+            if let Some(rc) = self.unit(battle, "Royal Champion") {
+                return Some(plans::invis_behind_target_point(battle, rc, invis_r));
+            }
+            return pos;
+        }
+        if step.at != "group:charge" {
             return pos;
         }
         let group: Vec<_> = self
@@ -1008,22 +1147,26 @@ impl PlaybookPlan {
             .into_iter()
             .filter(|r| battle.unit(*r).is_hero)
             .collect();
-        let first = group.first()?;
-        let anchor = format!("unit_ahead:{}", battle.unit(*first).name);
-        let lead = self.anchor(battle, &anchor, false)?;
+        let first = *group.first()?;
+        let lead = if battle.unit(first).name_id == Name::RoyalChampion {
+            plans::invis_behind_target_point(battle, first, invis_r)
+        } else {
+            let anchor = format!("unit_ahead:{}", battle.unit(first).name);
+            self.anchor(battle, &anchor, false)?
+        };
         let (mut x, mut y) = lead;
         for r in group.iter().skip(1) {
             let u = battle.unit(*r);
             let distance = py_hypot(u.x - x, u.y - y);
-            if distance > 4.0 {
-                let shift = (distance - 4.0) / distance;
+            if distance > invis_r {
+                let shift = (distance - invis_r) / distance;
                 x += (u.x - x) * shift;
                 y += (u.y - y) * shift;
             }
         }
         if group.iter().all(|r| {
             let u = battle.unit(*r);
-            py_hypot(u.x - x, u.y - y) <= 4.0
+            py_hypot(u.x - x, u.y - y) <= invis_r
         }) {
             Some((x, y))
         } else {
@@ -1185,7 +1328,7 @@ impl PlaybookPlan {
                 && !self.cancelled(&other.id)
                 && !flag(&other.source, "optional")
         }) {
-            let amount = other.count.unwrap_or(1).max(0);
+            let amount = self.step_remaining_casts(other);
             if let Some(group) = other.source.get("spell_budget").and_then(Json::opt_str) {
                 if Some(group) == budget {
                     continue;
@@ -1513,12 +1656,19 @@ impl PlaybookPlan {
     // playbook.py:350-377.
     fn deploy(&mut self, battle: &mut Battle, step: &Step, position: (f64, f64)) -> bool {
         let what = step.what.as_deref().expect("deploy name");
+        let explicit_point = step.at.starts_with("deploy_point:") || step.at.starts_with("point:");
+        let position = if explicit_point {
+            Self::snap_deploy_point(battle, position)
+        } else {
+            position
+        };
         if plans::is_hero(what) {
             if self.deployed.iter().any(|name| name == what) {
                 return false;
             }
             let at = text(&step.source, "at", "edge:charge");
-            let backpack = what == "Dragon Duke"
+            let backpack = !explicit_point
+                && what == "Dragon Duke"
                 && self.attack.has_backpack(battle)
                 && matches!(at, "edge:charge" | "edge:funnel")
                 && !flag(&step.source, "at_cite");
@@ -1538,9 +1688,9 @@ impl PlaybookPlan {
                 position.0,
                 position.1,
                 &step.group,
-                0.3,
+                if explicit_point { 0.0 } else { 0.3 },
                 time,
-                backpack,
+                backpack || explicit_point,
             );
             self.deployed.push(what.to_owned());
             return true;
@@ -1566,7 +1716,9 @@ impl PlaybookPlan {
         }
         let tap = battle.pace_tap * battle.pace;
         let started = battle.t;
-        let spread = step.spread.unwrap_or(1.0);
+        let spread = step
+            .spread
+            .unwrap_or(if explicit_point { 0.25 } else { 1.0 });
         if let Some(edge) = step
             .at
             .strip_prefix("edge:")
@@ -1593,6 +1745,17 @@ impl PlaybookPlan {
                     started + i as f64 * tap,
                 );
             }
+        } else if explicit_point && n == 1 && step.spread.is_none() {
+            self.attack.drop_fixed_at(
+                battle,
+                what,
+                position.0,
+                position.1,
+                &step.group,
+                0.0,
+                started,
+                true,
+            );
         } else {
             for i in 0..n {
                 self.attack.drop_at(
@@ -1620,6 +1783,9 @@ impl PlaybookPlan {
 
     // playbook.py:379-391.
     fn spell(&mut self, battle: &mut Battle, step: &Step, position: (f64, f64)) -> bool {
+        if step.action == Action::Spell && step.count == Some(0) {
+            return false;
+        }
         let name = if step.action == Action::Recall {
             "Recall Spell"
         } else {
@@ -1902,7 +2068,11 @@ impl PlaybookPlan {
                     required = Some("Giant Arrow".to_owned());
                 } else if aim == "dash" {
                     required = Some("Rocket Backpack".to_owned());
-                } else if aim.starts_with("building:") && what == "Grand Warden" {
+                } else if (aim.starts_with("building:")
+                    || aim.starts_with("point:")
+                    || aim.starts_with("deploy_point:"))
+                    && what == "Grand Warden"
+                {
                     required = Some("Fireball".to_owned());
                 }
             }
@@ -2013,6 +2183,26 @@ impl PlaybookPlan {
         {
             return false;
         }
+        // Live Reactive V2: NEVER waste Eternal Tome or BK EQ Boots/Spiky Ball out in the empty outer grass!
+        if self.reactive_v2 {
+            let kit_ref = u.kit.as_ref().expect("hero kit");
+            let on_outer_grass = u.x < 7.5 || u.x > 36.5 || u.y < 7.5 || u.y > 36.5;
+            if u.name_id == Name::GrandWarden
+                && kit_ref.has("Eternal Tome")
+                && !kit_ref.has("Fireball")
+                && on_outer_grass
+                && u.hp > u.max_hp * 0.45
+            {
+                return false;
+            }
+            if u.name_id == Name::BarbarianKing
+                && (kit_ref.has("Earthquake Boots") || kit_ref.has("Spiky Ball"))
+                && on_outer_grass
+                && u.hp > u.max_hp * 0.35
+            {
+                return false;
+            }
+        }
         self.sync_scouting(battle);
         let objectives: Vec<_> = self
             .steps
@@ -2040,13 +2230,20 @@ impl PlaybookPlan {
             }
         }
         let since = entry_time(&mut self.aim_since, &step.id, battle.t);
-        let deadline = since + battle.params.aim_wait;
-        if battle.t >= deadline && bound.is_none() {
-            return self.attack.fire_aimed(battle, hero, Some(deadline));
-        }
         let u = battle.unit(hero);
         let kit = u.kit.as_ref().expect("hero kit");
         let fireball = kit.has("Fireball");
+        // Live Reactive V2 Fireball: NEVER stall 10s until Invis masks expire!
+        // Cap wait to 1.4s and reactively cloak any surprise closer Tesla/defense blocking the shot!
+        let eff_aim_wait = if self.reactive_v2 && fireball {
+            1.4
+        } else {
+            battle.params.aim_wait
+        };
+        let deadline = since + eff_aim_wait;
+        if battle.t >= deadline && bound.is_none() {
+            return self.attack.fire_aimed(battle, hero, Some(deadline));
+        }
         let line = kit.has("Giant Arrow") || kit.has("Rocket Backpack");
         let champion = u.name_id == Name::RoyalChampion
             && (kit.has("Rocket Spear") || kit.has("Seeking Shield"));
@@ -2054,6 +2251,60 @@ impl PlaybookPlan {
             && !fireball
             && !battle.visible_buildings().any(|b| b.alive && b.key == "ad")
         {
+            return false;
+        }
+        if let Some(coords) = step.aim.as_deref().and_then(|aim| {
+            aim.strip_prefix("point:")
+                .or_else(|| aim.strip_prefix("deploy_point:"))
+        }) {
+            let target = bound
+                .as_ref()
+                .and_then(|name| {
+                    self.objectives
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, id)| *id)
+                })
+                .or_else(|| {
+                    let (px, py) = Self::parse_point(battle, coords)?;
+                    battle
+                        .visible_buildings()
+                        .filter(|b| b.alive)
+                        .min_by(|a, b| a.dist(px, py).total_cmp(&b.dist(px, py)))
+                        .map(|b| b.id)
+                });
+            if self.reactive_v2 && fireball {
+                if let Some(tid) = target {
+                    let hu = battle.unit(hero);
+                    let tb = battle.building(tid);
+                    let d_target = hu.dist(tb.x, tb.y);
+                    // Check if a surprise defense (e.g. Hidden Tesla!) popped closer than our Fireball target
+                    let blocker = battle
+                        .visible_buildings()
+                        .filter(|b| {
+                            b.alive
+                                && b.id != tid
+                                && b.is_defense
+                                && battle.building_targetable(b.id)
+                                && hu.dist(b.x, b.y) < d_target - 0.1
+                        })
+                        .min_by(|a, b| hu.dist(a.x, a.y).total_cmp(&hu.dist(b.x, b.y)))
+                        .map(|b| (b.x, b.y));
+                    if let Some((bx, by)) = blocker {
+                        if plans::count(&self.attack.spells, "invis") > 0 && battle.t - since < 0.8
+                        {
+                            self.attack.use_spell(battle, "invis", bx, by);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if self.aim_target(battle, hero, None, Some(deadline), 1, target, true) {
+                return true;
+            }
+            if battle.t - since >= eff_aim_wait && bound.is_none() {
+                return self.attack.fire_aimed(battle, hero, Some(deadline));
+            }
             return false;
         }
         if let Some(key) = step
@@ -2132,6 +2383,30 @@ impl PlaybookPlan {
                 .min_by(|a, b| a.dist(ux, uy).total_cmp(&b.dist(ux, uy)))
                 .map(|b| b.id)
         });
+        self.aim_target(
+            battle,
+            hero,
+            Some(key),
+            deadline,
+            count,
+            target,
+            bound.is_some(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aim_target(
+        &mut self,
+        battle: &mut Battle,
+        hero: UnitRef,
+        key: Option<&str>,
+        deadline: Option<f64>,
+        count: usize,
+        target: Option<BuildingId>,
+        require_target_hit: bool,
+    ) -> bool {
+        let u = battle.unit(hero);
+        let (ux, uy) = (u.x, u.y);
         let kit = u.kit.as_ref().expect("hero kit");
         let Some(target) = target else {
             if kit.has("Fireball")
@@ -2140,7 +2415,7 @@ impl PlaybookPlan {
             {
                 return self.attack.cluster_ability(battle, hero, false);
             }
-            if key == "ad" {
+            if key == Some("ad") {
                 return false;
             }
             if kit.has("Giant Arrow") {
@@ -2149,22 +2424,32 @@ impl PlaybookPlan {
             heroes::activate(battle, hero, false);
             return true;
         };
-        if kit.has("Giant Arrow") || bound.is_some() && kit.has("Rocket Backpack") {
+        if kit.has("Giant Arrow") || require_target_hit && kit.has("Rocket Backpack") {
             let Some((band, effect)) = self.attack.ability_band(battle, hero) else {
                 return false;
             };
-            let hits = battle
-                .visible_buildings()
-                .filter(|b| {
-                    b.key == key
-                        && battle.building_targetable(b.id)
-                        && plans::band_hit(b, band, &effect.kind, effect.radius)
-                })
-                .count();
-            let bound_hit = bound.is_none_or(|id| {
-                battle.building_targetable(id)
-                    && plans::band_hit(battle.building(id), band, &effect.kind, effect.radius)
-            });
+            let hits = match key {
+                Some(key) => battle
+                    .visible_buildings()
+                    .filter(|b| {
+                        b.key == key
+                            && battle.building_targetable(b.id)
+                            && plans::band_hit(b, band, &effect.kind, effect.radius)
+                    })
+                    .count(),
+                None => usize::from(
+                    battle.building_targetable(target)
+                        && plans::band_hit(
+                            battle.building(target),
+                            band,
+                            &effect.kind,
+                            effect.radius,
+                        ),
+                ),
+            };
+            let bound_hit = !require_target_hit
+                || (battle.building_targetable(target)
+                    && plans::band_hit(battle.building(target), band, &effect.kind, effect.radius));
             if hits >= count && bound_hit {
                 return self.attack.fire_aimed(battle, hero, deadline);
             }
@@ -2493,54 +2778,45 @@ impl PlaybookPlan {
             }
         }
         let t = battle.t;
-        let living: Vec<_> = battle
-            .attackers_pool()
-            .filter(|u| u.alive && u.kind != Tag::HeroClone)
-            .map(Unit::reference)
-            .collect();
-        for r in living {
-            if self.inside(battle, r) {
-                let name = battle.unit(r).name.clone();
-                if !self.entered.contains(&name) {
-                    self.entered.push(name);
-                }
+        for u in battle.attackers_pool() {
+            if u.alive
+                && u.kind != Tag::HeroClone
+                && !self.entered.contains(&u.name)
+                && self.inside(battle, u.reference())
+            {
+                self.entered.push(u.name.clone());
             }
         }
         // local/research/usage/root-rider.md: Recall closes the opener.
         // https://www.youtube.com/watch?v=C0lnvxJraoM&t=165
         // Policy: hero loss closes it too, regardless of surviving cleanup.
-        let steps = self.steps.clone();
-        let charge: Vec<_> = steps
-            .iter()
-            .filter(|step| {
-                step.action == Action::Deploy
-                    && step.group == "charge"
-                    && step.what.as_deref().is_some_and(plans::is_hero)
-            })
-            .collect();
-        if !charge.is_empty()
-            && !self.charge_closed
-            && charge
+        let steps = Rc::clone(&self.steps);
+        if !self.charge_closed && !self.charge_hero_indices.is_empty() {
+            let indices = Rc::clone(&self.charge_hero_indices);
+            if indices
                 .iter()
-                .any(|step| self.deployed.contains(step.what.as_ref().unwrap()))
-        {
-            let active = charge.iter().any(|step| {
-                let name = step.what.as_deref().unwrap();
-                self.unit(battle, name).is_some() || self.recoverable(battle, name)
-            });
-            let pending = charge.iter().any(|step| {
-                !self.done(&step.id)
-                    && !self.cancelled(&step.id)
-                    && self.cannot(battle, step).is_none()
-                    && !self.impossible(battle, &step.when)
-            });
-            let stored = charge.iter().any(|step| {
-                battle
-                    .portal_units()
-                    .any(|r| Some(battle.unit(r).name.as_str()) == step.what.as_deref())
-            });
-            if stored || !active && !pending {
-                self.charge_closed = true;
+                .any(|&i| self.deployed.contains(steps[i].what.as_ref().unwrap()))
+            {
+                let active = indices.iter().any(|&i| {
+                    let name = steps[i].what.as_deref().unwrap();
+                    self.unit(battle, name).is_some() || self.recoverable(battle, name)
+                });
+                let pending = indices.iter().any(|&i| {
+                    let step = &steps[i];
+                    !self.done(&step.id)
+                        && !self.cancelled(&step.id)
+                        && self.cannot(battle, step).is_none()
+                        && !self.impossible(battle, &step.when)
+                });
+                let stored = indices.iter().any(|&i| {
+                    let what = steps[i].what.as_deref();
+                    battle
+                        .portal_units()
+                        .any(|r| Some(battle.unit(r).name.as_str()) == what)
+                });
+                if stored || !active && !pending {
+                    self.charge_closed = true;
+                }
             }
         }
         self.sync_scouting(battle);
@@ -2581,7 +2857,6 @@ impl PlaybookPlan {
             self.last_alive = t;
         }
         let stalled = t - self.last_alive > 3.0;
-        let steps = self.steps.clone();
         for step in steps.iter() {
             if self.cancelled(&step.id) {
                 continue;
@@ -2659,7 +2934,19 @@ impl PlaybookPlan {
                 continue;
             }
             let mut forced = false;
-            if let (Some(every), true) = (step.every, done) {
+            let spell_burst = step.action == Action::Spell
+                && step.every.is_none()
+                && count(&self.spell_casts_done, &step.id) > 0;
+            if spell_burst {
+                let next = self
+                    .next
+                    .iter()
+                    .find(|(id, _)| id == &step.id)
+                    .map_or(0.0, |(_, at)| *at);
+                if t < next {
+                    continue;
+                }
+            } else if let (Some(every), true) = (step.every, done) {
                 let next = self
                     .next
                     .iter()
@@ -2708,14 +2995,39 @@ impl PlaybookPlan {
                 && self.aim_since.iter().any(|(id, _)| id == &step.id))
                 && !self.ready(battle, &step.when, false)
             {
+                let emergency_rc_recall = step.action == Action::Recall
+                    && matches!(step.at.as_str(), "group:charge" | "unit:Royal Champion")
+                    && self.unit(battle, "Royal Champion").is_some_and(|rc| {
+                        let spawned = battle.unit(rc).spawned_at;
+                        plans::should_auto_recall_charge(
+                            battle,
+                            rc,
+                            spawned,
+                            f64::INFINITY,
+                            self.attack.charge_recall_hp,
+                            count(&self.attack.spells, "invis"),
+                        )
+                    });
                 forced = step.action == Action::Deploy
                     && !flag(&step.source, "reserved")
                     && (stalled && !self.preparing(battle, &step.when, &mut Vec::new())
                         || t >= battle.params.late_deployment
                         || self.impossible(battle, &step.when)
                             && self.ready(battle, &step.when, true));
-                if !forced {
+                if !forced && !emergency_rc_recall {
                     continue;
+                }
+            }
+            // Synchronize repeating RC charge Invisibility casts with Spirit Fox & active cloak.
+            if step.action == Action::Spell
+                && step.what.as_deref() == Some("Invisibility Spell")
+                && step.every.is_some()
+                && (step.group == "charge" || step.at.contains("Royal Champion"))
+            {
+                if let Some(rc) = self.unit(battle, "Royal Champion") {
+                    if !plans::rc_cloak_status(battle, rc).needs_invis_now {
+                        continue;
+                    }
                 }
             }
             let what = step.what.as_deref().unwrap_or("");
@@ -2750,7 +3062,13 @@ impl PlaybookPlan {
                         self.objective_point(battle, step, &step.at)
                     };
                     position = self.invisibility_anchor(battle, step, position);
-                    if position.is_none() && forced {
+                    if step.action == Action::Spell && step.source.get("objective").is_none() {
+                        position = self.reactive_spell_anchor(battle, step, position);
+                    }
+                    if position.is_none()
+                        && forced
+                        && !(self.reactive_v2 && step.action == Action::Spell)
+                    {
                         position = Some(self.edge(battle, "main"));
                     }
                     // playbook.py:839-851: wait when every suitable Totem area is covered.
@@ -2866,20 +3184,53 @@ impl PlaybookPlan {
                         self.objective_jobs.push((step.id.clone(), *id));
                     }
                 }
-                let n = if step.action == Action::Deploy {
-                    1.max(before - count(&self.inventory, step.what.as_deref().unwrap_or("")))
+                if step.action == Action::Spell && step.every.is_none() {
+                    let target_casts = step.count.unwrap_or(1).max(1);
+                    let done_casts = count(&self.spell_casts_done, &step.id) + 1;
+                    set(&mut self.spell_casts_done, step.id.clone(), done_casts);
+                    let has_more = step
+                        .what
+                        .as_deref()
+                        .and_then(spell_key)
+                        .is_some_and(|kind| self.have(kind));
+                    if done_casts < target_casts && has_more {
+                        let tap = (battle.pace_tap * battle.pace).max(battle.dt);
+                        self.attack.busy_until = t + tap;
+                        set(&mut self.next, step.id.clone(), t + tap);
+                    } else {
+                        self.attack.busy_until = t + action_time(battle, Action::Spell, 1);
+                        if !self.done(&step.id) {
+                            set(&mut self.done, step.id.clone(), t);
+                            self.log_steps.push((round_decimal(t, 1), step.id.clone()));
+                        }
+                    }
                 } else {
-                    1
-                };
-                self.attack.busy_until = t + action_time(battle, step.action, n);
-            }
-            if ok || step.skip_if_impossible {
-                if !self.done(&step.id) {
-                    set(&mut self.done, step.id.clone(), t);
-                    self.log_steps.push((round_decimal(t, 1), step.id.clone()));
+                    let n = if step.action == Action::Deploy {
+                        1.max(before - count(&self.inventory, step.what.as_deref().unwrap_or("")))
+                    } else {
+                        1
+                    };
+                    self.attack.busy_until = t + action_time(battle, step.action, n);
+                    if !self.done(&step.id) {
+                        set(&mut self.done, step.id.clone(), t);
+                        self.log_steps.push((round_decimal(t, 1), step.id.clone()));
+                    }
+                    if let Some(every) = step.every {
+                        set(&mut self.next, step.id.clone(), t + every);
+                    }
                 }
-                if let Some(every) = step.every {
-                    set(&mut self.next, step.id.clone(), t + every);
+            } else if step.skip_if_impossible {
+                // Only permanently retire a step when `cannot()` proves it is permanently impossible;
+                // never drop steps on transient failures (e.g. Recall portal cooldown or aim wait).
+                if let Some(why) = self.cannot(battle, step) {
+                    if !why.starts_with("missing ") && !self.done(&step.id) {
+                        set(&mut self.done, step.id.clone(), t);
+                    }
+                    if !self.cancelled(&step.id) {
+                        self.cancelled.push(step.id.clone());
+                    }
+                    self.log_steps
+                        .push((round_decimal(t, 1), format!("{} (skipped: {why})", step.id)));
                 }
             }
         }
@@ -3049,6 +3400,132 @@ impl PlaybookPlan {
         reserved
     }
 
+    // Upgrade cluster-centered Rage/Heal/Haste/Totem, set-cover Freeze, and velocity-led Poison.
+    fn reactive_spell_anchor(
+        &self,
+        battle: &Battle,
+        step: &Step,
+        pos: Option<(f64, f64)>,
+    ) -> Option<(f64, f64)> {
+        let what = step.what.as_deref()?;
+        let (kind, arg) = step.at.split_once(':').unwrap_or((step.at.as_str(), ""));
+        match what {
+            "Rage Spell" | "Healing Spell" | "Haste Spell" | "Totem Spell" if kind == "group" => {
+                let units = self.group_units(battle, arg);
+                if units.is_empty() {
+                    return pos;
+                }
+                let (lead, hurt) = match what {
+                    "Healing Spell" => (1.5, true),
+                    "Totem Spell" => (1.5, false),
+                    _ => (2.0, false),
+                };
+                let target = plans::dominant_unit_cluster(battle, &units, 5.5, lead, hurt)
+                    .map(|c| (c.lead_x, c.lead_y))
+                    .or(pos);
+                // Live Reactive V2: NEVER waste Rage/Heal/Haste/Totem on the outer grass border!
+                // Hold the spell until the dominant pack actually enters the village interior [6.5..37.5].
+                if self.reactive_v2 && battle.t < 95.0 {
+                    if let Some((tx, ty)) = target {
+                        let on_grass = tx < 6.5 || tx > 37.5 || ty < 6.5 || ty > 37.5;
+                        if on_grass {
+                            return None;
+                        }
+                    }
+                }
+                target
+            }
+            "Invisibility Spell" if self.reactive_v2 && kind == "group" && arg == "main" => {
+                // Never dump stray main-group Invisibility on the empty deploy border!
+                let target = pos?;
+                if battle.t < 95.0
+                    && (target.0 < 6.5 || target.0 > 37.5 || target.1 < 6.5 || target.1 > 37.5)
+                {
+                    return None;
+                }
+                Some(target)
+            }
+            "Freeze Spell" if matches!(kind, "threat" | "defenders") => {
+                let mut units = self.group_units(battle, if arg.is_empty() { "main" } else { arg });
+                if units.is_empty() {
+                    units = self.group_units(battle, "main");
+                }
+                if units.is_empty() {
+                    return pos;
+                }
+                let focus = plans::dominant_unit_cluster(battle, &units, 5.5, 0.0, false)
+                    .map_or_else(|| plans::centroid(battle, &units), |c| (c.cx, c.cy));
+                if self.reactive_v2 {
+                    // TH17-19 Live Threat Set-Cover Freeze: target the exact 3.5t circle maximizing
+                    // live Monolith/Revenge/Scatter/Single-Inferno/Active-TH/Firespitter/Rage-ST threat!
+                    let live_defs: Vec<(f64, f64, f64)> = battle
+                        .visible_buildings()
+                        .filter(|b| {
+                            b.alive
+                                && b.is_defense
+                                && battle.t >= b.frozen_until
+                                && battle.t >= b.overgrown_until
+                                && b.dist(focus.0, focus.1) <= 12.5
+                        })
+                        .map(|b| {
+                            let w = match b.key.as_str() {
+                                "mono" => 13.0,
+                                "revenge" => 12.5,
+                                "scatter" => 11.0,
+                                "inferno" => 11.0,
+                                "th" if battle.th_active() => 10.5,
+                                "firespitter" => 9.5,
+                                "st" => 9.0,
+                                "mgt" => 8.5,
+                                "swt" | "crafting" => 8.0,
+                                "xbow" => 6.0,
+                                "ad" => 5.5,
+                                _ => 2.0,
+                            };
+                            (b.x, b.y, w)
+                        })
+                        .collect();
+                    let mut best_f: Option<((f64, f64), f64)> = None;
+                    for &(cx, cy, _) in &live_defs {
+                        let s: f64 = live_defs
+                            .iter()
+                            .filter(|&&(ox, oy, _)| (cx - ox).hypot(cy - oy) <= 3.5)
+                            .map(|&(_, _, w)| w)
+                            .sum();
+                        if s >= 9.0 && best_f.is_none_or(|(_, bs)| s > bs) {
+                            best_f = Some(((cx, cy), s));
+                        }
+                    }
+                    if let Some((pt, _)) = best_f {
+                        return Some(pt);
+                    }
+                    return None; // Hold Freeze until high-threat TH17-19 defenses are in range!
+                }
+                plans::best_freeze_cluster(
+                    battle,
+                    &units,
+                    focus,
+                    &self.attack.freeze_first,
+                    self.attack.p("freeze_min_threat").min(4.0),
+                    self.attack.p("freeze_reach"),
+                    0.0,
+                )
+                .map(|c| (c.x, c.y))
+                .or(pos)
+            }
+            "Poison Spell" if kind == "defenders" => {
+                let units = self.group_units(battle, if arg.is_empty() { "main" } else { arg });
+                if units.is_empty() {
+                    return pos;
+                }
+                let focus = plans::dominant_unit_cluster(battle, &units, 5.5, 0.0, false)
+                    .map_or_else(|| plans::centroid(battle, &units), |c| (c.cx, c.cy));
+                plans::lead_poison_point(battle, focus, 1.0).or(pos)
+            }
+            _ => pos,
+        }
+    }
+
     // playbook.py:929-1015: opening zap, spare Lightning, Revive, other support.
     fn fallback_spells(&mut self, battle: &mut Battle, opening: bool) {
         self.step_kinds();
@@ -3056,21 +3533,152 @@ impl PlaybookPlan {
         if t < self.next_fallback || t < self.attack.busy_until {
             return;
         }
-        self.next_fallback = t + battle.params.reaction_delay;
+        self.next_fallback = t + plans::effective_reaction_delay(battle);
         if !opening {
+            // Predictive Grand Warden Eternal Tome (armed Giga Bomb fuse, imminent TH
+            // destruction, high-burst lock on major cluster, Blimp core escort, Tornado stall).
+            let has_planned_tome = self.steps.iter().any(|step| {
+                step.action == Action::Ability
+                    && step.what.as_deref() == Some("Grand Warden")
+                    && !self.done(&step.id)
+                    && !self.cancelled(&step.id)
+            });
+            let predictive_warden = battle
+                .attackers_pool()
+                .find(|u| {
+                    u.alive
+                        && u.name_id == Name::GrandWarden
+                        && !u.ability_used
+                        && u.kit.as_ref().is_some_and(|k| k.has("Eternal Tome"))
+                })
+                .map(Unit::reference)
+                .filter(|&r| {
+                    let Some(reason) = plans::predictive_warden_tome_reason(battle, r) else {
+                        return false;
+                    };
+                    if !has_planned_tome
+                        || matches!(
+                            reason,
+                            "giga_bomb_fuse" | "imminent_th_bomb" | "blimp_core_escort"
+                        )
+                    {
+                        return true;
+                    }
+                    let gw = battle.unit(r);
+                    if t - gw.spawned_at < 6.0 || !self.main_started(battle) {
+                        return false;
+                    }
+                    // Require meaningful physical interior presence (NEVER pop Tome on outer grass
+                    // just because an RC-charge opener already pushed destruction >= 25%!).
+                    let center = battle.catalog.world as f64 / 2.0;
+                    let gw_inside_box = gw.x >= 7.5 && gw.x <= 36.5 && gw.y >= 7.5 && gw.y <= 36.5;
+                    let gw_in_interior = if self.reactive_v2 {
+                        gw_inside_box
+                            && (battle.th.is_some_and(|id| {
+                                let th = battle.building(id);
+                                th.alive && gw.dist(th.x, th.y) <= 13.0
+                            }) || gw.dist(center, center) <= 13.5)
+                    } else {
+                        battle.th.is_some_and(|id| {
+                            let th = battle.building(id);
+                            th.alive && gw.dist(th.x, th.y) <= 13.5
+                        }) || gw.dist(center, center) <= 14.0
+                            || battle.destruction() >= 25
+                    };
+                    if !gw_in_interior {
+                        return false;
+                    }
+                    let aura_housing: i64 = battle
+                        .attackers_near(gw.x, gw.y, 9.0)
+                        .into_iter()
+                        .filter_map(|unit_ref| {
+                            let u = battle.unit(unit_ref);
+                            (u.alive && u.name_id != Name::Totem && u.kind != Tag::Pet)
+                                .then(|| plans::unit_cluster_weight(u))
+                        })
+                        .sum();
+                    let main_housing: i64 = self
+                        .group_units(battle, "main")
+                        .into_iter()
+                        .map(|unit_ref| plans::unit_cluster_weight(battle.unit(unit_ref)))
+                        .sum();
+                    aura_housing >= 80
+                        || (main_housing > 0 && aura_housing as f64 >= main_housing as f64 * 0.40)
+                });
+            if let Some(warden) = predictive_warden {
+                heroes::activate(battle, warden, false);
+                if battle.unit(warden).ability_used {
+                    // Mark any pending Eternal Tome step done so downstream triggers stay synchronized.
+                    let steps = Rc::clone(&self.steps);
+                    for step in steps.iter() {
+                        if step.action == Action::Ability
+                            && step.what.as_deref() == Some("Grand Warden")
+                            && !self.done(&step.id)
+                            && !self.cancelled(&step.id)
+                        {
+                            entry_time(&mut self.done, &step.id, t);
+                            self.log_steps.push((
+                                round_decimal(t, 1),
+                                format!("{} (predictive tome)", step.id),
+                            ));
+                        }
+                    }
+                    self.attack.busy_until = t + action_time(battle, Action::Ability, 1);
+                    return;
+                }
+            }
             // Wiki: Hero abilities, a cited hold never suppresses low-HP rescue.
-            // Match Python's one paced emergency action before spare spells.
+            // Match Python's one paced emergency action before spare spells, while keeping
+            // RC Rocket Spear reserved during an active Invis charge unless critically low,
+            // and never stealing a hero's pending planned opener Fireball / Giant Arrow step.
             let emergency = battle
                 .attackers_pool()
                 .find(|u| {
                     if !u.alive || !u.is_hero || u.kit.is_none() || u.ability_used {
                         return false;
                     }
-                    let threshold = self.attack.p(match u.name_id {
+                    let has_pending_opener_ability =
+                        matches!(u.name_id, Name::GrandWarden | Name::ArcherQueen)
+                            && self.steps.iter().any(|step| {
+                                step.action == Action::Ability
+                                    && !self.done(&step.id)
+                                    && !self.cancelled(&step.id)
+                                    && step.what.as_deref() == Some(u.name.as_str())
+                                    && (step.id == "opener_fireball"
+                                        || step.id == "opener_giant_arrow"
+                                        || step.source.get("equipment").is_some_and(
+                                            |eq| match eq {
+                                                Json::Str(name) => {
+                                                    matches!(
+                                                        name.as_str(),
+                                                        "Fireball" | "Giant Arrow"
+                                                    )
+                                                }
+                                                Json::Arr(items) => items.iter().any(|item| {
+                                                    matches!(
+                                                        item.opt_str(),
+                                                        Some("Fireball" | "Giant Arrow")
+                                                    )
+                                                }),
+                                                _ => false,
+                                            },
+                                        ))
+                            });
+                    if has_pending_opener_ability {
+                        return false;
+                    }
+                    let mut threshold = self.attack.p(match u.name_id {
                         Name::GrandWarden => "warden_hp",
                         Name::DragonDuke => "duke_hp",
                         _ => "hero_hp",
                     });
+                    if u.name_id == Name::RoyalChampion
+                        && u.group == "charge"
+                        && u.kit.as_ref().is_some_and(|k| k.has("Rocket Spear"))
+                        && (count(&self.attack.spells, "invis") > 0 || t < u.invisible_until)
+                    {
+                        threshold = threshold.min(0.35);
+                    }
                     u.hp / 1.0_f64.max(u.max_hp) < threshold
                 })
                 .map(Unit::reference);
@@ -3093,10 +3701,10 @@ impl PlaybookPlan {
                                 && s.what.as_deref().and_then(spell_key) == Some(kind.as_str()))
                 });
                 let mut repeat = false;
-                let mut n = 0;
+                let mut n = 0_i64;
                 for step in mine {
                     repeat |= step.every.is_some();
-                    n += i64::from(!self.done(&step.id));
+                    n = n.saturating_add(self.step_remaining_casts(step));
                 }
                 (kind.clone(), if repeat { i64::MAX } else { n })
             })
@@ -3119,18 +3727,32 @@ impl PlaybookPlan {
         let lightning_reserved = count(&reservations, "lightning");
         self.sync_scouting(battle);
         self.attack.fallback = true;
-        let cast = self.attack.spare_lightning_cluster(battle) || self.attack.spare_quake(battle);
+        let cast = self.attack.spare_lightning_cluster(battle)
+            || (self.main_started(battle) && self.attack.spare_quake(battle));
         self.attack.fallback = false;
         if cast {
             self.attack.busy_until = t + action_time(battle, Action::Spell, 1);
             return;
         }
         let before_revive = self.attack.cast_log.len();
-        self.attack.revive_knocked_out(
-            battle,
-            &|attack, kind| count(&attack.spells, kind) > 0,
-            true,
-        );
+        let last_revive_t = self
+            .attack
+            .cast_log
+            .iter()
+            .rev()
+            .find(|(_, kind)| kind == "revive")
+            .map(|(cast_t, _)| *cast_t);
+        if self.main_started(battle) && last_revive_t.is_none_or(|prev_t| t - prev_t >= 6.0) {
+            self.attack.revive_knocked_out_if(
+                battle,
+                &have,
+                |battle, hero_ref| {
+                    let hero = battle.unit(hero_ref);
+                    Self::has_nearby_friendly_support(battle, hero.x, hero.y)
+                },
+                true,
+            );
+        }
         if self.attack.cast_log.len() > before_revive {
             self.attack.busy_until = t + action_time(battle, Action::Spell, 1);
             return;
@@ -3178,7 +3800,7 @@ impl PlaybookPlan {
                 self.attack.use_spell(battle, "eq", x, y);
             }
         }
-        if self.attack.spells.iter().map(|(_, n)| n).sum::<i64>() == left {
+        if self.attack.spells.iter().map(|(_, n)| n).sum::<i64>() == left && !units.is_empty() {
             self.sync_scouting(battle);
             self.attack.fallback = true;
             let unreserved_inventory = self.unreserved_inventory();
@@ -3237,11 +3859,34 @@ fn entry_time(times: &mut Vec<(String, f64)>, key: &str, t: f64) -> f64 {
     t
 }
 
+#[inline]
+fn execution_jitter(battle: &Battle, salt: u64, max_jitter: f64) -> f64 {
+    if max_jitter <= 0.0 {
+        return 0.0;
+    }
+    let mut h = battle.t.to_bits() ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let frac = (h >> 11) as f64 / ((1_u64 << 53) as f64);
+    frac * max_jitter
+}
+
 // playbook.py:64-70: pace is part of the exported environment, not Rust's env.
+// ExecutionProfile adds realistic human tap/switch/ability jitter when non-perfect.
 pub fn action_time(battle: &Battle, action: Action, n: i64) -> f64 {
+    let exec = battle.params.execution;
     match action {
-        Action::Deploy => battle.pace * (battle.pace_switch + battle.pace_tap * n as f64),
-        Action::Ability => battle.pace * battle.pace_ability,
-        _ => battle.pace * battle.pace_switch,
+        Action::Deploy => {
+            let switch = battle.pace_switch + execution_jitter(battle, 1, exec.switch_jitter);
+            let tap = battle.pace_tap + execution_jitter(battle, 2, exec.tap_jitter);
+            battle.pace * (switch + tap * n as f64)
+        }
+        Action::Ability => {
+            battle.pace * (battle.pace_ability + execution_jitter(battle, 3, exec.ability_jitter))
+        }
+        _ => battle.pace * (battle.pace_switch + execution_jitter(battle, 4, exec.switch_jitter)),
     }
 }

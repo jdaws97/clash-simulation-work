@@ -1,0 +1,549 @@
+"""Clash-Lab v3 RTX 4090 Competitive Co-Evolution & MAP-Elites TH17 War/CWL Designer.
+
+Combines:
+  1. Constructive Rust TH17 Base Architect (`clash th17 generate|mutate`):
+     Generates 100% hygiene-passing 325-wall 0-hole bases across 5 distinct competitive
+     styles (Asymmetric Diamond, Double-Island Channel, Teaser Pro Box, Offset C-Labyrinth,
+     Anti-Dip Fortress) with 0 2x2 blobs, 0 1-tile alleys, 3-5 interior tanking storages,
+     Queen standoff discipline, and wall-aware non-clumped traps!
+  2. RTX 4090 Multi-Army UNet Critic (`Th17DefenseCriticNet`) + Visible-Only 24h-Scout
+     Neural Attacker Policy (`VisibleScoutAttackerNet`):
+     - Critic predicts per-army 3-star rates, War/CWL minimax score, uncertainty (UCB),
+       AND 4x44x44 spatial failure/traffic heatmaps!
+     - Neural Attacker sees ONLY visible channels (0..32) and proposes adversarial entry
+       angles & tempos to continuously challenge evolving bases!
+  3. 16-Core Exact Rust 24h-Scout Red-Team Battles (`clash th17 batch-eval`):
+     Evaluates BOTH TH17 War meta AND TH18/TH19 CWL Dips with true War minimax scoring
+     and hidden-trap deception ambush measurement!
+  4. Persistent Replay Buffer & MAP-Elites CWL Pack Export:
+     Resumes seamlessly across multi-hour / multi-day training runs and exports a complete
+     5-style CWL War Pack with interactive HTML5 dossiers & clickable battle replays!
+
+Usage:
+  .venv\\Scripts\\python.exe -u ml\\coevolve.py --preset smoke --out local\\v3-th17-smoke
+  .venv\\Scripts\\python.exe -u ml\\coevolve.py --preset standard --out local\\v3-th17-run
+  .venv\\Scripts\\python.exe -u ml\\coevolve.py --rounds 25 --mut-pool 1200 --eval-per-round 20 --out local\\v3-th17-deep
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from models import (
+    FULL_CHANNELS,
+    HEATMAP_CHANNELS,
+    SCALAR_DIM,
+    SIDE,
+    SUMMARY_DIM,
+    CriticEnsemble,
+    load_f32_bin,
+    propose_neural_attacks,
+    train_visible_attacker,
+)
+
+
+def find_clash_bin(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"--clash-bin not found: {p}")
+    for c in [
+        Path("target/release/clash.exe"),
+        Path("target/release/clash"),
+        Path("target-ws/release/clash.exe"),
+    ]:
+        if c.is_file():
+            return c
+    raise FileNotFoundError("Build release binary first: `cargo build --release -p clash-cli`")
+
+
+def run_cmd(cmd: list[str]) -> str:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({proc.returncode}): {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc.stdout.strip()
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    rows = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        for r in rows:
+            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+
+
+def extract_targets(score_rows: list[dict], army_ids: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = len(score_rows)
+    a = len(army_ids)
+    y_sum = np.zeros((n, SUMMARY_DIM), dtype=np.float32)
+    y_army = np.zeros((n, a), dtype=np.float32)
+    y_ang = np.zeros((n, a), dtype=np.float32)
+    id_to_idx = {aid: i for i, aid in enumerate(army_ids)}
+
+    for i, r in enumerate(score_rows):
+        y_sum[i, 0] = float(r["composite_score"]) / 300.0
+        y_sum[i, 1] = float(r["th17_worst_3star"])
+        y_sum[i, 2] = float(r["th17_top3_3star"])
+        y_sum[i, 3] = float(r["th17_mean_3star"])
+        y_sum[i, 4] = float(r["dip_mean_3star"])
+        y_sum[i, 5] = float(r["dip_avg_stars"]) / 3.0
+        for row in r.get("per_army", []):
+            idx = id_to_idx.get(row["army_id"])
+            if idx is not None:
+                y_army[i, idx] = float(row["three_star_rate"])
+                y_ang[i, idx] = float(row.get("chosen_angle", 0.0))
+    return y_sum, y_army, y_ang
+
+
+def select_diverse_ucb(
+    mean_sum: np.ndarray,
+    std_comp: np.ndarray,
+    cands: list[dict],
+    k: int,
+    beta: float = 0.35,
+) -> list[int]:
+    """Select top-k candidates by UCB while guaranteeing coverage across all 5 TH17 styles."""
+    acq = mean_sum[:, 0] + beta * std_comp
+    order = np.argsort(-acq)
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+
+    # Reserve at least 1 elite per architectural style (MAP-Elites diversity!)
+    style_best: dict[str, int] = {}
+    for idx_np in order:
+        idx = int(idx_np)
+        st = cands[idx].get("style", "unknown")
+        if st not in style_best:
+            style_best[st] = idx
+    for idx in sorted(style_best.values(), key=lambda i: -acq[i]):
+        if len(chosen) < k:
+            chosen.append(idx)
+            chosen_set.add(idx)
+
+    for idx_np in order:
+        idx = int(idx_np)
+        if idx not in chosen_set:
+            chosen.append(idx)
+            chosen_set.add(idx)
+            if len(chosen) >= k:
+                break
+    return chosen[:k]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Clash-Lab v3 RTX 4090 TH17 War/CWL Co-Evolution Designer")
+    ap.add_argument("--preset", choices=["smoke", "standard", "deep"], default=None)
+    ap.add_argument("--rounds", type=int, default=4)
+    ap.add_argument("--init-pool", type=int, default=60)
+    ap.add_argument("--init-eval", type=int, default=15)
+    ap.add_argument("--mut-pool", type=int, default=200)
+    ap.add_argument("--eval-per-round", type=int, default=10)
+    ap.add_argument("--confirm-top", type=int, default=5)
+    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--threads", type=int, default=14)
+    ap.add_argument("--seed", type=int, default=20261205)
+    ap.add_argument("--th19-dips", action="store_true", default=True)
+    ap.add_argument("--no-crafting", action="store_true", default=False)
+    ap.add_argument("--clash-bin", default=None)
+    ap.add_argument("--out", default="local/v3-th17-campaign")
+    args = ap.parse_args()
+
+    if args.preset == "smoke":
+        args.rounds = 2
+        args.init_pool = 30
+        args.init_eval = 10
+        args.mut_pool = 60
+        args.eval_per_round = 8
+        args.confirm_top = 3
+        args.epochs = 35
+    elif args.preset == "standard":
+        args.rounds = 6
+        args.init_pool = 120
+        args.init_eval = 25
+        args.mut_pool = 400
+        args.eval_per_round = 15
+        args.confirm_top = 5
+        args.epochs = 55
+    elif args.preset == "deep":
+        args.rounds = 20
+        args.init_pool = 250
+        args.init_eval = 40
+        args.mut_pool = 1000
+        args.eval_per_round = 20
+        args.confirm_top = 5
+        args.epochs = 70
+
+    t0 = time.time()
+    clash_bin = find_clash_bin(args.clash_bin)
+    out_dir = Path(args.out)
+    work_dir = out_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    replay_path = out_dir / "replay_buffer.npz"
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    print(
+        f"[v3-CoEv] Device: {gpu_name} | Rounds: {args.rounds} | "
+        f"Init: {args.init_pool}->{args.init_eval} | Mut: {args.mut_pool}->{args.eval_per_round} | "
+        f"TH19-dips={args.th19_dips} | Threads={args.threads}"
+    )
+
+    # Persistent archive of all evaluated bases (for MAP-Elites & replay buffer)
+    archive_rows: list[dict] = []  # merged candidate + score dicts
+    buf_x: list[np.ndarray] = []
+    buf_s: list[np.ndarray] = []
+    buf_ys: list[np.ndarray] = []
+    buf_ya: list[np.ndarray] = []
+    buf_yang: list[np.ndarray] = []
+    buf_yh: list[np.ndarray] = []
+    army_ids: list[str] = []
+
+    def eval_batch(
+        cands: list[dict],
+        x_arr: np.ndarray,
+        s_arr: np.ndarray,
+        indices: list[int],
+        tag: str,
+        wave_seed: int,
+        hints_rows: list[dict] | None = None,
+        confirm: bool = False,
+    ) -> tuple[list[dict], np.ndarray]:
+        sub_cands = [cands[i] for i in indices]
+        lay_file = work_dir / f"{tag}-layouts.jsonl"
+        sc_file = work_dir / f"{tag}-scores.jsonl"
+        hm_file = work_dir / f"{tag}-heatmaps.f32"
+        write_jsonl(lay_file, sub_cands)
+
+        cmd = [
+            str(clash_bin),
+            "th17",
+            "batch-eval",
+            "--layouts",
+            str(lay_file),
+            "--out",
+            str(sc_file),
+            "--heatmaps-out",
+            str(hm_file),
+            "--seed",
+            str(wave_seed),
+            "--threads",
+            str(args.threads),
+        ]
+        if confirm:
+            cmd.append("--confirm")
+        else:
+            cmd.append("--fast")
+        if args.th19_dips:
+            cmd.append("--th19-dips")
+        if hints_rows is not None:
+            hint_file = work_dir / f"{tag}-hints.jsonl"
+            write_jsonl(hint_file, hints_rows)
+            cmd += ["--hints", str(hint_file)]
+
+        out_txt = run_cmd(cmd)
+        if out_txt:
+            for line in out_txt.splitlines()[-4:]:
+                print(f"  [sim] {line}")
+        scores = read_jsonl(sc_file)
+        heatmaps = load_f32_bin(str(hm_file), (len(scores), HEATMAP_CHANNELS, SIDE, SIDE))
+        return scores, heatmaps
+
+    # -------------------------------------------------------------------------
+    # ROUND 0: Diverse Constructive Initialization Across All 5 TH17 Styles
+    # -------------------------------------------------------------------------
+    r0_dir = work_dir / "r0-gen"
+    gen_cmd = [
+        str(clash_bin),
+        "th17",
+        "generate",
+        "--count",
+        str(args.init_pool),
+        "--seed",
+        str(args.seed),
+        "--out",
+        str(r0_dir),
+    ]
+    if args.no_crafting:
+        gen_cmd.append("--no-crafting")
+    print(f"[Round 0] Generating {args.init_pool} hygiene-passing TH17 bases...")
+    print(" ", run_cmd(gen_cmd))
+
+    r0_cands = read_jsonl(r0_dir / "candidates.jsonl")
+    r0_x = load_f32_bin(str(r0_dir / "tensors.f32"), (len(r0_cands), FULL_CHANNELS, SIDE, SIDE))
+    r0_s = load_f32_bin(str(r0_dir / "scalars.f32"), (len(r0_cands), SCALAR_DIM))
+
+    # Pick balanced initial evaluation batch spanning all 5 styles by highest structural hygiene
+    by_style: dict[str, list[int]] = {}
+    for i, c in enumerate(r0_cands):
+        by_style.setdefault(c["style"], []).append(i)
+    for st in by_style:
+        by_style[st].sort(key=lambda i: -float(r0_cands[i]["audit"]["hygiene_score"]))
+    init_indices: list[int] = []
+    ptr = 0
+    styles_sorted = sorted(by_style.keys())
+    while len(init_indices) < min(args.init_eval, len(r0_cands)):
+        added = False
+        for st in styles_sorted:
+            if ptr < len(by_style[st]) and len(init_indices) < args.init_eval:
+                init_indices.append(by_style[st][ptr])
+                added = True
+        if not added:
+            break
+        ptr += 1
+
+    print(f"[Round 0] Running exact 24h-scout Red-Team on {len(init_indices)} initial bases...")
+    r0_scores, r0_heats = eval_batch(
+        r0_cands, r0_x, r0_s, init_indices, "r0", args.seed + 100
+    )
+    army_ids = [row["army_id"] for row in r0_scores[0]["per_army"]]
+    ys0, ya0, yang0 = extract_targets(r0_scores, army_ids)
+
+    buf_x.append(r0_x[init_indices])
+    buf_s.append(r0_s[init_indices])
+    buf_ys.append(ys0)
+    buf_ya.append(ya0)
+    buf_yang.append(yang0)
+    buf_yh.append(r0_heats)
+
+    for k_i, idx in enumerate(init_indices):
+        merged = dict(r0_cands[idx])
+        merged["eval"] = r0_scores[k_i]
+        merged["th17_worst_army"] = r0_scores[k_i]["th17_worst_army"]
+        merged["heat_idx"] = len(archive_rows)
+        archive_rows.append(merged)
+
+    history: list[dict] = []
+    critic = CriticEnsemble(num_armies=len(army_ids), n_folds=4, device=device)
+
+    # -------------------------------------------------------------------------
+    # ROUNDS 1..R: RTX 4090 Co-Evolution Loop (Critic + Neural Attacker <-> Base Architect)
+    # -------------------------------------------------------------------------
+    for rnd in range(1, args.rounds + 1):
+        X_all = np.concatenate(buf_x, axis=0)
+        S_all = np.concatenate(buf_s, axis=0)
+        YS_all = np.concatenate(buf_ys, axis=0)
+        YA_all = np.concatenate(buf_ya, axis=0)
+        YANG_all = np.concatenate(buf_yang, axis=0)
+        YH_all = np.concatenate(buf_yh, axis=0)
+
+        # Save persistent replay buffer for multi-day resumption!
+        np.savez_compressed(
+            replay_path,
+            x=X_all,
+            s=S_all,
+            y_sum=YS_all,
+            y_army=YA_all,
+            y_ang=YANG_all,
+            y_heat=YH_all,
+            army_ids=np.array(army_ids),
+        )
+
+        # 1. Train RTX 4090 Multi-Army UNet Defense Critic
+        tc = time.time()
+        c_metrics = critic.fit(
+            X_all, S_all, YS_all, YA_all, YH_all, epochs=args.epochs, seed=args.seed + rnd * 31
+        )
+        # 2. Train strict Visible-Only 24h-Scout Neural Attacker Policy
+        attacker, atk_loss = train_visible_attacker(
+            X_all, YA_all, YANG_all, device=device, epochs=args.epochs, seed=args.seed + rnd * 59
+        )
+        print(
+            f"[Round {rnd}/{args.rounds}] RTX 4090 Trained on n={len(X_all)} bases ({time.time()-tc:.1f}s) | "
+            f"Critic OOF rho={c_metrics.oof_spearman:+.3f} MAE={c_metrics.oof_score_mae:.1f} "
+            f"army_MAE={c_metrics.oof_army_mae:.3f} heat_MSE={c_metrics.oof_heat_mse:.4f} | "
+            f"Attacker loss={atk_loss:.3f}"
+        )
+
+        # 3. Select MAP-Elites parent pool (best per style + overall elites) with real heatmaps!
+        ranked = sorted(
+            range(len(archive_rows)),
+            key=lambda i: -float(archive_rows[i]["eval"]["composite_score"]),
+        )
+        parent_ids: list[int] = []
+        seen_styles: set[str] = set()
+        for idx in ranked:
+            st = archive_rows[idx]["style"]
+            if st not in seen_styles:
+                parent_ids.append(idx)
+                seen_styles.add(st)
+        for idx in ranked:
+            if len(parent_ids) >= min(12, len(archive_rows)):
+                break
+            if idx not in parent_ids:
+                parent_ids.append(idx)
+
+        parents_file = work_dir / f"r{rnd}-parents.jsonl"
+        parents_hm_file = work_dir / f"r{rnd}-parents-heatmaps.f32"
+        write_jsonl(parents_file, [archive_rows[i] for i in parent_ids])
+        parent_hm = np.stack([YH_all[archive_rows[i]["heat_idx"]] for i in parent_ids], axis=0)
+        parent_hm.astype("<f4").tofile(str(parents_hm_file))
+
+        # 4. Mutate parents with counter-archetype + real heatmap trap surgery in Rust
+        mut_dir = work_dir / f"r{rnd}-mut"
+        mut_cmd = [
+            str(clash_bin),
+            "th17",
+            "mutate",
+            "--parents",
+            str(parents_file),
+            "--heatmaps",
+            str(parents_hm_file),
+            "--count",
+            str(args.mut_pool),
+            "--seed",
+            str(args.seed + rnd * 1009),
+            "--out",
+            str(mut_dir),
+        ]
+        print(f"[Round {rnd}/{args.rounds}] Mutating {args.mut_pool} hygiene-passing children...")
+        print(" ", run_cmd(mut_cmd))
+
+        m_cands = read_jsonl(mut_dir / "candidates.jsonl")
+        m_x = load_f32_bin(str(mut_dir / "tensors.f32"), (len(m_cands), FULL_CHANNELS, SIDE, SIDE))
+        m_s = load_f32_bin(str(mut_dir / "scalars.f32"), (len(m_cands), SCALAR_DIM))
+
+        # 5. Score entire mutation pool on RTX 4090 & select diverse top UCB batch!
+        mean_sum, std_comp, _ = critic.predict(m_x, m_s)
+        beta = max(0.15, 0.55 - 0.06 * rnd)
+        chosen_idx = select_diverse_ucb(mean_sum, std_comp, m_cands, args.eval_per_round, beta=beta)
+
+        # 6. Run Visible-Only Neural Attacker Policy to generate adversarial entry hints!
+        chosen_x = m_x[chosen_idx]
+        neural_proposals = propose_neural_attacks(attacker, chosen_x, army_ids, device)
+        hints_rows = [
+            {"id": m_cands[ci]["id"], "hints": neural_proposals[j]}
+            for j, ci in enumerate(chosen_idx)
+        ]
+
+        # 7. Exact Rust 24h-Scout Red-Team evaluation (with rotating wave seed to prevent CRN overfit!)
+        wave_seed = args.seed + rnd * 7919
+        m_scores, m_heats = eval_batch(
+            m_cands, m_x, m_s, chosen_idx, f"r{rnd}", wave_seed, hints_rows=hints_rows
+        )
+        ys_m, ya_m, yang_m = extract_targets(m_scores, army_ids)
+
+        buf_x.append(chosen_x)
+        buf_s.append(m_s[chosen_idx])
+        buf_ys.append(ys_m)
+        buf_ya.append(ya_m)
+        buf_yang.append(yang_m)
+        buf_yh.append(m_heats)
+
+        for k_i, idx in enumerate(chosen_idx):
+            merged = dict(m_cands[idx])
+            merged["eval"] = m_scores[k_i]
+            merged["th17_worst_army"] = m_scores[k_i]["th17_worst_army"]
+            merged["heat_idx"] = len(archive_rows)
+            archive_rows.append(merged)
+
+        best_row = max(archive_rows, key=lambda r: float(r["eval"]["composite_score"]))
+        be = best_row["eval"]
+        print(
+            f"[Round {rnd}/{args.rounds}] Best Archive: {best_row['id']} ({best_row['style']}) | "
+            f"score={be['composite_score']:.1f} | TH17 worst={be['th17_worst_3star']*100:.0f}% "
+            f"mean={be['th17_mean_3star']*100:.0f}% stars={be['th17_avg_stars']:.2f} | "
+            f"Dip 3*={be['dip_mean_3star']*100:.0f}% stars={be['dip_avg_stars']:.2f}"
+        )
+        history.append(
+            {
+                "round": rnd,
+                "n_samples": len(archive_rows),
+                "oof_spearman": c_metrics.oof_spearman,
+                "oof_score_mae": c_metrics.oof_score_mae,
+                "oof_army_mae": c_metrics.oof_army_mae,
+                "oof_heat_mse": c_metrics.oof_heat_mse,
+                "attacker_loss": atk_loss,
+                "best_score": float(be["composite_score"]),
+                "best_id": best_row["id"],
+                "best_style": best_row["style"],
+            }
+        )
+
+    # Save trained models
+    torch.save([m.state_dict() for m in critic.models], out_dir / "critic_ensemble.pt")
+
+    # -------------------------------------------------------------------------
+    # HELD-OUT MULTI-SEED CONFIRMATION (Top Champion Per Architectural Style!)
+    # -------------------------------------------------------------------------
+    print("\n=== Held-Out Multi-Seed Confirmation (War + TH18/19 CWL Dips + Deception Audit) ===")
+    style_champions: list[dict] = []
+    seen_st: set[str] = set()
+    for row in sorted(archive_rows, key=lambda r: -float(r["eval"]["composite_score"])):
+        st = row["style"]
+        if st not in seen_st:
+            style_champions.append(row)
+            seen_st.add(st)
+    confirm_pool = style_champions[: args.confirm_top]
+
+    confirmed_results: list[dict] = []
+    for ci, cand in enumerate(confirm_pool):
+        st = cand["style"]
+        lay_out = out_dir / f"winner_{st}.json"
+        rep_out = out_dir / f"report_{st}.json"
+        dos_out = out_dir / f"dossier_{st}.html"
+        lay_out.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
+
+        eval_cmd = [
+            str(clash_bin),
+            "th17",
+            "eval",
+            str(lay_out),
+            "--confirm",
+            "--seed",
+            str(args.seed + 999_983 + ci * 131),
+            "--threads",
+            str(args.threads),
+            "--out",
+            str(rep_out),
+            "--dossier",
+            str(dos_out),
+        ]
+        if args.th19_dips:
+            eval_cmd.append("--th19-dips")
+        print(f"\n--- Confirming Style Champion #{ci+1}: {st} ({cand['id']}) ---")
+        print(run_cmd(eval_cmd))
+        rep = json.loads(rep_out.read_text(encoding="utf-8"))
+        confirmed_results.append(
+            {
+                "style": st,
+                "id": cand["id"],
+                "layout_file": str(lay_out),
+                "dossier_file": str(dos_out),
+                "audit": cand["audit"],
+                "confirmed": rep,
+            }
+        )
+
+    confirmed_results.sort(key=lambda r: -float(r["confirmed"]["composite_score"]))
+    summary = {
+        "elapsed_s": round(time.time() - t0, 1),
+        "device": gpu_name,
+        "total_evaluated": len(archive_rows),
+        "history": history,
+        "champions": confirmed_results,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"\n[DONE] Saved verified TH17 War/CWL CWL Pack ({len(confirmed_results)} styles) -> {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
