@@ -72,21 +72,58 @@ pub enum SpellTowerPair {
     DoubleInvis,
     DoubleRage,
     DoublePoison,
+    RageEq,
+    EqRage,
     PoisonEq,
+    EqPoison,
     InvisEq,
+    EqInvis,
 }
 
 impl SpellTowerPair {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::InvisRage,
         Self::InvisPoison,
         Self::RagePoison,
         Self::DoubleInvis,
         Self::DoubleRage,
         Self::DoublePoison,
+        Self::RageEq,
+        Self::EqRage,
         Self::PoisonEq,
+        Self::EqPoison,
         Self::InvisEq,
+        Self::EqInvis,
     ];
+
+    pub const NO_EQ: [Self; 6] = [
+        Self::InvisRage,
+        Self::InvisPoison,
+        Self::RagePoison,
+        Self::DoubleInvis,
+        Self::DoubleRage,
+        Self::DoublePoison,
+    ];
+
+    pub fn pick(allow_eq: bool, rng: &mut Rng64) -> Self {
+        if allow_eq {
+            Self::ALL[rng.next_usize(Self::ALL.len())]
+        } else {
+            Self::NO_EQ[rng.next_usize(Self::NO_EQ.len())]
+        }
+    }
+
+    pub fn uses_eq(self) -> bool {
+        matches!(
+            self,
+            Self::RageEq
+                | Self::EqRage
+                | Self::PoisonEq
+                | Self::EqPoison
+                | Self::InvisEq
+                | Self::EqInvis
+        )
+    }
 
     pub fn modes(self) -> [Mode; 2] {
         match self {
@@ -96,8 +133,12 @@ impl SpellTowerPair {
             Self::DoubleInvis => [Mode::Invis, Mode::Invis],
             Self::DoubleRage => [Mode::Rage, Mode::Rage],
             Self::DoublePoison => [Mode::Poison, Mode::Poison],
+            Self::RageEq => [Mode::Rage, Mode::Eq],
+            Self::EqRage => [Mode::Eq, Mode::Rage],
             Self::PoisonEq => [Mode::Poison, Mode::Eq],
+            Self::EqPoison => [Mode::Eq, Mode::Poison],
             Self::InvisEq => [Mode::Invis, Mode::Eq],
+            Self::EqInvis => [Mode::Eq, Mode::Invis],
         }
     }
 }
@@ -306,6 +347,8 @@ pub struct BaseGenome {
     pub trap_seed: u64,
     /// Whether to include the optional Crafting Station building on TH17
     pub include_crafting: bool,
+    /// Whether Level 4 Earthquake Spell Tower mode is allowed (true by default for max TH17)
+    pub allow_eq_tower: bool,
 }
 
 impl BaseGenome {
@@ -376,6 +419,7 @@ impl BaseGenome {
         put("trap_strategy", Json::Num(ts_idx as f64));
         put("trap_seed", Json::Str(self.trap_seed.to_string()));
         put("include_crafting", Json::Bool(self.include_crafting));
+        put("allow_eq_tower", Json::Bool(self.allow_eq_tower));
         Json::Obj(m)
     }
 
@@ -445,7 +489,7 @@ impl BaseGenome {
             interior_minor_defs: (num("interior_minor_defs", 5.0) as usize).clamp(3, 8),
             slot_seed: u64_str("slot_seed"),
             spell_towers: SpellTowerPair::ALL[st_idx],
-            inferno_singles: (num("inferno_singles", 1.0) as u8).min(2),
+            inferno_singles: (num("inferno_singles", 1.0) as u8).min(3),
             xbow_air_count: (num("xbow_air_count", 3.0) as u8).clamp(1, 4),
             mgt_short: bool_v("mgt_short", false),
             crafting,
@@ -456,10 +500,20 @@ impl BaseGenome {
             trap_strategy: TrapStrategy::ALL[ts_idx],
             trap_seed: u64_str("trap_seed"),
             include_crafting: bool_v("include_crafting", true),
+            allow_eq_tower: bool_v("allow_eq_tower", true),
         })
     }
 
     pub fn random(style: ArchStyle, include_crafting: bool, rng: &mut Rng64) -> Self {
+        Self::random_with_opts(style, include_crafting, true, rng)
+    }
+
+    pub fn random_with_opts(
+        style: ArchStyle,
+        include_crafting: bool,
+        allow_eq_tower: bool,
+        rng: &mut Rng64,
+    ) -> Self {
         let crafting = if include_crafting {
             match rng.next_usize(3) {
                 0 => CraftingChoice::Hunter,
@@ -483,11 +537,12 @@ impl BaseGenome {
             interior_storages: rng.range_i32(3, 5) as usize,
             interior_minor_defs: rng.range_i32(4, 7) as usize,
             slot_seed: rng.next_u64(),
-            spell_towers: SpellTowerPair::ALL[rng.next_usize(SpellTowerPair::ALL.len())],
+            spell_towers: SpellTowerPair::pick(allow_eq_tower, rng),
             inferno_singles: match rng.next_usize(10) {
-                0..=4 => 1,
-                5..=7 => 0,
-                _ => 2,
+                0..=3 => 1,
+                4..=5 => 0,
+                6..=8 => 2,
+                _ => 3,
             },
             xbow_air_count: rng.range_i32(2, 4) as u8,
             mgt_short: rng.chance(0.35),
@@ -499,6 +554,7 @@ impl BaseGenome {
             trap_strategy: TrapStrategy::ALL[rng.next_usize(TrapStrategy::ALL.len())],
             trap_seed: rng.next_u64(),
             include_crafting,
+            allow_eq_tower,
         }
     }
 }

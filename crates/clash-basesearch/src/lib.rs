@@ -263,6 +263,76 @@ pub fn build_th17_base(
     })
 }
 
+/// Deterministic 64-bit FNV-1a fingerprint of a compiled layout's exact walls, buildings,
+/// traps, modes, defending heroes, and CC troops (used to eliminate duplicate/no-op mutations).
+pub fn layout_fingerprint(layout: &clash_layout::model::Layout) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let mut walls: Vec<(i32, i32)> = layout.walls.iter().map(|w| w.position).collect();
+    walls.sort_unstable();
+    for (x, y) in walls {
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+    }
+
+    let mut bldgs: Vec<(&str, i32, i32, &str)> = layout
+        .buildings
+        .iter()
+        .map(|b| {
+            (
+                b.key.as_str(),
+                b.position.0,
+                b.position.1,
+                b.mode.map_or("", |m| m.as_str()),
+            )
+        })
+        .collect();
+    bldgs.sort_unstable();
+    for (k, x, y, m) in bldgs {
+        mix(k.as_bytes());
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+        mix(m.as_bytes());
+    }
+
+    let mut traps: Vec<(&str, i32, i32, &str)> = layout
+        .traps
+        .iter()
+        .map(|t| {
+            (
+                t.key.as_str(),
+                t.position.0,
+                t.position.1,
+                t.mode.map_or("", |m| m.as_str()),
+            )
+        })
+        .collect();
+    traps.sort_unstable();
+    for (k, x, y, m) in traps {
+        mix(k.as_bytes());
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+        mix(m.as_bytes());
+    }
+
+    for hero in &layout.setup.heroes {
+        mix(hero.hero.as_bytes());
+    }
+    for cc in &layout.setup.cc_troops {
+        mix(cc.name.as_bytes());
+        mix(&cc.count.to_le_bytes());
+    }
+    h
+}
+
 /// Generate a hygiene-passing TH17 base of the given architectural style, retrying seeds cleanly.
 pub fn generate_clean_th17_base(
     style: ArchStyle,
@@ -271,11 +341,24 @@ pub fn generate_clean_th17_base(
     rules: &BaseRules,
     catalog: Arc<Catalog>,
 ) -> Result<BuiltTh17Base, String> {
+    generate_clean_th17_base_with_opts(style, include_crafting, true, seed, rules, catalog)
+}
+
+/// Generate a hygiene-passing TH17 base with explicit Crafting Station & EQ Spell Tower options.
+pub fn generate_clean_th17_base_with_opts(
+    style: ArchStyle,
+    include_crafting: bool,
+    allow_eq_tower: bool,
+    seed: u64,
+    rules: &BaseRules,
+    catalog: Arc<Catalog>,
+) -> Result<BuiltTh17Base, String> {
     let mut rng = Rng64::new(seed);
     let mut best: Option<BuiltTh17Base> = None;
     let mut last_err = String::new();
     for _ in 0..32 {
-        let genome = BaseGenome::random(style, include_crafting, &mut rng);
+        let genome =
+            BaseGenome::random_with_opts(style, include_crafting, allow_eq_tower, &mut rng);
         match build_th17_base(&genome, rules, Arc::clone(&catalog), None) {
             Ok(built) => {
                 if built.audit.passed {

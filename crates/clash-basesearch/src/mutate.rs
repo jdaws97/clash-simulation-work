@@ -66,11 +66,10 @@ impl BaseGenome {
                 // Mutate Spell Tower modes, Inferno single/multi split, X-Bow air/ground, MGT/Crafting
                 match rng.next_usize(5) {
                     0 => {
-                        child.spell_towers =
-                            SpellTowerPair::ALL[rng.next_usize(SpellTowerPair::ALL.len())];
+                        child.spell_towers = SpellTowerPair::pick(child.allow_eq_tower, rng);
                     }
                     1 => {
-                        child.inferno_singles = rng.range_i32(0, 2) as u8;
+                        child.inferno_singles = rng.range_i32(0, 3) as u8;
                     }
                     2 => {
                         child.xbow_air_count = rng.range_i32(1, 4) as u8;
@@ -86,8 +85,7 @@ impl BaseGenome {
                                 _ => CraftingChoice::Cake,
                             };
                         } else {
-                            child.spell_towers =
-                                SpellTowerPair::ALL[rng.next_usize(SpellTowerPair::ALL.len())];
+                            child.spell_towers = SpellTowerPair::pick(child.allow_eq_tower, rng);
                         }
                     }
                 }
@@ -161,21 +159,70 @@ impl BaseGenome {
         let mut child = self.clone();
         let lower = worst_archetype.to_ascii_lowercase();
         if lower.contains("dragon")
+            || lower.contains("totem")
             || lower.contains("hydra")
             || lower.contains("lalo")
             || lower.contains("blimp")
         {
             child.trap_strategy = TrapStrategy::AntiAirBlimp;
             child.trap_seed = rng.next_u64();
-            child.xbow_air_count = child.xbow_air_count.max(3);
+            if rng.chance(0.55) {
+                child.inferno_singles = rng.range_i32(1, 3) as u8;
+            }
+            if rng.chance(0.45) {
+                child.xbow_air_count = rng.range_i32(2, 4) as u8;
+            }
+            // Actively re-aim Air Sweepers and Firespitters against air corridors
+            let fs_dirs = [Mode::N, Mode::E, Mode::S, Mode::W];
+            let sw_dirs = [
+                Mode::N,
+                Mode::NE,
+                Mode::E,
+                Mode::SE,
+                Mode::S,
+                Mode::SW,
+                Mode::W,
+                Mode::NW,
+            ];
+            if rng.chance(0.6) {
+                let si = rng.next_usize(2);
+                child.sweeper_dirs[si] = Some(sw_dirs[rng.next_usize(8)]);
+            }
             if rng.chance(0.5) {
-                child.cc = if rng.chance(0.5) {
-                    CcPreset::IceSuperMinionHh
+                let fi = rng.next_usize(2);
+                child.firespitter_dirs[fi] = Some(fs_dirs[rng.next_usize(4)]);
+            }
+            if rng.chance(0.55) {
+                child.spell_towers = if child.allow_eq_tower {
+                    match rng.next_usize(4) {
+                        0 => SpellTowerPair::RageEq,
+                        1 => SpellTowerPair::EqRage,
+                        2 => SpellTowerPair::DoubleRage,
+                        _ => SpellTowerPair::InvisRage,
+                    }
                 } else {
-                    CcPreset::DualIceFurnace
+                    match rng.next_usize(3) {
+                        0 => SpellTowerPair::DoubleRage,
+                        1 => SpellTowerPair::InvisRage,
+                        _ => SpellTowerPair::RagePoison,
+                    }
                 };
             }
             if rng.chance(0.45) {
+                child.cc = match rng.next_usize(3) {
+                    0 => CcPreset::IceSuperMinionHh,
+                    1 => CcPreset::HoundHeadhunter,
+                    _ => CcPreset::DualIceFurnace,
+                };
+            }
+            if rng.chance(0.4) {
+                child.heroes = if rng.chance(0.5) {
+                    HeroQuartet::AqMpRcDd
+                } else {
+                    HeroQuartet::AqBkMpDd
+                };
+            }
+            if rng.chance(0.55) {
                 child.slot_seed = rng.next_u64();
             }
         } else if lower.contains("fireball") {
@@ -209,8 +256,15 @@ impl BaseGenome {
                     CcPreset::DoubleFurnaceIce
                 };
             }
-            if rng.chance(0.5) {
-                child.spell_towers = if rng.chance(0.5) {
+            if rng.chance(0.55) {
+                child.spell_towers = if child.allow_eq_tower {
+                    match rng.next_usize(4) {
+                        0 => SpellTowerPair::RageEq,
+                        1 => SpellTowerPair::EqRage,
+                        2 => SpellTowerPair::InvisEq,
+                        _ => SpellTowerPair::PoisonEq,
+                    }
+                } else if rng.chance(0.5) {
                     SpellTowerPair::RagePoison
                 } else {
                     SpellTowerPair::InvisRage

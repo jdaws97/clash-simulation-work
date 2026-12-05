@@ -120,30 +120,43 @@ def select_diverse_ucb(
     cands: list[dict],
     k: int,
     beta: float = 0.35,
+    seen_hashes: set[str] | None = None,
 ) -> list[int]:
-    """Select top-k candidates by UCB while guaranteeing coverage across all 5 TH17 styles."""
+    """Select top-k novel candidates by UCB while guaranteeing coverage across all 5 TH17 styles."""
     acq = mean_sum[:, 0] + beta * std_comp
     order = np.argsort(-acq)
     chosen: list[int] = []
     chosen_set: set[int] = set()
+    used_hashes: set[str] = set(seen_hashes) if seen_hashes else set()
+
+    def is_novel(idx: int) -> bool:
+        lh = cands[idx].get("layout_hash")
+        return not (lh and lh in used_hashes)
+
+    def pick(idx: int) -> None:
+        chosen.append(idx)
+        chosen_set.add(idx)
+        lh = cands[idx].get("layout_hash")
+        if lh:
+            used_hashes.add(lh)
 
     # Reserve at least 1 elite per architectural style (MAP-Elites diversity!)
     style_best: dict[str, int] = {}
     for idx_np in order:
         idx = int(idx_np)
+        if not is_novel(idx):
+            continue
         st = cands[idx].get("style", "unknown")
         if st not in style_best:
             style_best[st] = idx
     for idx in sorted(style_best.values(), key=lambda i: -acq[i]):
-        if len(chosen) < k:
-            chosen.append(idx)
-            chosen_set.add(idx)
+        if len(chosen) < k and is_novel(idx):
+            pick(idx)
 
     for idx_np in order:
         idx = int(idx_np)
-        if idx not in chosen_set:
-            chosen.append(idx)
-            chosen_set.add(idx)
+        if idx not in chosen_set and is_novel(idx):
+            pick(idx)
             if len(chosen) >= k:
                 break
     return chosen[:k]
@@ -163,6 +176,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=20261205)
     ap.add_argument("--th19-dips", action="store_true", default=True)
     ap.add_argument("--no-crafting", action="store_true", default=False)
+    ap.add_argument("--no-eq-tower", action="store_true", default=False)
     ap.add_argument("--clash-bin", default=None)
     ap.add_argument("--out", default="local/v3-th17-campaign")
     args = ap.parse_args()
@@ -284,6 +298,8 @@ def main() -> None:
     ]
     if args.no_crafting:
         gen_cmd.append("--no-crafting")
+    if args.no_eq_tower:
+        gen_cmd.append("--no-eq-tower")
     print(f"[Round 0] Generating {args.init_pool} hygiene-passing TH17 bases...")
     print(" ", run_cmd(gen_cmd))
 
@@ -324,11 +340,14 @@ def main() -> None:
     buf_yang.append(yang0)
     buf_yh.append(r0_heats)
 
+    seen_layout_hashes: set[str] = set()
     for k_i, idx in enumerate(init_indices):
         merged = dict(r0_cands[idx])
         merged["eval"] = r0_scores[k_i]
         merged["th17_worst_army"] = r0_scores[k_i]["th17_worst_army"]
         merged["heat_idx"] = len(archive_rows)
+        if merged.get("layout_hash"):
+            seen_layout_hashes.add(merged["layout_hash"])
         archive_rows.append(merged)
 
     history: list[dict] = []
@@ -414,17 +433,23 @@ def main() -> None:
             "--out",
             str(mut_dir),
         ]
+        if args.no_eq_tower:
+            mut_cmd.append("--no-eq-tower")
         print(f"[Round {rnd}/{args.rounds}] Mutating {args.mut_pool} hygiene-passing children...")
         print(" ", run_cmd(mut_cmd))
 
         m_cands = read_jsonl(mut_dir / "candidates.jsonl")
+        for c in m_cands:
+            c["id"] = f"r{rnd}-{c['id']}"
         m_x = load_f32_bin(str(mut_dir / "tensors.f32"), (len(m_cands), FULL_CHANNELS, SIDE, SIDE))
         m_s = load_f32_bin(str(mut_dir / "scalars.f32"), (len(m_cands), SCALAR_DIM))
 
-        # 5. Score entire mutation pool on RTX 4090 & select diverse top UCB batch!
+        # 5. Score entire mutation pool on RTX 4090 & select diverse top novel UCB batch!
         mean_sum, std_comp, _ = critic.predict(m_x, m_s)
         beta = max(0.15, 0.55 - 0.06 * rnd)
-        chosen_idx = select_diverse_ucb(mean_sum, std_comp, m_cands, args.eval_per_round, beta=beta)
+        chosen_idx = select_diverse_ucb(
+            mean_sum, std_comp, m_cands, args.eval_per_round, beta=beta, seen_hashes=seen_layout_hashes
+        )
 
         # 6. Run Visible-Only Neural Attacker Policy to generate adversarial entry hints!
         chosen_x = m_x[chosen_idx]
@@ -453,6 +478,8 @@ def main() -> None:
             merged["eval"] = m_scores[k_i]
             merged["th17_worst_army"] = m_scores[k_i]["th17_worst_army"]
             merged["heat_idx"] = len(archive_rows)
+            if merged.get("layout_hash"):
+                seen_layout_hashes.add(merged["layout_hash"])
             archive_rows.append(merged)
 
         best_row = max(archive_rows, key=lambda r: float(r["eval"]["composite_score"]))

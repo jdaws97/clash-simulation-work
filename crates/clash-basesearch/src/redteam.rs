@@ -108,13 +108,13 @@ impl Default for RedTeamConfig {
 impl RedTeamConfig {
     pub fn fast(seed: u64, threads: usize) -> Self {
         Self {
-            tactical_k: 3,
+            tactical_k: 4,
             surgical_variants: 1,
-            scout_samples: 1,
-            eval_seeds: 1,
+            scout_samples: 2,
+            eval_seeds: 2,
             include_dips: true,
-            max_th17_armies: 6,
-            max_dip_armies: 3,
+            max_th17_armies: 8,
+            max_dip_armies: 4,
             measure_deception: false,
             seed,
             threads: threads.max(1),

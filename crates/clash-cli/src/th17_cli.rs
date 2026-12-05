@@ -217,8 +217,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!(concat!(
                 "Clash Lab v3 — TH17 War & CWL Base Architect\n\n",
                 "Subcommands:\n",
-                "  clash th17 generate   --count N --seed S --out DIR [--style SLUG] [--no-crafting]\n",
-                "  clash th17 mutate     --parents P.jsonl --count N --seed S --out DIR [--heatmaps H.f32]\n",
+                "  clash th17 generate   --count N --seed S --out DIR [--style SLUG] [--no-crafting] [--no-eq-tower]\n",
+                "  clash th17 mutate     --parents P.jsonl --count N --seed S --out DIR [--heatmaps H.f32] [--no-eq-tower]\n",
                 "  clash th17 batch-eval --layouts L.jsonl --out S.jsonl [--heatmaps-out H.f32] [--hints N.jsonl]\n",
                 "                        [--fast|--confirm] [--th19-dips] [--seed S] [--threads 14]\n",
                 "  clash th17 audit      <layout.json> [--ascii]\n",
@@ -235,6 +235,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let seed = flag_u64(args, "--seed", 2026_1205);
     let out_dir = PathBuf::from(flag_str(args, "--out").unwrap_or("local/v3-gen"));
     let include_crafting = !has_flag(args, "--no-crafting");
+    let allow_eq_tower = !has_flag(args, "--no-eq-tower");
     let style_filter = flag_str(args, "--style").and_then(ArchStyle::parse);
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
@@ -245,16 +246,22 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut rows_json = Vec::with_capacity(count);
     let mut all_tensors = Vec::with_capacity(count * FULL_CHANNELS * SIDE * SIDE);
     let mut all_scalars = Vec::with_capacity(count * SCALAR_DIM);
+    let mut seen_hashes = std::collections::BTreeSet::<u64>::new();
 
     let mut attempts = 0usize;
-    let max_attempts = count * 18 + 64;
+    let max_attempts = count * 20 + 64;
     while rows_json.len() < count && attempts < max_attempts {
         let idx = rows_json.len();
         let style = style_filter.unwrap_or_else(|| ArchStyle::ALL[idx % ArchStyle::ALL.len()]);
-        let genome = BaseGenome::random(style, include_crafting, &mut rng);
+        let genome =
+            BaseGenome::random_with_opts(style, include_crafting, allow_eq_tower, &mut rng);
         attempts += 1;
         if let Ok(built) = build_th17_base(&genome, &rules, Arc::clone(&catalog), None) {
             if !built.audit.passed {
+                continue;
+            }
+            let fp = clash_basesearch::layout_fingerprint(built.admitted.layout());
+            if !seen_hashes.insert(fp) {
                 continue;
             }
             let (t, s) =
@@ -265,6 +272,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             let row = wire::obj([
                 ("id", wire::string(&id)),
                 ("style", wire::string(style.slug())),
+                ("layout_hash", wire::string(format!("{fp:016x}"))),
                 ("structural_walls", wire::num(built.structural_walls as f64)),
                 ("genome", genome.to_json()),
                 ("audit", audit_to_json(&built.audit)),
@@ -305,22 +313,32 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
     let seed = flag_u64(args, "--seed", 2026_1206);
     let out_dir = PathBuf::from(flag_str(args, "--out").unwrap_or("local/v3-mut"));
     let heatmaps_path = flag_str(args, "--heatmaps").map(PathBuf::from);
+    let force_no_eq = has_flag(args, "--no-eq-tower");
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
     let (catalog, rules) = load_catalog_and_rules(false)?;
     let t0 = Instant::now();
 
-    // Load parent genomes + optional worst-counter archetype strings
+    // Load parent genomes + optional worst-counter archetype strings + parent hashes (for dedup!)
     let file =
         File::open(&parents_path).map_err(|e| format!("open {}: {e}", parents_path.display()))?;
     let mut parents: Vec<(BaseGenome, Option<String>)> = Vec::new();
+    let mut seen_hashes = std::collections::BTreeSet::<u64>::new();
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
         }
         let doc = json::parse(&line).map_err(|e| format!("parse parent json: {e}"))?;
-        let g = BaseGenome::from_json(doc.at("genome"))?;
+        let mut g = BaseGenome::from_json(doc.at("genome"))?;
+        if force_no_eq {
+            g.allow_eq_tower = false;
+        }
+        if let Some(h_str) = doc.get("layout_hash").and_then(Json::opt_str) {
+            if let Ok(h_val) = u64::from_str_radix(h_str, 16) {
+                seen_hashes.insert(h_val);
+            }
+        }
         let worst = doc
             .get("th17_worst_army")
             .and_then(Json::opt_str)
@@ -358,12 +376,12 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
     let mut all_scalars = Vec::with_capacity(count * SCALAR_DIM);
 
     let mut attempts = 0usize;
-    let max_attempts = count * 18 + 64;
+    let max_attempts = count * 22 + 96;
     while rows_json.len() < count && attempts < max_attempts {
         let pi = rng.next_usize(parents.len());
         let (ref parent_g, ref worst_opt) = parents[pi];
-        let child_g = if let Some(w) = worst_opt {
-            if rng.chance(0.45) {
+        let mut child_g = if let Some(w) = worst_opt {
+            if rng.chance(0.50) {
                 parent_g.mutate_counter_archetype(w, &mut rng)
             } else {
                 parent_g.mutate(&mut rng).0
@@ -371,10 +389,17 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         } else {
             parent_g.mutate(&mut rng).0
         };
+        if !child_g.allow_eq_tower && child_g.spell_towers.uses_eq() {
+            child_g.spell_towers = clash_basesearch::genome::SpellTowerPair::pick(false, &mut rng);
+        }
         attempts += 1;
         let hint = parent_hints[pi].as_ref();
         if let Ok(built) = build_th17_base(&child_g, &rules, Arc::clone(&catalog), hint) {
             if !built.audit.passed {
+                continue;
+            }
+            let fp = clash_basesearch::layout_fingerprint(built.admitted.layout());
+            if !seen_hashes.insert(fp) {
                 continue;
             }
             let (t, s) =
@@ -386,6 +411,7 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
             let row = wire::obj([
                 ("id", wire::string(&id)),
                 ("style", wire::string(child_g.style.slug())),
+                ("layout_hash", wire::string(format!("{fp:016x}"))),
                 ("structural_walls", wire::num(built.structural_walls as f64)),
                 ("genome", child_g.to_json()),
                 ("audit", audit_to_json(&built.audit)),
