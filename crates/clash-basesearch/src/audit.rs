@@ -420,6 +420,81 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         ));
     }
 
+    // 8B. Verify Rage & Invis Spell Towers actually cover real defenses inside their auras!
+    for st in layout.buildings.iter().filter(|b| b.key == "st") {
+        let sx = st.position.0 as f64 + 1.0;
+        let sy = st.position.1 as f64 + 1.0;
+        if st.mode == Some(clash_layout::model::Mode::Rage) {
+            let raged = layout
+                .buildings
+                .iter()
+                .filter(|b| {
+                    b.id != st.id
+                        && matches!(
+                            b.key.as_str(),
+                            "th" | "mono"
+                                | "scatter"
+                                | "firespitter"
+                                | "inferno"
+                                | "mgt"
+                                | "crafting"
+                                | "xbow"
+                                | "ric"
+                                | "mat"
+                                | "ad"
+                                | "bt"
+                                | "wt"
+                                | "at"
+                        )
+                })
+                .filter(|b| {
+                    let s = building_size(&b.key) as f64;
+                    let bx = b.position.0 as f64 + s * 0.5;
+                    let by = b.position.1 as f64 + s * 0.5;
+                    (bx - sx).hypot(by - sy) <= 5.05
+                })
+                .count();
+            if raged < 2 {
+                failures.push(format!(
+                    "Rage Spell Tower covers only {raged} defense(s) within 5.0t (need >= 2)"
+                ));
+            }
+        } else if st.mode == Some(clash_layout::model::Mode::Invis) {
+            let cloaked = layout
+                .buildings
+                .iter()
+                .filter(|b| {
+                    b.id != st.id
+                        && matches!(
+                            b.key.as_str(),
+                            "th" | "mono"
+                                | "scatter"
+                                | "firespitter"
+                                | "inferno"
+                                | "cc"
+                                | "mgt"
+                                | "crafting"
+                                | "xbow"
+                                | "ric"
+                                | "mat"
+                                | "ad"
+                        )
+                })
+                .filter(|b| {
+                    let s = building_size(&b.key) as f64;
+                    let bx = b.position.0 as f64 + s * 0.5;
+                    let by = b.position.1 as f64 + s * 0.5;
+                    (bx - sx).hypot(by - sy) <= 4.55
+                })
+                .count();
+            if cloaked < 2 {
+                failures.push(format!(
+                    "Invis Spell Tower cloaks only {cloaked} core/def building(s) within 4.5t (need >= 2)"
+                ));
+            }
+        }
+    }
+
     // Composite continuous structural score (for fast Tier-0 ranking among passing bases)
     let mut hygiene_score = 100.0;
     hygiene_score -= (wall_2x2_blobs as f64) * 20.0;

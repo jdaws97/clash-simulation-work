@@ -656,74 +656,10 @@ pub fn pack_th17_buildings(
 
     // -------------------------------------------------------------------------
     // STAGE 2: High-Value Core Defenses (Anti-Fireball > 6.3t spacing + AQ Standoff!)
-    // Scattershots x2, Spell Towers x2, Firespitters x2, Infernos x3, MGT x1, Crafting x0..1
+    // Scattershots x2, Firespitters x2, Infernos x3, MGT x1, Crafting x0..1
+    // (Spell Towers x2 are placed AFTER all major defenses in Stage 5B so Rage/Invis
+    //  towers genuinely cluster 3-5+ heavy defenses inside their 5.0t / 4.5t auras!)
     // -------------------------------------------------------------------------
-
-    // 2A. Spell Towers x2 (2x2):
-    //   - ST[0]: paired with TH (if Invis/Poison) or Killbox (if Rage), keeping >= 1-2t gap
-    //   - ST[1]: paired with Killbox (Monolith/Scatter) or opposite core wing!
-    let st_modes = genome.spell_towers.modes();
-    for (i, &st_mode) in st_modes.iter().enumerate() {
-        let anchor = if i == 0 {
-            if matches!(st_mode, Mode::Invis | Mode::Poison) {
-                th_pos
-            } else {
-                mono_pos
-            }
-        } else if matches!(st_mode, Mode::Rage | Mode::Poison | Mode::Eq) {
-            mono_pos
-        } else {
-            cc_pos
-        };
-        let pref_rooms: Vec<usize> = if i == 0 {
-            let mut v = th_rooms.clone();
-            v.extend_from_slice(&flank_rooms);
-            v
-        } else {
-            let mut v = kb_rooms.clone();
-            v.extend_from_slice(&flank_rooms);
-            v.extend_from_slice(&cc_rooms);
-            v
-        };
-        let _ = place_in_rooms(
-            &mut pack,
-            skel,
-            &pref_rooms,
-            "st",
-            2,
-            Some(st_mode),
-            true,
-            rng,
-            |p, _, _, x, y| {
-                let cx = x as f64 + 1.0;
-                let cy = y as f64 + 1.0;
-                let d_anc = (cx - anchor.0).hypot(cy - anchor.1);
-                let ed = p.footprint_ext_dist(x, y, 2);
-                // Ideal Spell Tower range: 3.5..=5.8 tiles from its protected anchor
-                // (covers anchor with 4.5-5.0t spell aura while limiting 0-invis Fireball overlap!)
-                let range_score = if (3.2..=5.8).contains(&d_anc) {
-                    18.0 - (d_anc - 4.4).abs() * 2.5
-                } else {
-                    -5.0 * (d_anc - 4.5).abs()
-                };
-                let gap = p.min_bldg_gap(x, y, 2, true);
-                let gap_score = if gap >= 2 { 6.0 } else { -8.0 };
-                ed * 10.0 + range_score + gap_score - p.arrow_collinearity_penalty(cx, cy) * 0.5
-            },
-        )
-        .or_else(|| {
-            place_interior_fallback(
-                &mut pack,
-                skel,
-                "st",
-                2,
-                Some(st_mode),
-                true,
-                rng,
-                |p, _, x, y| p.footprint_ext_dist(x, y, 2) * 8.0,
-            )
-        });
-    }
 
     // 2B. Scattershots x2 (3x3) — spread on opposite flanks from each other and from TH/Mono!
     let mut scatter_rooms = flank_rooms.clone();
@@ -1222,6 +1158,136 @@ pub fn pack_th17_buildings(
         if placed.is_none() {
             let _ = place_exterior_contour(&mut pack, skel, key, 3, None, rng, |_, _, _| 0.0);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 5B: Spell Towers x2 (2x2) — placed AFTER all major defenses so:
+    //   - Rage Spell Tower (5.0t aura) genuinely clusters 3-5+ heavy defenses!
+    //   - Invis Spell Tower (4.5t aura) cloaks TH / Monolith + 2+ core defenses!
+    //   - Poison / EQ Spell Tower (9.0t trigger) locks down the TH/Monolith/CC killzone!
+    // -------------------------------------------------------------------------
+    let st_modes = genome.spell_towers.modes();
+    for (i, &st_mode) in st_modes.iter().enumerate() {
+        let _ = place_in_rooms(
+            &mut pack,
+            skel,
+            &all_non_dead,
+            "st",
+            2,
+            Some(st_mode),
+            true,
+            rng,
+            |p, _, _, x, y| {
+                let cx = x as f64 + 1.0;
+                let cy = y as f64 + 1.0;
+                let ed = p.footprint_ext_dist(x, y, 2);
+                let other_st_pen: f64 = p
+                    .buildings
+                    .iter()
+                    .filter(|b| b.key == "st")
+                    .map(|b| {
+                        let d = b.dist(cx, cy);
+                        if d < 6.5 {
+                            -45.0
+                        } else if d < 9.0 {
+                            -10.0
+                        } else {
+                            6.0
+                        }
+                    })
+                    .sum();
+                let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * 0.4;
+
+                match st_mode {
+                    Mode::Rage => {
+                        // Rage Tower boosts ALL friendly defenses within 5.0t by +90% DPS!
+                        let mut rage_val = 0.0_f64;
+                        let mut rage_cnt = 0usize;
+                        for b in &p.buildings {
+                            let d = b.dist(cx, cy);
+                            if d > 4.95 {
+                                continue;
+                            }
+                            let w = match b.key {
+                                "th" | "mono" => 15.0,
+                                "scatter" | "firespitter" | "inferno" | "mgt" | "crafting" => 12.0,
+                                "xbow" | "ric" | "mat" | "ad" => 8.5,
+                                "bt" | "wt" | "at" => 3.5,
+                                _ => 0.0,
+                            };
+                            if w > 0.0 {
+                                rage_val += w;
+                                rage_cnt += 1;
+                            }
+                        }
+                        let cluster_bonus = match rage_cnt {
+                            0..=1 => -80.0,
+                            2 => 4.0,
+                            3 => 28.0,
+                            4 => 42.0,
+                            _ => 50.0,
+                        };
+                        ed * 7.0 + rage_val + cluster_bonus + other_st_pen - arrow_pen
+                    }
+                    Mode::Invis => {
+                        // Invis Tower (4.5t radius) must cloak TH/Mono + >= 1-2 core defenses!
+                        let mut inv_val = 0.0_f64;
+                        let mut inv_cnt = 0usize;
+                        for b in &p.buildings {
+                            let d = b.dist(cx, cy);
+                            if d > 4.45 {
+                                continue;
+                            }
+                            let w = match b.key {
+                                "th" => 18.0,
+                                "mono" => 16.0,
+                                "scatter" | "firespitter" | "inferno" | "cc" => 11.0,
+                                "xbow" | "mgt" | "crafting" | "ric" | "mat" => 6.5,
+                                _ => 0.0,
+                            };
+                            if w > 0.0 {
+                                inv_val += w;
+                                inv_cnt += 1;
+                            }
+                        }
+                        let cloak_bonus = match inv_cnt {
+                            0..=1 => -70.0,
+                            2 => 18.0,
+                            3 => 30.0,
+                            _ => 34.0,
+                        };
+                        ed * 8.0 + inv_val + cloak_bonus + other_st_pen - arrow_pen
+                    }
+                    _ => {
+                        // Poison / EQ (9.0t trigger): guard TH/Monolith/CC killbox or central choke!
+                        let anchor = if i == 0 { th_pos } else { mono_pos };
+                        let d_anc = (cx - anchor.0).hypot(cy - anchor.1);
+                        let d_cc = (cx - cc_pos.0).hypot(cy - cc_pos.1);
+                        let range_score = if (3.0..=6.2).contains(&d_anc) {
+                            20.0 - (d_anc - 4.5).abs() * 2.5
+                        } else {
+                            -4.0 * (d_anc - 4.5).abs()
+                        };
+                        let cc_bonus = if d_cc <= 7.0 { 6.0 } else { 0.0 };
+                        let gap = p.min_bldg_gap(x, y, 2, true);
+                        let gap_score = if gap >= 1 { 5.0 } else { -6.0 };
+                        ed * 10.0 + range_score + cc_bonus + gap_score + other_st_pen - arrow_pen
+                    }
+                }
+            },
+        )
+        .or_else(|| {
+            place_interior_fallback(
+                &mut pack,
+                skel,
+                "st",
+                2,
+                Some(st_mode),
+                true,
+                rng,
+                |p, _, x, y| p.footprint_ext_dist(x, y, 2) * 8.0,
+            )
+        });
     }
 
     // Hero Banners x4 (2x2) — inside walled compartments patrolling core/flank entries
