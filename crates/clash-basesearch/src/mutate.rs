@@ -148,6 +148,7 @@ impl BaseGenome {
                 MutationKind::StyleJump
             }
         };
+        child.enforce_eq_anti_air_balance();
         (child, kind)
     }
 
@@ -274,6 +275,7 @@ impl BaseGenome {
             let (m, _) = self.mutate(rng);
             return m;
         }
+        child.enforce_eq_anti_air_balance();
         child
     }
 }

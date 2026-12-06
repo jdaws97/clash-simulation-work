@@ -490,50 +490,73 @@ pub fn place_th17_teslas_and_traps(
 
     // -------------------------------------------------------------------------
     // 2. TORNADO TRAP x1 (1x1) & GIGA BOMB x1 (2x2):
-    //    Synergized on a real high-traffic interior corridor near TH / Killbox / core
-    //    crossfire (2.5..=5.0t apart so Tornado pulls push/Blimp straight into Giga Bomb
-    //    or holds Dragons inside Firespitter + Scattershot!).
+    //    - Tightly paired (2.0..=3.8t apart) so Tornado's 3-tile vortex ACTUALLY drags
+    //      Blimps/ground pushes into the Giga Bomb detonation!
+    //    - Dual-Island Ambush Discipline: if the 3-Tesla Farm already sits on the TH side,
+    //      anchor the Giga+Tornado kill-trap on the Monolith/opposite island (and vice-versa)
+    //      so NEITHER side can be gutted for free by an RC-Invis dive!
     // -------------------------------------------------------------------------
+    let farm_center = if farm_pts.is_empty() {
+        th_pos
+    } else {
+        let n = farm_pts.len() as f64;
+        (
+            farm_pts.iter().map(|p| p.0).sum::<f64>() / n,
+            farm_pts.iter().map(|p| p.1).sum::<f64>() / n,
+        )
+    };
+    let farm_near_th = (farm_center.0 - th_pos.0).hypot(farm_center.1 - th_pos.1)
+        <= (farm_center.0 - mono_pos.0).hypot(farm_center.1 - mono_pos.1);
+
     let tornado_anchor = match genome.trap_strategy {
         TrapStrategy::AntiAirBlimp => {
-            // Pull Blimps short of the Town Hall / Core!
-            (
-                th_pos.0 * 0.65 + cc_pos.0 * 0.35,
-                th_pos.1 * 0.65 + cc_pos.1 * 0.35,
-            )
+            // Pull Blimps short of whichever core side lacks the Tesla farm
+            if farm_near_th {
+                (
+                    mono_pos.0 * 0.55 + cc_pos.0 * 0.45,
+                    mono_pos.1 * 0.55 + cc_pos.1 * 0.45,
+                )
+            } else {
+                (
+                    th_pos.0 * 0.65 + cc_pos.0 * 0.35,
+                    th_pos.1 * 0.65 + cc_pos.1 * 0.35,
+                )
+            }
         }
-        TrapStrategy::BaitedThAmbush => th_pos,
-        TrapStrategy::AntiGroundSmash => mono_pos,
-        TrapStrategy::BalancedWar => (
-            (th_pos.0 + mono_pos.0 + cc_pos.0) / 3.0,
-            (th_pos.1 + mono_pos.1 + cc_pos.1) / 3.0,
-        ),
+        TrapStrategy::BaitedThAmbush => {
+            if farm_near_th {
+                // Split ambush: Tesla farm on TH side, Giga+Tornado guarding Monolith/CC side!
+                (
+                    mono_pos.0 * 0.65 + cc_pos.0 * 0.35,
+                    mono_pos.1 * 0.65 + cc_pos.1 * 0.35,
+                )
+            } else {
+                th_pos
+            }
+        }
+        TrapStrategy::AntiGroundSmash => {
+            if farm_near_th {
+                mono_pos
+            } else {
+                th_pos
+            }
+        }
+        TrapStrategy::BalancedWar => {
+            if farm_near_th {
+                (
+                    mono_pos.0 * 0.6 + cc_pos.0 * 0.4,
+                    mono_pos.1 * 0.6 + cc_pos.1 * 0.4,
+                )
+            } else {
+                (
+                    th_pos.0 * 0.6 + cc_pos.0 * 0.4,
+                    th_pos.1 * 0.6 + cc_pos.1 * 0.4,
+                )
+            }
+        }
     };
 
-    let tornado_pos = place_best_trap(
-        &mut trap_occ,
-        &mut traps,
-        &mut trap_id,
-        "tornado",
-        1,
-        None,
-        rng,
-        |x, y| {
-            let cx = x as f64 + 0.5;
-            let cy = y as f64 + 0.5;
-            let is_int = skel.interior[y as usize][x as usize];
-            let corr = corridor[y as usize][x as usize];
-            let d_anc = (cx - tornado_anchor.0).hypot(cy - tornado_anchor.1);
-            let core_fire: f64 = core_positions
-                .iter()
-                .filter(|&&(bx, by)| (bx - cx).hypot(by - cy) <= 8.5)
-                .count() as f64;
-            let h = hint.map_or(0.0, |h| h.ground(x, y) * 3.0 + h.air(x, y) * 3.0);
-            (if is_int { 18.0 } else { -20.0 }) + corr * 2.2 + core_fire * 2.5 - d_anc * 1.1 + h
-        },
-    )
-    .unwrap_or((22.0, 22.0));
-
+    // Place Giga Bomb (2x2) FIRST on the ambush anchor so Tornado (1x1) can hug it tightly (2.0..=3.6t)!
     let giga_pos = place_best_trap(
         &mut trap_occ,
         &mut traps,
@@ -547,19 +570,52 @@ pub fn place_th17_teslas_and_traps(
             let cy = y as f64 + 1.0;
             let is_int = skel.interior[y as usize][x as usize];
             let corr = corridor[y as usize][x as usize];
-            let d_tor = (cx - tornado_pos.0).hypot(cy - tornado_pos.1);
-            // Ideal Giga-Tornado synergy: 2.5..=5.5 tiles apart (or opposite core wing if separated)
-            let syn = if (2.5..=5.5).contains(&d_tor) {
-                18.0
+            let d_anc = (cx - tornado_anchor.0).hypot(cy - tornado_anchor.1);
+            let d_farm = (cx - farm_center.0).hypot(cy - farm_center.1);
+            // Reward splitting Giga Bomb away from the 3-Tesla Farm (>= 7t away) so both halves are trapped!
+            let split_bonus = if d_farm >= 7.0 {
+                10.0
             } else {
-                -1.8 * (d_tor - 4.0).abs()
+                -2.0 * (7.0 - d_farm)
             };
             let core_fire: f64 = core_positions
                 .iter()
                 .filter(|&&(bx, by)| (bx - cx).hypot(by - cy) <= 7.5)
                 .count() as f64;
             let h = hint.map_or(0.0, |h| h.ground(x, y) * 4.0 + h.air(x, y) * 2.5);
-            (if is_int { 20.0 } else { -25.0 }) + corr * 2.8 + syn + core_fire * 2.0 + h
+            (if is_int { 22.0 } else { -30.0 }) + corr * 2.8 + core_fire * 2.2 + split_bonus
+                - d_anc * 1.4
+                + h
+        },
+    )
+    .unwrap_or((22.0, 22.0));
+
+    let _tornado_pos = place_best_trap(
+        &mut trap_occ,
+        &mut traps,
+        &mut trap_id,
+        "tornado",
+        1,
+        None,
+        rng,
+        |x, y| {
+            let cx = x as f64 + 0.5;
+            let cy = y as f64 + 0.5;
+            let is_int = skel.interior[y as usize][x as usize];
+            let corr = corridor[y as usize][x as usize];
+            let d_giga = (cx - giga_pos.0).hypot(cy - giga_pos.1);
+            // Tight vortex synergy: 1.8..=3.6 tiles from Giga Bomb so Tornado pulls units INTO the blast!
+            let syn = if (1.8..=3.6).contains(&d_giga) {
+                26.0 - (d_giga - 2.6).abs() * 4.0
+            } else {
+                -4.0 * (d_giga - 2.6).abs()
+            };
+            let core_fire: f64 = core_positions
+                .iter()
+                .filter(|&&(bx, by)| (bx - cx).hypot(by - cy) <= 8.5)
+                .count() as f64;
+            let h = hint.map_or(0.0, |h| h.ground(x, y) * 3.0 + h.air(x, y) * 3.0);
+            (if is_int { 18.0 } else { -25.0 }) + corr * 2.0 + syn + core_fire * 2.0 + h
         },
     )
     .unwrap_or((22.0, 22.0));
@@ -695,6 +751,8 @@ pub fn place_th17_teslas_and_traps(
                 let cy = y as f64 + 0.5;
                 let is_ext = !skel.interior[y as usize][x as usize];
                 let wd = pack.wall_dist[y as usize][x as usize];
+                let edge = x.min(y).min(VILLAGE - 1 - x).min(VILLAGE - 1 - y);
+                let rim_pen = if edge < 2 { -80.0 } else { 0.0 };
                 // Exact anti-SWB sweet spot: wall_dist == 2 outside key compartments!
                 let wb_spot = match wd {
                     2 => 26.0,
@@ -715,6 +773,7 @@ pub fn place_th17_teslas_and_traps(
                     + guards_core
                     + d_min_sb.min(12.0) * 0.9
                     + clump_pen
+                    + rim_pen
             },
         );
         if let Some(p) = placed {
@@ -782,13 +841,16 @@ pub fn place_th17_teslas_and_traps(
 
     // -------------------------------------------------------------------------
     // 7. SEEKING AIR MINES x9 (1x1):
-    //    4 guarding outer Healer walk / Blimp approaches (`wall_dist 1..=3` or outer rooms),
-    //    5 guarding inner Dragon / Blimp / Dragon Duke core paths.
+    //    NEVER placed on the outer 4-tile map rim (`edge < 4`) where a single Coco Loon
+    //    or Minion pops them for free!
+    //    - 3 guarding outer-compartment Healer walk / Blimp entry walls (inside outer rooms
+    //      or tucked 1-2t outside walls well off the map border)
+    //    - 6 guarding interior Dragon / Dragon Rider / Blimp / AD approach corridors!
     //    HARD CAP: max 2-3 within r <= 4.5t!
     // -------------------------------------------------------------------------
     let mut sam_pts: Vec<(f64, f64)> = Vec::with_capacity(9);
     for i in 0..9 {
-        let is_outer_healer_sam = i < 4;
+        let is_outer_healer_sam = i < 3;
         let placed = place_best_trap(
             &mut trap_occ,
             &mut traps,
@@ -802,6 +864,15 @@ pub fn place_th17_teslas_and_traps(
                 let cy = y as f64 + 0.5;
                 let is_int = skel.interior[y as usize][x as usize];
                 let wd = pack.wall_dist[y as usize][x as usize];
+                let edge = x.min(y).min(VILLAGE - 1 - x).min(VILLAGE - 1 - y);
+                // Hard ban on Coco-Loon border grass SAMs (`edge < 4`)!
+                let rim_pen = if edge < 4 {
+                    -160.0
+                } else if edge < 6 && !is_int {
+                    -30.0
+                } else {
+                    0.0
+                };
                 let near_sam = count_within(&sam_pts, cx, cy, 4.6);
                 let d_min_sam = min_dist_pts(&sam_pts, cx, cy);
                 let clump_pen = if near_sam >= 2 {
@@ -811,23 +882,36 @@ pub fn place_th17_teslas_and_traps(
                 } else {
                     0.0
                 };
+                let core_d = min_dist_pts(&core_positions, cx, cy);
+                let ad_d = min_dist_pts(&ad_positions, cx, cy);
                 let zone_s = if is_outer_healer_sam {
-                    // Outer walk / Blimp entry interceptor
-                    if !is_int && (1..=4).contains(&wd) {
+                    // Tucked inside outer compartments or 1-2t outside walls near AD/core lanes
+                    let pos_s = if is_int && wd <= 3 {
                         18.0
-                    } else if is_int && wd <= 2 {
-                        12.0
+                    } else if !is_int && (1..=2).contains(&wd) && core_d <= 12.0 {
+                        15.0
                     } else {
-                        -8.0
-                    }
+                        -12.0
+                    };
+                    let ad_guard = if (2.5..=5.5).contains(&ad_d) {
+                        7.0
+                    } else {
+                        0.0
+                    };
+                    pos_s + ad_guard
                 } else {
-                    // Inner Dragon / Blimp / core killer
-                    let core_d = min_dist_pts(&core_positions, cx, cy);
-                    (if is_int { 16.0 } else { -10.0 })
-                        + if core_d <= 6.5 { 10.0 } else { -core_d * 0.6 }
+                    // Inner Dragon / Blimp / core killer along high-value air lanes
+                    let ad_lane = if (2.5..=6.0).contains(&ad_d) {
+                        5.0
+                    } else {
+                        0.0
+                    };
+                    (if is_int { 18.0 } else { -22.0 })
+                        + if core_d <= 7.0 { 11.0 } else { -core_d * 0.7 }
+                        + ad_lane
                 };
                 let h = hint.map_or(0.0, |h| h.air(x, y) * 3.5);
-                zone_s + d_min_sam.min(13.0) * 1.1 + clump_pen + h
+                zone_s + d_min_sam.min(11.0) * 1.0 + clump_pen + rim_pen + h
             },
         );
         if let Some(p) = placed {

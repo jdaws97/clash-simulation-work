@@ -523,7 +523,7 @@ impl BaseGenome {
         } else {
             CraftingChoice::None
         };
-        Self {
+        let mut g = Self {
             style,
             rotation: rng.next_usize(4) as u8,
             mirror_x: rng.chance(0.5),
@@ -555,6 +555,21 @@ impl BaseGenome {
             trap_seed: rng.next_u64(),
             include_crafting,
             allow_eq_tower,
+        };
+        g.enforce_eq_anti_air_balance();
+        g
+    }
+
+    /// Prevent the classic 24h-scout CWL air-swap trap: whenever a base uses a ground-only
+    /// Earthquake Spell Tower, always keep at least 1 Single Inferno and Defending Archer Queen!
+    pub fn enforce_eq_anti_air_balance(&mut self) {
+        if self.spell_towers.uses_eq() {
+            if self.inferno_singles == 0 {
+                self.inferno_singles = 1;
+            }
+            if self.heroes == HeroQuartet::BkMpRcDd {
+                self.heroes = HeroQuartet::AqMpRcDd;
+            }
         }
     }
 }

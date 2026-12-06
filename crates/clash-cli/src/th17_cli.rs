@@ -27,7 +27,7 @@ use clash_layout::tactical::TacticalMap;
 
 use crate::base_dossier::{
     self, ArchetypeDefenseRow, AttackerThBreakdownRow, BaseDossier, DefenseKpis, EmbeddedReplay,
-    EvidenceTier, TacticalOverlays,
+    EvidenceTier, GradeCheck, ProGradeCard, TacticalOverlays,
 };
 use crate::default_catalog_path;
 
@@ -648,6 +648,221 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn build_v3_pro_grade(audit: &ProHygieneReport, ev: &WarCwlEval) -> ProGradeCard {
+    let wall_ok = audit.wall_count == 325
+        && audit.hole_tiles == 0
+        && audit.wall_2x2_blobs == 0
+        && audit.wall_1tile_alleys == 0
+        && audit.wall_interior_stubs == 0;
+    let wall_status = if wall_ok { "pass" } else { "fail" };
+    let c1 = GradeCheck {
+        name: "Legality & Wall Hygiene".to_owned(),
+        status: wall_status.to_owned(),
+        measured: format!(
+            "{}w / {}h / {}b / {}a",
+            audit.wall_count, audit.hole_tiles, audit.wall_2x2_blobs, audit.wall_1tile_alleys
+        ),
+        target: "325w / 0h / 0b / 0a".to_owned(),
+        detail: format!(
+            "{}/325 walls, {} spawn holes, {} 2x2 blobs, {} 1-tile alleys, {} stubs.",
+            audit.wall_count,
+            audit.hole_tiles,
+            audit.wall_2x2_blobs,
+            audit.wall_1tile_alleys,
+            audit.wall_interior_stubs
+        ),
+    };
+
+    let aq_status = if audit.queen_snipeable_core_defs <= 2 {
+        "pass"
+    } else if audit.queen_snipeable_core_defs <= 4 {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c2 = GradeCheck {
+        name: "Queen 5-Tile Standoff".to_owned(),
+        status: aq_status.to_owned(),
+        measured: format!(
+            "{}/{} core",
+            audit.queen_snipeable_core_defs, audit.total_core_defs
+        ),
+        target: "≤2 AQ-snipe core".to_owned(),
+        detail: format!(
+            "{} of {} core defenses reachable by an exterior Archer Queen.",
+            audit.queen_snipeable_core_defs, audit.total_core_defs
+        ),
+    };
+
+    let fb_status = if audit.max_fireball_0invis_value <= 9.5 {
+        "pass"
+    } else if audit.max_fireball_0invis_value <= 11.5 {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c3 = GradeCheck {
+        name: "0-Invis Fireball Denial".to_owned(),
+        status: fb_status.to_owned(),
+        measured: format!("{:.1}v", audit.max_fireball_0invis_value),
+        target: "≤9.5v (max 11.5v)".to_owned(),
+        detail: format!(
+            "Worst 0-invis Warden Fireball extracts {:.1} value.",
+            audit.max_fireball_0invis_value
+        ),
+    };
+
+    let cc_ga_status =
+        if !audit.cc_lureable && audit.cc_deploy_dist >= 13.5 && audit.max_arrow_ad_hits < 3 {
+            if audit.max_arrow_air_hits <= 3 {
+                "pass"
+            } else {
+                "warn"
+            }
+        } else if !audit.cc_lureable && audit.max_arrow_ad_hits < 3 {
+            "warn"
+        } else {
+            "fail"
+        };
+    let c4 = GradeCheck {
+        name: "CC Unlureable & Giant Arrow".to_owned(),
+        status: cc_ga_status.to_owned(),
+        measured: format!(
+            "{:.1}t · {} AD / {} air",
+            audit.cc_deploy_dist, audit.max_arrow_ad_hits, audit.max_arrow_air_hits
+        ),
+        target: "≥13.5t & <3 AD".to_owned(),
+        detail: format!(
+            "CC deploy distance {:.1}t ({}); worst Giant Arrow hits {} AD ({} air/key).",
+            audit.cc_deploy_dist,
+            if audit.cc_lureable {
+                "lureable"
+            } else {
+                "safe"
+            },
+            audit.max_arrow_ad_hits,
+            audit.max_arrow_air_hits
+        ),
+    };
+
+    let traps_clean = audit.max_gb_cluster_r4 <= 2
+        && audit.max_spring_cluster_r4 <= 2
+        && audit.max_ab_cluster_r4 <= 3
+        && audit.max_sam_cluster_r4 <= 3
+        && audit.airbombs_near_ad == 0;
+    let trap_status = if traps_clean && ev.deception_stars_saved >= 0.25 {
+        "pass"
+    } else if traps_clean {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c5 = GradeCheck {
+        name: "Trap Spread & Ambush".to_owned(),
+        status: trap_status.to_owned(),
+        measured: format!(
+            "{}/{}/{}/{} · {:+.2}★",
+            audit.max_gb_cluster_r4,
+            audit.max_spring_cluster_r4,
+            audit.max_ab_cluster_r4,
+            audit.max_sam_cluster_r4,
+            ev.deception_stars_saved
+        ),
+        target: "≤2/2/3/3 & ≥+0.25★".to_owned(),
+        detail: format!(
+            "Max r≤4 trap clusters GB={} Sp={} AB={} SAM={}, AB near AD={}; hidden traps save {:+.2}★ ({:+.0}% 3★ prevented).",
+            audit.max_gb_cluster_r4,
+            audit.max_spring_cluster_r4,
+            audit.max_ab_cluster_r4,
+            audit.max_sam_cluster_r4,
+            audit.airbombs_near_ad,
+            ev.deception_stars_saved,
+            ev.deception_3star_prevented * 100.0
+        ),
+    };
+
+    let tank_status = if audit.interior_storages >= 3
+        && audit.interior_builder_huts >= 5
+        && audit.max_flame_flinger_value <= 8.5
+    {
+        "pass"
+    } else if audit.interior_storages >= 2 && audit.max_flame_flinger_value <= 11.0 {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c6 = GradeCheck {
+        name: "Interior Tanking & FF Denial".to_owned(),
+        status: tank_status.to_owned(),
+        measured: format!(
+            "{} stor · {} BH · {:.1} FF",
+            audit.interior_storages, audit.interior_builder_huts, audit.max_flame_flinger_value
+        ),
+        target: "≥3 stor · 5 BH · ≤8.5 FF".to_owned(),
+        detail: format!(
+            "{} interior tanking storages, {}/5 interior core-repairing Builder Huts, worst Flame Flinger value {:.1}.",
+            audit.interior_storages, audit.interior_builder_huts, audit.max_flame_flinger_value
+        ),
+    };
+
+    let war_status = if ev.th17_mean_3star <= 0.35 {
+        "pass"
+    } else if ev.th17_mean_3star <= 0.50 {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c7 = GradeCheck {
+        name: "TH17 War Defense".to_owned(),
+        status: war_status.to_owned(),
+        measured: format!(
+            "{:.0}% 3★ · {:.2}★",
+            ev.th17_mean_3star * 100.0,
+            ev.th17_avg_stars
+        ),
+        target: "≤35% 3★ allowed".to_owned(),
+        detail: format!(
+            "TH17 War mean 3★ {:.1}% ({:.2}★, {:.1}% destr, {:.0}% timefails).",
+            ev.th17_mean_3star * 100.0,
+            ev.th17_avg_stars,
+            ev.th17_avg_destruction,
+            ev.th17_timefail_rate * 100.0
+        ),
+    };
+
+    let dip_status = if ev.dip_mean_3star <= 0.55 {
+        "pass"
+    } else if ev.dip_mean_3star <= 0.75 {
+        "warn"
+    } else {
+        "fail"
+    };
+    let c8 = GradeCheck {
+        name: "TH18/19 CWL Dip Defense".to_owned(),
+        status: dip_status.to_owned(),
+        measured: format!(
+            "{:.0}% 3★ · {:.2}★",
+            ev.dip_mean_3star * 100.0,
+            ev.dip_avg_stars
+        ),
+        target: "≤55% dip 3★".to_owned(),
+        detail: format!(
+            "TH18/19 CWL Dip mean 3★ {:.1}% ({:.2}★, {:.1}% destr, {:.0}% TH survival).",
+            ev.dip_mean_3star * 100.0,
+            ev.dip_avg_stars,
+            ev.dip_avg_destruction,
+            ev.dip_th_surv * 100.0
+        ),
+    };
+
+    let checks = vec![c1, c2, c3, c4, c5, c6, c7, c8];
+    let overall_grade = ProGradeCard::letter_grade(&checks);
+    ProGradeCard {
+        overall_grade,
+        checks,
+    }
+}
+
 fn export_interactive_dossier(
     layout: &Layout,
     catalog: Arc<Catalog>,
@@ -658,7 +873,9 @@ fn export_interactive_dossier(
     let layout_json = layout.to_json();
     let tmap = TacticalMap::analyze(layout, &catalog)?;
     let overlay_json = tmap.to_overlay_json();
-    let overlays = TacticalOverlays::from_overlay_json(&overlay_json);
+    let mut overlays = TacticalOverlays::from_overlay_json(&overlay_json);
+    let audit = audit_layout(layout, &catalog);
+    overlays.pro_grade = Some(build_v3_pro_grade(&audit, ev));
 
     let mut replay_indices: Vec<(usize, &str)> = Vec::new();
     if let Some((idx, _)) = ev

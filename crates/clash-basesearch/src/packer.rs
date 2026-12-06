@@ -350,6 +350,7 @@ fn place_in_rooms<F>(
 where
     F: FnMut(&PackGrid, &WallSkeleton, usize, i32, i32) -> f64,
 {
+    let is_key_def = is_core || key == "ad";
     let mut best: Option<(f64, i32, i32)> = None;
     for &rid in rooms {
         let Some(room) = skel.rooms.iter().find(|r| r.id == rid) else {
@@ -360,7 +361,9 @@ where
                 if !pack.fits_inside_room(skel, rid, x, y, size) {
                     continue;
                 }
-                let s = score_fn(pack, skel, rid, x, y) + rng.next_f64() * 0.15;
+                let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
+                let rim_pen = if is_key_def && edge < 3 { -250.0 } else { 0.0 };
+                let s = score_fn(pack, skel, rid, x, y) + rim_pen + rng.next_f64() * 0.15;
                 if best.is_none_or(|(bs, _, _)| s > bs) {
                     best = Some((s, x, y));
                 }
@@ -387,13 +390,16 @@ fn place_interior_fallback<F>(
 where
     F: FnMut(&PackGrid, &WallSkeleton, i32, i32) -> f64,
 {
+    let is_key_def = is_core || key == "ad";
     let mut best: Option<(f64, i32, i32)> = None;
     for y in 2..(VILLAGE - size - 1) {
         for x in 2..(VILLAGE - size - 1) {
             if !pack.fits_interior_any(skel, x, y, size) {
                 continue;
             }
-            let s = score_fn(pack, skel, x, y) + rng.next_f64() * 0.15;
+            let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
+            let rim_pen = if is_key_def && edge < 3 { -250.0 } else { 0.0 };
+            let s = score_fn(pack, skel, x, y) + rim_pen + rng.next_f64() * 0.15;
             if best.is_none_or(|(bs, _, _)| s > bs) {
                 best = Some((s, x, y));
             }
