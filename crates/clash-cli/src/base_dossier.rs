@@ -932,7 +932,7 @@ impl ProGradeCard {
 fn building_footprint(key: &str) -> i32 {
     match key {
         "th" | "camp" | "herohall" | "workshop" | "eagle" => 4,
-        "inferno" | "st" | "sweeper" | "tesla" | "bh" | "bob" | "banner" | "ds" | "helper" => 2,
+        "inferno" | "st" | "sweeper" | "tesla" | "bh" | "bob" | "banner" => 2,
         _ => 3,
     }
 }
