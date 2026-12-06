@@ -114,7 +114,7 @@ impl RedTeamConfig {
             eval_seeds: 2,
             include_dips: true,
             max_th17_armies: 8,
-            max_dip_armies: 4,
+            max_dip_armies: 5,
             measure_deception: false,
             seed,
             threads: threads.max(1),
@@ -126,10 +126,10 @@ impl RedTeamConfig {
             tactical_k: 6,
             surgical_variants: 3,
             scout_samples: 3,
-            eval_seeds: 3,
+            eval_seeds: 9,
             include_dips: true,
             max_th17_armies: 8,
-            max_dip_armies: 4,
+            max_dip_armies: 5,
             measure_deception: true,
             seed,
             threads: threads.max(1),
@@ -172,6 +172,12 @@ pub struct WarCwlEval {
     pub deception_3star_prevented: f64,
     /// Composite TH17 War + TH18/19 CWL Dip Minimax Score (higher = stronger base!)
     pub composite_score: f64,
+    /// Number of real-base evaluation seeds run per army (`total_battles = per_army.len() * eval_seeds`)
+    pub eval_seeds: usize,
+    /// Approximate 95% confidence interval half-width on TH17 War mean 3-star rate
+    pub th17_3star_ci95: f64,
+    /// Approximate 95% confidence interval half-width on TH18/19 Dip mean 3-star rate
+    pub dip_3star_ci95: f64,
     pub per_army: Vec<ArmyEvalRow>,
     /// 4x (44*44) normalized spatial heatmaps: `[ground, air, 3star_failure, tome_expiry]`
     pub ground_heat: Vec<f32>,
@@ -189,8 +195,9 @@ impl WarCwlEval {
     }
 }
 
-/// Build the canonical TH17 War + TH18/19 CWL Dip Red-Team army roster (diverse across
-/// all top archetypes — zero duplicate clones!).
+/// Build the canonical late-2026 TH17 War + TH18/19 CWL Dip Red-Team army roster:
+/// focused squarely on the actual dominant meta — **Throwers, Dragons, and Super Bowlers**
+/// (with 1 TH17 Root Rider check and zero Root Rider / E-Drag / LaLo dip bloat).
 pub fn build_redteam_roster(
     max_th17: usize,
     max_dip: usize,
@@ -198,15 +205,24 @@ pub fn build_redteam_roster(
 ) -> Vec<RedTeamArmy> {
     let mut roster = Vec::new();
 
-    // Pick diverse top TH17 War builds (1 per distinct archetype first, then top secondary builds)
+    // Priority TH17 War meta: Throwers (3), Super Bowlers (1), Dragons/Hydra (3), Root Riders (1)
+    let th17_priority = [
+        "thrower-ruin-smash-17-1",
+        "fireball-thrower-17-1",
+        "super-bowler-torch-17-1",
+        "thrower-smash-17-1",
+        "totem-sky-wagon-dragons-17-1",
+        "rc-charge-dragons-17-1",
+        "clone-blimp-hydra-17-1",
+        "rc-charge-root-rider-17-1",
+    ];
     let th17_weighted = meta_v2::weighted_builds(17, MetaPoolMode::War);
     let mut picked_th17: Vec<&'static MetaBuildSpec> = Vec::new();
-    let mut seen_arch = std::collections::BTreeSet::new();
-    for (spec, _) in &th17_weighted {
+    for want_id in th17_priority {
         if picked_th17.len() >= max_th17 {
             break;
         }
-        if seen_arch.insert(spec.archetype) {
+        if let Some((spec, _)) = th17_weighted.iter().find(|(s, _)| s.id() == want_id) {
             picked_th17.push(*spec);
         }
     }
@@ -229,14 +245,29 @@ pub fn build_redteam_roster(
     }
 
     if include_dips && max_dip > 0 {
+        // Real TH18/19 CWL Dip meta: Throwers (2), Super Bowlers (1), Dragons (2)
+        let dip_priority = [
+            "thrower-ruin-smash-18-1",
+            "fireball-thrower-18-1",
+            "super-bowler-torch-18-1",
+            "totem-sky-wagon-dragons-18-1",
+            "rc-charge-dragons-18-1",
+        ];
         let th18_weighted = meta_v2::weighted_builds(18, MetaPoolMode::War);
         let mut picked_dip: Vec<&'static MetaBuildSpec> = Vec::new();
-        let mut seen_dip_arch = std::collections::BTreeSet::new();
+        for want_id in dip_priority {
+            if picked_dip.len() >= max_dip {
+                break;
+            }
+            if let Some((spec, _)) = th18_weighted.iter().find(|(s, _)| s.id() == want_id) {
+                picked_dip.push(*spec);
+            }
+        }
         for (spec, _) in &th18_weighted {
             if picked_dip.len() >= max_dip {
                 break;
             }
-            if seen_dip_arch.insert(spec.archetype) {
+            if !picked_dip.iter().any(|p| p.id() == spec.id()) {
                 picked_dip.push(*spec);
             }
         }
@@ -609,7 +640,8 @@ pub fn evaluate_th17_war_cwl(
                         nt17_ref
                     };
                     if let Some(nt) = nt_compiled {
-                        for ei in 0..n_eval {
+                        let n_dec = n_eval.min(3);
+                        for ei in 0..n_dec {
                             let eseed = cfg
                                 .seed
                                 .wrapping_add(90_001 + ai as u64 * 977 + ei as u64 * 53);
@@ -622,8 +654,8 @@ pub fn evaluate_th17_war_cwl(
                                 }
                             }
                         }
-                        notrap_stars /= n_eval as f64;
-                        notrap_p3 /= n_eval as f64;
+                        notrap_stars /= n_dec as f64;
+                        notrap_p3 /= n_dec as f64;
                     }
                 }
 
@@ -754,6 +786,12 @@ pub fn evaluate_th17_war_cwl(
         + 15.0 * deception_stars_saved
         - 0.15 * (0.65 * th17_avg_destruction + 0.35 * dip_avg_destruction);
 
+    let eval_seeds = cfg.eval_seeds.max(1);
+    let th17_total_b = (th17_rows.len().max(1) * eval_seeds) as f64;
+    let dip_total_b = (dip_rows.len().max(1) * eval_seeds) as f64;
+    let th17_3star_ci95 = 1.96 * (th17_mean_3star * (1.0 - th17_mean_3star) / th17_total_b).sqrt();
+    let dip_3star_ci95 = 1.96 * (dip_mean_3star * (1.0 - dip_mean_3star) / dip_total_b).sqrt();
+
     let norm_grid = |acc: Vec<f64>| -> Vec<f32> {
         let max_v = acc.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
         acc.into_iter().map(|v| (v / max_v) as f32).collect()
@@ -776,6 +814,9 @@ pub fn evaluate_th17_war_cwl(
         deception_stars_saved,
         deception_3star_prevented,
         composite_score,
+        eval_seeds,
+        th17_3star_ci95,
+        dip_3star_ci95,
         per_army,
         ground_heat: norm_grid(ground_acc),
         air_heat: norm_grid(air_acc),

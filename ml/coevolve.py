@@ -459,8 +459,10 @@ def main() -> None:
             for j, ci in enumerate(chosen_idx)
         ]
 
-        # 7. Exact Rust 24h-Scout Red-Team evaluation (with rotating wave seed to prevent CRN overfit!)
-        wave_seed = args.seed + rnd * 7919
+        # 7. Exact Rust 24h-Scout Red-Team evaluation using Common Random Numbers (CRN)
+        #    so every round's labels are apples-to-apples for the RTX 4090 Critic!
+        #    (Final champions are independently verified on held-out 9-seed confirmation.)
+        wave_seed = args.seed + 100
         m_scores, m_heats = eval_batch(
             m_cands, m_x, m_s, chosen_idx, f"r{rnd}", wave_seed, hints_rows=hints_rows
         )
@@ -509,54 +511,80 @@ def main() -> None:
     torch.save([m.state_dict() for m in critic.models], out_dir / "critic_ensemble.pt")
 
     # -------------------------------------------------------------------------
-    # HELD-OUT MULTI-SEED CONFIRMATION (Top Champion Per Architectural Style!)
+    # HELD-OUT 9-SEED CONFIRMATION (Top 2 Candidates Per Style -> Crown True Held-Out Winner!)
     # -------------------------------------------------------------------------
-    print("\n=== Held-Out Multi-Seed Confirmation (War + TH18/19 CWL Dips + Deception Audit) ===")
-    style_champions: list[dict] = []
-    seen_st: set[str] = set()
+    print("\n=== Held-Out 9-Seed Confirmation (117 Battles/Base + 95% CI + Deception Audit) ===")
+    by_style_top2: dict[str, list[dict]] = {}
     for row in sorted(archive_rows, key=lambda r: -float(r["eval"]["composite_score"])):
         st = row["style"]
-        if st not in seen_st:
-            style_champions.append(row)
-            seen_st.add(st)
-    confirm_pool = style_champions[: args.confirm_top]
+        bucket = by_style_top2.setdefault(st, [])
+        if len(bucket) < 2:
+            bucket.append(row)
+    styles_ordered = sorted(
+        by_style_top2.keys(),
+        key=lambda st: -float(by_style_top2[st][0]["eval"]["composite_score"]),
+    )[: args.confirm_top]
 
     confirmed_results: list[dict] = []
-    for ci, cand in enumerate(confirm_pool):
-        st = cand["style"]
+    for si, st in enumerate(styles_ordered):
+        best_for_style = None
+        for rank_i, cand in enumerate(by_style_top2[st]):
+            tmp_lay = work_dir / f"confirm_{st}_{rank_i}.json"
+            tmp_rep = work_dir / f"confirm_{st}_{rank_i}_rep.json"
+            tmp_lay.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
+            eval_cmd = [
+                str(clash_bin),
+                "th17",
+                "eval",
+                str(tmp_lay),
+                "--confirm",
+                "--seed",
+                str(args.seed + 999_983 + si * 131),
+                "--threads",
+                str(args.threads),
+                "--out",
+                str(tmp_rep),
+            ]
+            if args.th19_dips:
+                eval_cmd.append("--th19-dips")
+            print(f"\n--- Confirming {st} candidate #{rank_i+1} ({cand['id']}, fast={cand['eval']['composite_score']:.1f}) ---")
+            print(run_cmd(eval_cmd))
+            rep = json.loads(tmp_rep.read_text(encoding="utf-8"))
+            if best_for_style is None or float(rep["composite_score"]) > float(best_for_style[1]["composite_score"]):
+                best_for_style = (cand, rep)
+
+        assert best_for_style is not None
+        win_cand, win_rep = best_for_style
         lay_out = out_dir / f"winner_{st}.json"
         rep_out = out_dir / f"report_{st}.json"
         dos_out = out_dir / f"dossier_{st}.html"
-        lay_out.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
-
-        eval_cmd = [
+        lay_out.write_text(json.dumps(win_cand["layout"], indent=2), encoding="utf-8")
+        rep_out.write_text(json.dumps(win_rep, indent=2), encoding="utf-8")
+        # Render interactive HTML5 dossier + replays for the true 9-seed held-out winner!
+        dos_cmd = [
             str(clash_bin),
             "th17",
-            "eval",
+            "dossier",
             str(lay_out),
-            "--confirm",
             "--seed",
-            str(args.seed + 999_983 + ci * 131),
+            str(args.seed + 999_983 + si * 131),
             "--threads",
             str(args.threads),
             "--out",
-            str(rep_out),
-            "--dossier",
             str(dos_out),
         ]
         if args.th19_dips:
-            eval_cmd.append("--th19-dips")
-        print(f"\n--- Confirming Style Champion #{ci+1}: {st} ({cand['id']}) ---")
-        print(run_cmd(eval_cmd))
-        rep = json.loads(rep_out.read_text(encoding="utf-8"))
+            dos_cmd.append("--th19-dips")
+        run_cmd(dos_cmd)
+        print(f"  => Crowned {st} Champion: {win_cand['id']} | 9-seed held-out score={win_rep['composite_score']:.1f} -> {dos_out}")
         confirmed_results.append(
             {
                 "style": st,
-                "id": cand["id"],
+                "id": win_cand["id"],
                 "layout_file": str(lay_out),
                 "dossier_file": str(dos_out),
-                "audit": cand["audit"],
-                "confirmed": rep,
+                "audit": win_cand["audit"],
+                "confirmed": win_rep,
             }
         )
 
