@@ -144,8 +144,31 @@
   .grade-pill.fail .grade-val { color: #fca5a5; }
   .mech-card {
     background: linear-gradient(100deg, #0d1b33 0%, #131c31 58%, #181432 100%);
-    border: 1px solid #35507c; border-radius: 10px; padding: 11px 13px;
+    border: 1px solid #35507c; border-radius: 10px; padding: 9px 13px;
     display: flex; flex-direction: column; gap: 10px;
+  }
+  .mech-card > summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; flex-wrap: wrap; user-select: none;
+  }
+  .mech-card > summary::-webkit-details-marker { display: none; }
+  .mech-body { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(53,80,124,0.55); }
+  .ov-group {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+  }
+  .ov-lbl {
+    font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); min-width: 78px;
+  }
+  .surv-legend {
+    display: none; align-items: center; gap: 6px; font-size: 10px;
+    background: #0a1222; border: 1px solid #263659; border-radius: 6px; padding: 2px 7px;
+  }
+  .surv-legend.show { display: inline-flex; }
+  .replay-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin-bottom: 9px; padding: 7px 9px; border-radius: 8px;
+    background: rgba(14,34,64,0.55); border: 1px solid #2b4570;
   }
   .mech-invariants { display: flex; flex-wrap: wrap; gap: 6px; }
   .telem-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; }
@@ -288,6 +311,7 @@
     </div>
     <div class="row">
       <div id="baseTabs" class="row"></div>
+      <button class="btn sm good" id="watchReplaysTopBtn" style="display:none">&#9654; Watch Replays</button>
       <div class="row" id="modeSwitch">
         <button class="btn sm active" data-view="main">Inspector &amp; Builder</button>
         <button class="btn sm" data-view="compare" id="compareTabBtn" style="display:none">Base A vs Base B</button>
@@ -323,14 +347,16 @@
     <div id="proGradeChecks" class="grade-checks"></div>
   </div>
 
-  <div id="mechanismAuditCard" class="mech-card" style="display:none">
-    <div class="row between">
+  <details id="mechanismAuditCard" class="mech-card" style="display:none">
+    <summary>
       <div class="row">
-        <strong style="font-size:13px;color:#fff;letter-spacing:.02em">Mechanism Audit &amp; Spell-Forcing Telemetry</strong>
+        <strong style="font-size:12px;color:#fff;letter-spacing:.02em">&#9656; Mechanism Audit &amp; Spell-Forcing Telemetry</strong>
         <span id="mechArchBadge" class="pill purple" style="display:none">—</span>
+        <span class="muted" style="font-size:11px">(click to expand)</span>
       </div>
       <span id="mechStatusPill" class="pill info">—</span>
-    </div>
+    </summary>
+    <div class="mech-body">
     <div id="mechInvariants" class="mech-invariants"></div>
     <div id="mechTelemetryWrap" style="display:none">
       <div id="mechTelemetryGrid" class="telem-grid"></div>
@@ -357,7 +383,8 @@
       </div>
       <ol id="mechCounterBreakerList" class="cb-log-list"></ol>
     </div>
-  </div>
+    </div>
+  </details>
 
   <div id="panelMain" class="view-panel active">
     <div class="workspace">
@@ -376,29 +403,35 @@
           </div>
         </div>
 
-        <div class="row" style="padding-top:6px;border-top:1px solid var(--border);gap:5px">
-          <span class="muted" style="font-weight:700">Overlays:</span>
-          <label class="chk"><input id="ovSpellAuras" type="checkbox" checked> Spell Tower Auras</label>
-          <label class="chk"><input id="ovTraps" type="checkbox" checked> Trap Badges</label>
-          <label class="chk"><input id="ovTraj" type="checkbox"> Trajectory Heatmaps <span id="trajLiveTag" class="mono" style="color:#38bdf8;font-size:10px;display:none">LIVE</span></label>
-          <span id="trajChannelBar" class="traj-bar" title="Select live trajectory heatmap channel rendered under traps">
-            <button type="button" class="traj-btn active" data-traj="all">All</button>
-            <button type="button" class="traj-btn" data-traj="rc_charge"><span class="traj-dot" style="background:#38bdf8"></span>RC Charge</button>
-            <button type="button" class="traj-btn" data-traj="ground_core"><span class="traj-dot" style="background:#f59e0b"></span>Ground Core</button>
-            <button type="button" class="traj-btn" data-traj="blimp_air"><span class="traj-dot" style="background:#f43f5e"></span>Blimp/Air</button>
-            <button type="button" class="traj-btn" data-traj="healer"><span class="traj-dot" style="background:#22c55e"></span>Healer</button>
-            <button type="button" class="traj-btn" data-traj="post_tome"><span class="traj-dot" style="background:#c084fc"></span>Post-Tome</button>
-          </span>
-          <label class="chk"><input id="ovTraffic" type="checkbox"> Traffic Heatmap</label>
-          <label class="chk"><input id="ovSurvival" type="checkbox"> Building Survival</label>
-          <label class="chk"><input id="ovFireball" type="checkbox" checked> Fireball Value</label>
-          <label class="chk"><input id="ovArrow" type="checkbox"> Giant Arrow Rays</label>
-          <label class="chk"><input id="ovChains" type="checkbox"> 2-Tile Chains</label>
-          <label class="chk"><input id="ovCones" type="checkbox" checked> Sweeper/Firespitter Cones</label>
-          <label class="chk"><input id="ovCc" type="checkbox"> CC 12r + Deploy Mask</label>
-          <label class="chk"><input id="ovFlow" type="checkbox"> 16-Sector Flow</label>
-          <label class="chk"><input id="ovRulers" type="checkbox" checked> Build Rulers</label>
-          <label class="chk"><input id="ovWallLen" type="checkbox" checked> Wall Lengths</label>
+        <div style="display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid var(--border)">
+          <div class="ov-group">
+            <span class="ov-lbl">Sim Overlays</span>
+            <label class="chk"><input id="ovSpellAuras" type="checkbox" checked> Spell Auras</label>
+            <label class="chk"><input id="ovTraps" type="checkbox" checked> Traps</label>
+            <label class="chk"><input id="ovSurvival" type="checkbox"> Building Survival <span id="survLiveTag" class="mono" style="color:#4ade80;font-size:10px;display:none">LIVE</span></label>
+            <span id="survLegend" class="surv-legend"><span style="color:#4ade80">&#9632; &ge;65%</span><span style="color:#fbbf24">&#9632; 35–64%</span><span style="color:#f87171">&#9632; &lt;35%</span></span>
+            <label class="chk"><input id="ovTraffic" type="checkbox"> Traffic Heatmap</label>
+            <label class="chk"><input id="ovTraj" type="checkbox"> Trajectories <span id="trajLiveTag" class="mono" style="color:#38bdf8;font-size:10px;display:none">LIVE</span></label>
+            <span id="trajChannelBar" class="traj-bar" style="display:none" title="Select live trajectory heatmap channel rendered under traps">
+              <button type="button" class="traj-btn active" data-traj="all">All</button>
+              <button type="button" class="traj-btn" data-traj="rc_charge"><span class="traj-dot" style="background:#38bdf8"></span>RC</button>
+              <button type="button" class="traj-btn" data-traj="ground_core"><span class="traj-dot" style="background:#f59e0b"></span>Ground</button>
+              <button type="button" class="traj-btn" data-traj="blimp_air"><span class="traj-dot" style="background:#f43f5e"></span>Air</button>
+              <button type="button" class="traj-btn" data-traj="healer"><span class="traj-dot" style="background:#22c55e"></span>Healer</button>
+              <button type="button" class="traj-btn" data-traj="post_tome"><span class="traj-dot" style="background:#c084fc"></span>Post-Tome</button>
+            </span>
+          </div>
+          <div class="ov-group">
+            <span class="ov-lbl">Diagnostics</span>
+            <label class="chk"><input id="ovFireball" type="checkbox"> Fireball Value</label>
+            <label class="chk"><input id="ovCones" type="checkbox"> Sweeper/Spitter Cones</label>
+            <label class="chk"><input id="ovArrow" type="checkbox"> Giant Arrow</label>
+            <label class="chk"><input id="ovCc" type="checkbox"> CC 12r + Deploy</label>
+            <label class="chk"><input id="ovChains" type="checkbox"> 2-Tile Chains</label>
+            <label class="chk"><input id="ovFlow" type="checkbox"> 16-Sector Flow</label>
+            <label class="chk"><input id="ovRulers" type="checkbox" checked> Click Rulers</label>
+            <label class="chk"><input id="ovWallLen" type="checkbox"> Wall Lengths</label>
+          </div>
         </div>
 
         <div class="canvas-shell">
@@ -468,6 +501,7 @@
           <span class="muted">Lower 3&#9733; Allowed % = Stronger Defense</span>
         </h2>
         <div id="attackerThStrip" class="dip-strip" style="display:none"></div>
+        <div id="replayQuickBar" class="replay-bar" style="display:none"></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1296,7 +1330,7 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
     const select = (idx) => {
       const rep = replays[idx];
       if (!rep) return;
-      document.getElementById('modalTitle').textContent = `${rep.category}: ${rep.label}`;
+      document.getElementById('modalTitle').textContent = rep.label || rep.category;
       Array.from(tabs.children).forEach((el, i) => el.classList.toggle('active', i === idx));
       modalViewer.load(rep.trace, false);
     };
@@ -1304,7 +1338,11 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
       replays.forEach((rep, i) => {
         const b = document.createElement('button');
         b.className = 'btn sm';
-        b.textContent = `${rep.category}: ${rep.label}`;
+        const rt = rep.trace || {};
+        const shortName = String(rt.army_id || rep.label || `Replay ${i + 1}`).replace(/-1$/, '');
+        const score = rt.destruction !== undefined ? ` (${rt.stars ?? 0}\u2605 ${fmtDest(rt.destruction)})` : '';
+        b.textContent = `${shortName}${score}`;
+        b.title = rep.label || rep.category;
         b.addEventListener('click', () => select(i));
         tabs.appendChild(b);
       });
@@ -1609,11 +1647,45 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
       mechCard.style.display = 'none';
     }
 
-    // Live trajectory badge + auto-enable trajectory overlay when live heatmaps exist
+    // Live trajectory & survival badges (keep board clean by default until user toggles them ON!)
     const liveTraj = hasTrajData(d.overlays);
     document.getElementById('trajLiveTag').style.display = liveTraj ? 'inline' : 'none';
-    if (!trajUserToggled) {
-      document.getElementById('ovTraj').checked = liveTraj;
+    const hasSurv = d.overlays && d.overlays.building_survival && Object.keys(d.overlays.building_survival).length > 0;
+    const survTag = document.getElementById('survLiveTag');
+    if (survTag) survTag.style.display = hasSurv ? 'inline' : 'none';
+    const trajBar = document.getElementById('trajChannelBar');
+    if (trajBar) trajBar.style.display = document.getElementById('ovTraj').checked ? 'inline-flex' : 'none';
+    const survLeg = document.getElementById('survLegend');
+    if (survLeg) survLeg.classList.toggle('show', document.getElementById('ovSurvival').checked);
+
+    // Top & Scorecard quick replay launch bar
+    const allReplays = Array.isArray(d.replays) ? d.replays : [];
+    const topRepBtn = document.getElementById('watchReplaysTopBtn');
+    if (topRepBtn) {
+      topRepBtn.style.display = allReplays.length ? 'inline-flex' : 'none';
+      topRepBtn.textContent = `\u25b6 Watch Replays (${allReplays.length})`;
+      topRepBtn.onclick = () => openReplayModal(allReplays, 0);
+    }
+    const qBar = document.getElementById('replayQuickBar');
+    if (qBar) {
+      if (allReplays.length) {
+        qBar.style.display = 'flex';
+        qBar.innerHTML = `<strong style="font-size:11px;color:#bae6fd;margin-right:4px">&#9654; Simulated Attack Replays (${allReplays.length}):</strong>`;
+        allReplays.forEach((rep, ri) => {
+          const b = document.createElement('button');
+          b.className = 'btn sm';
+          const rt = rep.trace || {};
+          const score = rt.destruction !== undefined ? ` ${rt.stars ?? 0}\u2605 ${fmtDest(rt.destruction)}` : '';
+          const shortName = String(rt.army_id || rep.label || `Replay ${ri + 1}`).replace(/-\d+-1$/, '');
+          b.textContent = `\u25b6 ${shortName}${score}`;
+          b.title = rep.label || rep.category;
+          b.addEventListener('click', () => openReplayModal(allReplays, ri));
+          qBar.appendChild(b);
+        });
+      } else {
+        qBar.style.display = 'none';
+        qBar.innerHTML = '';
+      }
     }
 
     // Step bar
@@ -1683,17 +1755,18 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
         <td class="rep-cell"></td>
       `;
       const cell = tr.querySelector('.rep-cell');
-      const subset = (m.replay_indices || []).map((i) => (d.replays || [])[i]).filter(Boolean);
-      if (subset.length) {
-        subset.forEach((rep, si) => {
+      const idxList = (m.replay_indices || []).filter((i) => !!(d.replays || [])[i]);
+      if (idxList.length) {
+        idxList.forEach((globalIdx) => {
+          const rep = d.replays[globalIdx];
           const btn = document.createElement('button');
           btn.className = 'btn sm';
           btn.style.marginRight = '4px';
           const rt = rep.trace || {};
           const score = rt.destruction !== undefined ? ` (${rt.stars ?? 0}\u2605 ${fmtDest(rt.destruction)})` : '';
-          btn.textContent = `\u25b6 ${rep.category}${score}`;
+          btn.textContent = `\u25b6 Watch${score}`;
           btn.title = rep.label || rep.category;
-          btn.addEventListener('click', () => openReplayModal(subset, si));
+          btn.addEventListener('click', () => openReplayModal(d.replays, globalIdx));
           cell.appendChild(btn);
         });
       } else {
@@ -1739,11 +1812,18 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
   document.getElementById('viewIsoBtn').addEventListener('click', () => {
     iso = true; document.getElementById('viewIsoBtn').classList.add('active'); document.getElementById('viewFlatBtn').classList.remove('active'); drawBoard();
   });
-  ['ovSpellAuras','ovTraps','ovTraffic','ovSurvival','ovFireball','ovArrow','ovChains','ovCones','ovCc','ovFlow','ovRulers','ovWallLen'].forEach((id) => {
+  ['ovSpellAuras','ovTraps','ovTraffic','ovFireball','ovArrow','ovChains','ovCones','ovCc','ovFlow','ovRulers','ovWallLen'].forEach((id) => {
     document.getElementById(id).addEventListener('change', drawBoard);
+  });
+  document.getElementById('ovSurvival').addEventListener('change', () => {
+    const leg = document.getElementById('survLegend');
+    if (leg) leg.classList.toggle('show', document.getElementById('ovSurvival').checked);
+    drawBoard();
   });
   document.getElementById('ovTraj').addEventListener('change', () => {
     trajUserToggled = true;
+    const tb = document.getElementById('trajChannelBar');
+    if (tb) tb.style.display = document.getElementById('ovTraj').checked ? 'inline-flex' : 'none';
     drawBoard();
   });
   document.querySelectorAll('#trajChannelBar .traj-btn').forEach((btn) => {
@@ -1804,23 +1884,29 @@ const BASE_DATA = /*BASE_DOSSIER_DATA*/null;
     e.preventDefault(); zoom = Math.max(0.7, Math.min(4.0, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15))); syncZoom();
   }, { passive: false });
   function pieceTooltip(hit) {
+    const ov = PREPARED[curBase]?.raw?.overlays || {};
+    const sm = ov.building_survival || {};
+    const sv = sm[hit.id] !== undefined ? sm[hit.id] : sm[`${hit.x},${hit.y}`];
+    const survTxt = (hit.kind === 'building' && sv !== undefined)
+      ? ` · Survival: ${Math.round(Number(sv) * 100)}%`
+      : '';
     if (hit.key === 'banner' && hit.heroInfo) {
       const h = hit.heroInfo;
       const stats = h.damage_dealt != null || h.damage_tanked != null
         ? ` · Dmg Dealt: ${Math.round(Number(h.damage_dealt || 0)).toLocaleString()} · Tanked: ${Math.round(Number(h.damage_tanked || 0)).toLocaleString()}`
         : '';
-      return `${h.initials} · ${h.name} @ (${hit.x},${hit.y}) — ${h.role}${stats}`;
+      return `${h.initials} · ${h.name} @ (${hit.x},${hit.y}) — ${h.role}${stats}${survTxt}`;
     }
     if (hit.key === 'st' && hit.spellInfo) {
       const si = hit.spellInfo;
       const ss = SPELL_AURA_STYLE[si.modeKey] || SPELL_AURA_STYLE.rage;
       const defs = (si.covered_defenses || []).join(', ') || 'none';
-      return `Spell Tower [${ss.label} ${Number(si.radius).toFixed(1)}t] @ (${hit.x},${hit.y}) — Covers ${(si.covered_defenses || []).length} defs: ${defs}`;
+      return `Spell Tower [${ss.label} ${Number(si.radius).toFixed(1)}t] @ (${hit.x},${hit.y}) — Covers ${(si.covered_defenses || []).length} defs: ${defs}${survTxt}`;
     }
     if ((hit.kind === 'trap' || hit.key === 'tesla') && hit.trapPurpose) {
-      return `${hit.name} [${hit.short}] @ (${hit.x},${hit.y}) — ${hit.trapPurpose}`;
+      return `${hit.name} [${hit.short}] @ (${hit.x},${hit.y}) — ${hit.trapPurpose}${survTxt}`;
     }
-    return `${hit.name} (${hit.sz}x${hit.sz}) @ (${hit.x},${hit.y})${hit.mode ? ' [' + hit.mode + ']' : ''}`;
+    return `${hit.name} (${hit.sz}x${hit.sz}) @ (${hit.x},${hit.y})${hit.mode ? ' [' + hit.mode + ']' : ''}${survTxt}`;
   }
   board.addEventListener('click', (e) => {
     if (dragMoved || !PREPARED[curBase]) return;

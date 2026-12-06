@@ -53,6 +53,8 @@ pub struct BattleTelemetry {
     pub def_hero_damage_dealt: Vec<(String, f64)>, // (hero_name, dmg_dealt)
     pub def_hero_damage_tanked: Vec<(String, f64)>, // (hero_name, dmg_absorbed)
     pub building_damage_dealt: Vec<(usize, f64)>,  // (building_idx, dmg_dealt)
+    /// Per-building `(village_tx, village_ty, survived_count, total_count)` recorded at battle end.
+    pub building_survival_counts: Vec<((i32, i32), u32, u32)>,
 }
 
 fn add_grid(dst: &mut Vec<f64>, src: &[f64]) {
@@ -139,6 +141,18 @@ impl BattleTelemetry {
         }
         for &(idx, dmg) in &other.building_damage_dealt {
             add_indexed(&mut self.building_damage_dealt, idx, dmg);
+        }
+        for &(pos, alive, total) in &other.building_survival_counts {
+            if let Some((_, a, t)) = self
+                .building_survival_counts
+                .iter_mut()
+                .find(|(p, _, _)| *p == pos)
+            {
+                *a += alive;
+                *t += total;
+            } else {
+                self.building_survival_counts.push((pos, alive, total));
+            }
         }
     }
 }
@@ -369,6 +383,14 @@ impl TelemetryRecorder {
         if self.tome_end_t.is_some() && !self.core_dps_recorded {
             self.data.remaining_core_dps_after_tome = surviving_core_dps(battle);
             self.core_dps_recorded = true;
+        }
+        let m = self.margin;
+        for b in &battle.buildings {
+            let tx = (b.x - m - (b.size as f64) * 0.5).round() as i32;
+            let ty = (b.y - m - (b.size as f64) * 0.5).round() as i32;
+            self.data
+                .building_survival_counts
+                .push(((tx, ty), u32::from(b.alive), 1));
         }
         self.data.building_damage_dealt.sort_by_key(|(idx, _)| *idx);
         self.data

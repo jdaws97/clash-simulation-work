@@ -12,7 +12,8 @@ use std::time::Instant;
 use clash_basesearch::audit::{audit_layout, render_ascii, ProHygieneReport};
 use clash_basesearch::genome::{ArchStyle, BaseGenome};
 use clash_basesearch::redteam::{
-    evaluate_th17_war_cwl, ArmyTier, NeuralAttackHint, RedTeamConfig, WarCwlEval, GRID_LEN,
+    eval_battle_seed, evaluate_th17_war_cwl, ArmyTier, NeuralAttackHint, RedTeamConfig, WarCwlEval,
+    GRID_LEN,
 };
 use clash_basesearch::tensor::{encode_layout_tensors, FULL_CHANNELS, SCALAR_DIM, SIDE};
 use clash_basesearch::traps::TrapTrafficHint;
@@ -27,7 +28,8 @@ use clash_layout::tactical::TacticalMap;
 
 use crate::base_dossier::{
     self, ArchetypeDefenseRow, AttackerThBreakdownRow, BaseDossier, DefenseKpis, EmbeddedReplay,
-    EvidenceTier, GradeCheck, ProGradeCard, TacticalOverlays,
+    EvidenceTier, GradeCheck, ProGradeCard, SectorVulnerability, TacticalOverlays,
+    TrajectoryHeatmaps,
 };
 use crate::default_catalog_path;
 
@@ -880,58 +882,52 @@ fn export_interactive_dossier(
     let audit = audit_layout(layout, &catalog);
     overlays.pro_grade = Some(build_v3_pro_grade(&audit, ev));
 
-    let mut replay_indices: Vec<(usize, &str)> = Vec::new();
-    if let Some((idx, _)) = ev
-        .per_army
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.tier == ArmyTier::Th17War)
-        .max_by(|(_, a), (_, b)| {
-            a.three_star_rate
-                .total_cmp(&b.three_star_rate)
-                .then_with(|| a.avg_destruction.total_cmp(&b.avg_destruction))
-        })
-    {
-        replay_indices.push((idx, "Worst TH17 Counter"));
-    }
-    if let Some((idx, _)) = ev
-        .per_army
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.tier == ArmyTier::Th18Dip)
-        .max_by(|(_, a), (_, b)| {
-            a.three_star_rate
-                .total_cmp(&b.three_star_rate)
-                .then_with(|| a.avg_destruction.total_cmp(&b.avg_destruction))
-        })
-    {
-        replay_indices.push((idx, "Top TH18/19 Dip"));
-    }
-    if let Some((idx, _)) = ev
-        .per_army
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.tier == ArmyTier::Th17War)
-        .min_by(|(_, a), (_, b)| {
-            a.avg_stars
-                .total_cmp(&b.avg_stars)
-                .then_with(|| a.avg_destruction.total_cmp(&b.avg_destruction))
-        })
-    {
-        if !replay_indices.iter().any(|(i, _)| *i == idx) {
-            replay_indices.push((idx, "Best Defense Hold"));
-        }
-    }
+    // Wire REAL simulation Building Survival, Traffic Heatmap, and 5-channel Trajectory Heatmaps!
+    overlays.building_survival = ev.building_survival.clone();
+    let ground_f64: Vec<f64> = ev.ground_heat.iter().map(|&v| f64::from(v)).collect();
+    let air_f64: Vec<f64> = ev.air_heat.iter().map(|&v| f64::from(v)).collect();
+    let rc_f64: Vec<f64> = ev.rc_charge_heat.iter().map(|&v| f64::from(v)).collect();
+    let healer_f64: Vec<f64> = ev.healer_heat.iter().map(|&v| f64::from(v)).collect();
+    let tome_f64: Vec<f64> = ev.tome_expiry_heat.iter().map(|&v| f64::from(v)).collect();
+    overlays.traffic = TrajectoryHeatmaps::from_combined_dense_grids(&ground_f64, &air_f64, 420);
+    overlays.trajectories = TrajectoryHeatmaps {
+        rc_charge: TrajectoryHeatmaps::from_dense_grid(&rc_f64, 260),
+        ground_core: TrajectoryHeatmaps::from_dense_grid(&ground_f64, 300),
+        blimp_air: TrajectoryHeatmaps::from_dense_grid(&air_f64, 300),
+        healer: TrajectoryHeatmaps::from_dense_grid(&healer_f64, 240),
+        post_tome: TrajectoryHeatmaps::from_dense_grid(&tome_f64, 240),
+        wb_target_walls: ev.wb_target_walls.clone(),
+    };
 
-    let mut replays = Vec::new();
-    for (idx, cat) in replay_indices {
-        let row = &ev.per_army[idx];
+    // Embed 1 exact-seed representative HTML5 replay for EVERY army in the scorecard!
+    // Uses the exact `eval_battle_seed(seed, idx, row.rep_seed_idx)` evaluated in `evaluate_th17_war_cwl`
+    // so every replay matches the scorecard row's actual battle result.
+    let mut replays = Vec::with_capacity(ev.per_army.len());
+    let mut army_replay_idx: Vec<Vec<usize>> = vec![Vec::new(); ev.per_army.len()];
+    for (idx, row) in ev.per_army.iter().enumerate() {
         let atk_th = match row.tier {
             ArmyTier::Th17War => 17,
             ArmyTier::Th18Dip => 18,
         };
+        let cat = match row.tier {
+            ArmyTier::Th17War => {
+                if row.three_star_rate >= 0.5 {
+                    "TH17 Counter"
+                } else {
+                    "TH17 Hold"
+                }
+            }
+            ArmyTier::Th18Dip => {
+                if row.three_star_rate >= 0.5 {
+                    "TH18/19 Dip"
+                } else {
+                    "Dip Hold"
+                }
+            }
+        };
+        let eseed = eval_battle_seed(seed, idx, row.rep_seed_idx);
         let opts = Json::Obj(vec![
-            ("seed".into(), Json::Num((seed + idx as u64 * 17) as f64)),
+            ("seed".into(), Json::Num(eseed as f64)),
             ("town_hall".into(), Json::Num(atk_th as f64)),
             ("battle_mode".into(), Json::Str("war".into())),
         ]);
@@ -948,84 +944,136 @@ fn export_interactive_dossier(
                 res.destruction as f64,
                 Some(res.time),
             );
+            let rep_i = replays.len();
             replays.push(EmbeddedReplay {
                 label,
                 category: cat.to_owned(),
                 base_label: layout.name.clone(),
                 trace: trace_json,
             });
+            army_replay_idx[idx].push(rep_i);
         }
     }
 
+    let n_seeds_f = ev.eval_seeds.max(1) as f64;
     let matchups: Vec<ArchetypeDefenseRow> = ev
         .per_army
         .iter()
-        .map(|r| ArchetypeDefenseRow {
-            archetype: format!(
-                "{} [{}]",
-                r.army_id,
-                match r.tier {
-                    ArmyTier::Th17War => "TH17 War",
-                    ArmyTier::Th18Dip => "TH18/19 Dip",
-                }
-            ),
-            battles: ev.eval_seeds,
-            three_star_rate: r.three_star_rate,
-            avg_stars: r.avg_stars,
-            avg_destruction: r.avg_destruction,
-            timefail_rate: r.timefail_rate,
-            defender_trophies: 40.0 * (1.0 - r.three_star_rate),
-            ci95_low: None,
-            ci95_high: None,
-            replay_indices: Vec::new(),
+        .enumerate()
+        .map(|(idx, r)| {
+            let trophies = 40.0 * (1.0 - r.three_star_rate);
+            let se = 40.0 * (r.three_star_rate * (1.0 - r.three_star_rate) / n_seeds_f).sqrt();
+            ArchetypeDefenseRow {
+                archetype: format!(
+                    "{} [{}]",
+                    r.army_id,
+                    match r.tier {
+                        ArmyTier::Th17War => "TH17 War",
+                        ArmyTier::Th18Dip => "TH18/19 Dip",
+                    }
+                ),
+                battles: ev.eval_seeds,
+                three_star_rate: r.three_star_rate,
+                avg_stars: r.avg_stars,
+                avg_destruction: r.avg_destruction,
+                timefail_rate: r.timefail_rate,
+                defender_trophies: trophies,
+                ci95_low: Some((trophies - 1.96 * se).max(0.0)),
+                ci95_high: Some((trophies + 1.96 * se).min(40.0)),
+                replay_indices: army_replay_idx[idx].clone(),
+            }
         })
         .collect();
 
+    let sector_vulnerabilities: Vec<SectorVulnerability> = ev
+        .sector_vuln
+        .iter()
+        .map(|(label, p3, dest, battles)| SectorVulnerability {
+            label: label.clone(),
+            three_star_rate: *p3,
+            avg_destruction: *dest,
+            battles: *battles,
+        })
+        .collect();
+
+    let th17_armies = ev
+        .per_army
+        .iter()
+        .filter(|r| r.tier == ArmyTier::Th17War)
+        .count();
+    let dip_armies = ev
+        .per_army
+        .iter()
+        .filter(|r| r.tier == ArmyTier::Th18Dip)
+        .count();
     let th_breakdown = vec![
         AttackerThBreakdownRow {
             attacker_th: 17,
             label: "TH17 Same-TH War".to_owned(),
-            battles: ev
-                .per_army
-                .iter()
-                .filter(|r| r.tier == ArmyTier::Th17War)
-                .count(),
+            battles: th17_armies * ev.eval_seeds,
             three_star_rate: ev.th17_mean_3star,
             avg_stars: ev.th17_avg_stars,
             avg_destruction: ev.th17_avg_destruction,
             th_survival_rate: ev.th17_th_surv,
-            one_star_or_less_rate: 0.0,
+            one_star_or_less_rate: ev.th17_one_star_or_less,
         },
         AttackerThBreakdownRow {
             attacker_th: 18,
             label: "TH18/19 CWL Dip".to_owned(),
-            battles: ev
-                .per_army
-                .iter()
-                .filter(|r| r.tier == ArmyTier::Th18Dip)
-                .count(),
+            battles: dip_armies * ev.eval_seeds,
             three_star_rate: ev.dip_mean_3star,
             avg_stars: ev.dip_avg_stars,
             avg_destruction: ev.dip_avg_destruction,
             th_survival_rate: ev.dip_th_surv,
-            one_star_or_less_rate: 0.0,
+            one_star_or_less_rate: ev.dip_one_star_or_less,
         },
     ];
+
+    let mut weaknesses: Vec<String> = Vec::new();
+    for r in &ev.per_army {
+        if r.tier == ArmyTier::Th17War && r.three_star_rate >= 0.50 {
+            weaknesses.push(format!(
+                "TH17 vulnerable vs {}: {:.0}% 3★ ({:.2}★, {:.1}% destr)",
+                r.army_id,
+                r.three_star_rate * 100.0,
+                r.avg_stars,
+                r.avg_destruction
+            ));
+        } else if r.tier == ArmyTier::Th18Dip && r.three_star_rate >= 0.80 {
+            weaknesses.push(format!(
+                "TH18/19 Dip threat — {}: {:.0}% 3★ ({:.2}★, {:.1}% destr)",
+                r.army_id,
+                r.three_star_rate * 100.0,
+                r.avg_stars,
+                r.avg_destruction
+            ));
+        }
+    }
+    if weaknesses.is_empty() {
+        weaknesses
+            .push("No TH17 army exceeded 50% 3★; watch top TH18/19 air dips in CWL.".to_owned());
+    }
 
     let dossier = BaseDossier {
         name: layout.name.clone(),
         subtitle: format!(
-            "TH17 War & TH18/19 CWL Dip | Score {:.1} | TH17 Worst 3* {:.0}% | Dip 3* {:.0}%",
+            "TH17 War & TH18/19 CWL Dip | Score {:.1} | TH17 3★ {:.1}% (±{:.1}%) | Dip 3★ {:.1}% (±{:.1}%)",
             ev.composite_score,
-            ev.th17_worst_3star * 100.0,
-            ev.dip_mean_3star * 100.0
+            ev.th17_mean_3star * 100.0,
+            ev.th17_3star_ci95 * 100.0,
+            ev.dip_mean_3star * 100.0,
+            ev.dip_3star_ci95 * 100.0,
         ),
         archetype: "v3 TH17 War/CWL Architect".to_owned(),
         town_hall: 17,
         mode: "cwl".to_owned(),
         modifier: None,
         evidence: EvidenceTier::SyntheticModel {
-            note: "Clash Lab v3 24h-Scout Red-Team (visible-only scouting, TH17 War + TH18/19 CWL Dips).".to_owned(),
+            note: format!(
+                "Clash Lab v3.2 24h-Scout Red-Team ({} battles = {} seeds/army, visible-only scouting, Thrower/Dragon/Super-Bowler meta).",
+                ev.per_army.len() * ev.eval_seeds,
+                ev.eval_seeds
+            ),
         },
         layout: layout_json,
         kpis: DefenseKpis {
@@ -1034,7 +1082,7 @@ fn export_interactive_dossier(
             avg_stars: ev.th17_avg_stars,
             avg_destruction: ev.th17_avg_destruction,
             th_survival_rate: ev.th17_th_surv,
-            one_star_or_less_rate: 0.0,
+            one_star_or_less_rate: ev.th17_one_star_or_less,
             timefail_force_rate: ev.th17_timefail_rate,
             worst_archetype: ev.th17_worst_army.clone(),
             worst_archetype_three_star: ev.th17_worst_3star,
@@ -1042,29 +1090,31 @@ fn export_interactive_dossier(
             total_battles: ev.per_army.len() * ev.eval_seeds,
         },
         overlays,
-        sector_vulnerabilities: Vec::new(),
+        sector_vulnerabilities,
         archetype_matchups: matchups,
         strengths: vec![
             format!(
-                "TH17 War Minimax: worst 3* = {:.0}% ({}), top-3 3* = {:.0}%, mean 3* = {:.0}%",
+                "TH17 War Minimax: worst 3★ = {:.0}% ({}), top-3 3★ = {:.0}%, mean 3★ = {:.1}% (±{:.1}%)",
                 ev.th17_worst_3star * 100.0,
                 ev.th17_worst_army,
                 ev.th17_top3_3star * 100.0,
-                ev.th17_mean_3star * 100.0
+                ev.th17_mean_3star * 100.0,
+                ev.th17_3star_ci95 * 100.0,
             ),
             format!(
-                "TH18/19 CWL Dip Defense: dip 3* = {:.0}%, dip avg stars = {:.2}, TH survival = {:.0}%",
+                "TH18/19 CWL Dip Defense: dip 3★ = {:.1}% (±{:.1}%), dip avg stars = {:.2}, TH survival = {:.0}%",
                 ev.dip_mean_3star * 100.0,
+                ev.dip_3star_ci95 * 100.0,
                 ev.dip_avg_stars,
                 ev.dip_th_surv * 100.0
             ),
             format!(
-                "Hidden-Trap Deception Ambush: {:+.2} stars saved ({:+.0}% 3* prevented vs trap-stripped twin)",
+                "Hidden-Trap Deception Ambush: {:+.2} stars saved ({:+.0}% 3★ prevented vs trap-stripped twin)",
                 ev.deception_stars_saved,
                 ev.deception_3star_prevented * 100.0
             ),
         ],
-        weaknesses: Vec::new(),
+        weaknesses,
         setup_notes: vec![("Notes".to_owned(), layout.notes.clone())],
         replays,
         comparison: None,

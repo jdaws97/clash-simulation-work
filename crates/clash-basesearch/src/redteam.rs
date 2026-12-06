@@ -20,6 +20,7 @@
 //!    Exports normalized `ground_heat`, `air_heat`, `failure_heat` (3-star breakthrough paths),
 //!    and `tome_expiry_heat` for both Rust trap surgery and RTX 4090 neural training!
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,6 +39,13 @@ use crate::genome::VILLAGE;
 use crate::traps::TrapTrafficHint;
 
 pub const GRID_LEN: usize = (VILLAGE * VILLAGE) as usize; // 1936
+
+/// Canonical deterministic seed for battle `(army_idx, eval_idx)` so dossier replays
+/// reproduce the EXACT same battle evaluated in the scorecard.
+#[inline]
+pub fn eval_battle_seed(base_seed: u64, army_idx: usize, eval_idx: usize) -> u64 {
+    base_seed.wrapping_add(90_001 + army_idx as u64 * 977 + eval_idx as u64 * 53)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArmyTier {
@@ -143,12 +151,15 @@ pub struct ArmyEvalRow {
     pub archetype: String,
     pub tier: ArmyTier,
     pub three_star_rate: f64,
+    pub one_star_or_less_rate: f64,
     pub avg_stars: f64,
     pub avg_destruction: f64,
     pub th_kill_rate: f64,
     pub timefail_rate: f64,
     pub avg_trap_damage: f64,
     pub chosen_plan_angle: f64,
+    /// Representative `ei` index in `0..eval_seeds` matching this army's typical outcome
+    pub rep_seed_idx: usize,
     pub chosen_plan: Json,
 }
 
@@ -158,12 +169,14 @@ pub struct WarCwlEval {
     pub th17_worst_army: String,
     pub th17_top3_3star: f64,
     pub th17_mean_3star: f64,
+    pub th17_one_star_or_less: f64,
     pub th17_avg_stars: f64,
     pub th17_avg_destruction: f64,
     pub th17_th_surv: f64,
     pub th17_timefail_rate: f64,
     pub dip_mean_3star: f64,
     pub dip_worst_3star: f64,
+    pub dip_one_star_or_less: f64,
     pub dip_avg_stars: f64,
     pub dip_avg_destruction: f64,
     pub dip_th_surv: f64,
@@ -179,11 +192,18 @@ pub struct WarCwlEval {
     /// Approximate 95% confidence interval half-width on TH18/19 Dip mean 3-star rate
     pub dip_3star_ci95: f64,
     pub per_army: Vec<ArmyEvalRow>,
+    /// Per-building survival rate across all evaluated battles (`"tx,ty" -> 0.0..=1.0`)
+    pub building_survival: BTreeMap<String, f64>,
+    /// 8-sector compass vulnerability summary `(label, three_star_rate, avg_destruction, battles)`
+    pub sector_vuln: Vec<(String, f64, f64, usize)>,
     /// 4x (44*44) normalized spatial heatmaps: `[ground, air, 3star_failure, tome_expiry]`
     pub ground_heat: Vec<f32>,
     pub air_heat: Vec<f32>,
     pub failure_heat: Vec<f32>,
     pub tome_expiry_heat: Vec<f32>,
+    pub rc_charge_heat: Vec<f32>,
+    pub healer_heat: Vec<f32>,
+    pub wb_target_walls: Vec<(i32, i32)>,
 }
 
 impl WarCwlEval {
@@ -591,17 +611,17 @@ pub fn evaluate_th17_war_cwl(
                 let n_eval = cfg.eval_seeds.max(1);
                 let mut stars_sum = 0.0;
                 let mut p3_sum = 0.0;
+                let mut le1_sum = 0.0;
                 let mut dest_sum = 0.0;
                 let mut th_kill_sum = 0.0;
                 let mut tf_sum = 0.0;
                 let mut trap_dmg_sum = 0.0;
                 let mut merged_tel = BattleTelemetry::new();
                 let mut fail_heat = vec![0.0_f64; GRID_LEN];
+                let mut per_seed_outcomes: Vec<(usize, usize, f64)> = Vec::with_capacity(n_eval);
 
                 for ei in 0..n_eval {
-                    let eseed = cfg
-                        .seed
-                        .wrapping_add(90_001 + ai as u64 * 977 + ei as u64 * 53);
+                    let eseed = eval_battle_seed(cfg.seed, ai, ei);
                     let opts = make_battle_options(eseed, army.attacker_th);
                     if let Ok((res, tel)) =
                         run_compiled_with_telemetry(real_compiled, &chosen_plan, &opts)
@@ -617,8 +637,12 @@ pub fn evaluate_th17_war_cwl(
                                 *slot += g + a;
                             }
                         }
+                        if res.stars <= 1 {
+                            le1_sum += 1.0;
+                        }
                         stars_sum += res.stars as f64;
                         dest_sum += res.destruction as f64;
+                        per_seed_outcomes.push((ei, res.stars, res.destruction as f64));
                         if res.th_destroyed {
                             th_kill_sum += 1.0;
                         }
@@ -642,9 +666,7 @@ pub fn evaluate_th17_war_cwl(
                     if let Some(nt) = nt_compiled {
                         let n_dec = n_eval.min(3);
                         for ei in 0..n_dec {
-                            let eseed = cfg
-                                .seed
-                                .wrapping_add(90_001 + ai as u64 * 977 + ei as u64 * 53);
+                            let eseed = eval_battle_seed(cfg.seed, ai, ei);
                             let opts = make_battle_options(eseed, army.attacker_th);
                             if let Ok(mut b) = setup::build_compiled(nt, &chosen_plan, &opts) {
                                 let r = b.run();
@@ -660,17 +682,35 @@ pub fn evaluate_th17_war_cwl(
                 }
 
                 let nf = n_eval as f64;
+                let avg_stars = stars_sum / nf;
+                let avg_dest = dest_sum / nf;
+                let want_3star = (p3_sum / nf) >= 0.5;
+                let rep_seed_idx = per_seed_outcomes
+                    .iter()
+                    .min_by(|a, b| {
+                        let a_match = (a.1 >= 3) == want_3star;
+                        let b_match = (b.1 >= 3) == want_3star;
+                        b_match.cmp(&a_match).then_with(|| {
+                            let da = (a.1 as f64 - avg_stars).abs() * 25.0 + (a.2 - avg_dest).abs();
+                            let db = (b.1 as f64 - avg_stars).abs() * 25.0 + (b.2 - avg_dest).abs();
+                            da.total_cmp(&db)
+                        })
+                    })
+                    .map(|x| x.0)
+                    .unwrap_or(0);
                 let row = ArmyEvalRow {
                     army_id: army.id.clone(),
                     archetype: army.archetype.clone(),
                     tier: army.tier,
                     three_star_rate: p3_sum / nf,
-                    avg_stars: stars_sum / nf,
-                    avg_destruction: dest_sum / nf,
+                    one_star_or_less_rate: le1_sum / nf,
+                    avg_stars,
+                    avg_destruction: avg_dest,
                     th_kill_rate: th_kill_sum / nf,
                     timefail_rate: tf_sum / nf,
                     avg_trap_damage: trap_dmg_sum / nf,
                     chosen_plan_angle: plan_angle_rad(&chosen_plan),
+                    rep_seed_idx,
                     chosen_plan,
                 };
                 let dec_stars = if cfg.measure_deception {
@@ -700,23 +740,76 @@ pub fn evaluate_th17_war_cwl(
     let mut air_acc = vec![0.0_f64; GRID_LEN];
     let mut fail_acc = vec![0.0_f64; GRID_LEN];
     let mut tome_acc = vec![0.0_f64; GRID_LEN];
+    let mut rc_acc = vec![0.0_f64; GRID_LEN];
+    let mut healer_acc = vec![0.0_f64; GRID_LEN];
+    let mut wb_walls_acc: Vec<(i32, i32)> = Vec::new();
+    let mut bldg_surv_acc: BTreeMap<(i32, i32), (u32, u32)> = BTreeMap::new();
     let mut dec_stars_sum = 0.0;
     let mut dec_p3_sum = 0.0;
 
     for (_, row, tel, fh, ds, dp3) in raw {
         for i in 0..GRID_LEN {
-            ground_acc[i] += tel.ground_core_heat.get(i).copied().unwrap_or(0.0)
-                + tel.rc_charge_heat.get(i).copied().unwrap_or(0.0);
+            let rc_v = tel.rc_charge_heat.get(i).copied().unwrap_or(0.0);
+            let h_v = tel.healer_heat.get(i).copied().unwrap_or(0.0);
+            ground_acc[i] += tel.ground_core_heat.get(i).copied().unwrap_or(0.0) + rc_v;
             air_acc[i] += tel.dragon_air_heat.get(i).copied().unwrap_or(0.0)
                 + tel.blimp_flight_heat.get(i).copied().unwrap_or(0.0)
-                + tel.healer_heat.get(i).copied().unwrap_or(0.0) * 0.5;
+                + h_v * 0.5;
             fail_acc[i] += fh[i];
             tome_acc[i] += tel.tome_expiry_heat.get(i).copied().unwrap_or(0.0);
+            rc_acc[i] += rc_v;
+            healer_acc[i] += h_v;
+        }
+        for &wpos in &tel.wb_target_walls {
+            if !wb_walls_acc.contains(&wpos) && wb_walls_acc.len() < 40 {
+                wb_walls_acc.push(wpos);
+            }
+        }
+        for &(pos, alive, total) in &tel.building_survival_counts {
+            let entry = bldg_surv_acc.entry(pos).or_insert((0, 0));
+            entry.0 += alive;
+            entry.1 += total;
         }
         dec_stars_sum += ds;
         dec_p3_sum += dp3;
         per_army.push(row);
     }
+    let building_survival: BTreeMap<String, f64> = bldg_surv_acc
+        .into_iter()
+        .filter(|(_, (_, tot))| *tot > 0)
+        .map(|((tx, ty), (alive, tot))| (format!("{tx},{ty}"), alive as f64 / tot as f64))
+        .collect();
+
+    // 8-sector compass vulnerability summary from actual army attack angles
+    const SECTORS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let mut sec_p3 = [0.0_f64; 8];
+    let mut sec_dest = [0.0_f64; 8];
+    let mut sec_cnt = [0usize; 8];
+    let eval_seeds = cfg.eval_seeds.max(1);
+    for row in &per_army {
+        // Angle convention: 0 = East (+x), +PI/2 = South (+y), -PI/2 = North (-y)
+        let shifted =
+            (row.chosen_plan_angle + std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::TAU);
+        let idx = ((shifted / (std::f64::consts::TAU / 8.0)).round() as usize) % 8;
+        sec_p3[idx] += row.three_star_rate;
+        sec_dest[idx] += row.avg_destruction;
+        sec_cnt[idx] += 1;
+    }
+    let sector_vuln: Vec<(String, f64, f64, usize)> = (0..8)
+        .map(|i| {
+            if sec_cnt[i] > 0 {
+                let c = sec_cnt[i] as f64;
+                (
+                    SECTORS[i].to_owned(),
+                    sec_p3[i] / c,
+                    sec_dest[i] / c,
+                    sec_cnt[i] * eval_seeds,
+                )
+            } else {
+                (SECTORS[i].to_owned(), 0.0, 0.0, 0)
+            }
+        })
+        .collect();
 
     let n_total = per_army.len().max(1) as f64;
     let deception_stars_saved = dec_stars_sum / n_total;
@@ -747,32 +840,49 @@ pub fn evaluate_th17_war_cwl(
 
     let th17_n = th17_rows.len().max(1) as f64;
     let th17_mean_3star = th17_rows.iter().map(|r| r.three_star_rate).sum::<f64>() / th17_n;
+    let th17_one_star_or_less = th17_rows
+        .iter()
+        .map(|r| r.one_star_or_less_rate)
+        .sum::<f64>()
+        / th17_n;
     let th17_avg_stars = th17_rows.iter().map(|r| r.avg_stars).sum::<f64>() / th17_n;
     let th17_avg_destruction = th17_rows.iter().map(|r| r.avg_destruction).sum::<f64>() / th17_n;
     let th17_th_surv = 1.0 - (th17_rows.iter().map(|r| r.th_kill_rate).sum::<f64>() / th17_n);
     let th17_timefail_rate = th17_rows.iter().map(|r| r.timefail_rate).sum::<f64>() / th17_n;
 
-    let (dip_mean_3star, dip_worst_3star, dip_avg_stars, dip_avg_destruction, dip_th_surv) =
-        if dip_rows.is_empty() {
-            (
-                th17_mean_3star,
-                th17_worst_3star,
-                th17_avg_stars,
-                th17_avg_destruction,
-                th17_th_surv,
-            )
-        } else {
-            let dn = dip_rows.len() as f64;
-            let dm3 = dip_rows.iter().map(|r| r.three_star_rate).sum::<f64>() / dn;
-            let dw3 = dip_rows
-                .iter()
-                .map(|r| r.three_star_rate)
-                .fold(0.0_f64, f64::max);
-            let das = dip_rows.iter().map(|r| r.avg_stars).sum::<f64>() / dn;
-            let dad = dip_rows.iter().map(|r| r.avg_destruction).sum::<f64>() / dn;
-            let dts = 1.0 - (dip_rows.iter().map(|r| r.th_kill_rate).sum::<f64>() / dn);
-            (dm3, dw3, das, dad, dts)
-        };
+    let (
+        dip_mean_3star,
+        dip_worst_3star,
+        dip_one_star_or_less,
+        dip_avg_stars,
+        dip_avg_destruction,
+        dip_th_surv,
+    ) = if dip_rows.is_empty() {
+        (
+            th17_mean_3star,
+            th17_worst_3star,
+            th17_one_star_or_less,
+            th17_avg_stars,
+            th17_avg_destruction,
+            th17_th_surv,
+        )
+    } else {
+        let dn = dip_rows.len() as f64;
+        let dm3 = dip_rows.iter().map(|r| r.three_star_rate).sum::<f64>() / dn;
+        let dw3 = dip_rows
+            .iter()
+            .map(|r| r.three_star_rate)
+            .fold(0.0_f64, f64::max);
+        let dle1 = dip_rows
+            .iter()
+            .map(|r| r.one_star_or_less_rate)
+            .sum::<f64>()
+            / dn;
+        let das = dip_rows.iter().map(|r| r.avg_stars).sum::<f64>() / dn;
+        let dad = dip_rows.iter().map(|r| r.avg_destruction).sum::<f64>() / dn;
+        let dts = 1.0 - (dip_rows.iter().map(|r| r.th_kill_rate).sum::<f64>() / dn);
+        (dm3, dw3, dle1, das, dad, dts)
+    };
 
     // TRUE WAR/CWL MINIMAX + ANTI-DIP + DECEPTION COMPOSITE SCORE
     let composite_score = 100.0 * (1.0 - th17_worst_3star)
@@ -786,7 +896,6 @@ pub fn evaluate_th17_war_cwl(
         + 15.0 * deception_stars_saved
         - 0.15 * (0.65 * th17_avg_destruction + 0.35 * dip_avg_destruction);
 
-    let eval_seeds = cfg.eval_seeds.max(1);
     let th17_total_b = (th17_rows.len().max(1) * eval_seeds) as f64;
     let dip_total_b = (dip_rows.len().max(1) * eval_seeds) as f64;
     let th17_3star_ci95 = 1.96 * (th17_mean_3star * (1.0 - th17_mean_3star) / th17_total_b).sqrt();
@@ -802,12 +911,14 @@ pub fn evaluate_th17_war_cwl(
         th17_worst_army,
         th17_top3_3star,
         th17_mean_3star,
+        th17_one_star_or_less,
         th17_avg_stars,
         th17_avg_destruction,
         th17_th_surv,
         th17_timefail_rate,
         dip_mean_3star,
         dip_worst_3star,
+        dip_one_star_or_less,
         dip_avg_stars,
         dip_avg_destruction,
         dip_th_surv,
@@ -818,10 +929,15 @@ pub fn evaluate_th17_war_cwl(
         th17_3star_ci95,
         dip_3star_ci95,
         per_army,
+        building_survival,
+        sector_vuln,
         ground_heat: norm_grid(ground_acc),
         air_heat: norm_grid(air_acc),
         failure_heat: norm_grid(fail_acc),
         tome_expiry_heat: norm_grid(tome_acc),
+        rc_charge_heat: norm_grid(rc_acc),
+        healer_heat: norm_grid(healer_acc),
+        wb_target_walls: wb_walls_acc,
     })
 }
 

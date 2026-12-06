@@ -177,6 +177,7 @@ def main() -> None:
     ap.add_argument("--th19-dips", action="store_true", default=True)
     ap.add_argument("--no-crafting", action="store_true", default=False)
     ap.add_argument("--no-eq-tower", action="store_true", default=False)
+    ap.add_argument("--resume", action="store_true", default=False, help="Resume & append to an existing --out campaign replay buffer")
     ap.add_argument("--clash-bin", default=None)
     ap.add_argument("--out", default="local/v3-th17-campaign")
     args = ap.parse_args()
@@ -212,17 +213,19 @@ def main() -> None:
     work_dir = out_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
     replay_path = out_dir / "replay_buffer.npz"
+    archive_path = out_dir / "archive.jsonl"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(
-        f"[v3-CoEv] Device: {gpu_name} | Rounds: {args.rounds} | "
+        f"[v3-CoEv] Device: {gpu_name} | Rounds: {args.rounds} | Resume={args.resume} | "
         f"Init: {args.init_pool}->{args.init_eval} | Mut: {args.mut_pool}->{args.eval_per_round} | "
         f"TH19-dips={args.th19_dips} | Threads={args.threads}"
     )
 
     # Persistent archive of all evaluated bases (for MAP-Elites & replay buffer)
     archive_rows: list[dict] = []  # merged candidate + score dicts
+    seen_layout_hashes: set[str] = set()
     buf_x: list[np.ndarray] = []
     buf_s: list[np.ndarray] = []
     buf_ys: list[np.ndarray] = []
@@ -230,6 +233,8 @@ def main() -> None:
     buf_yang: list[np.ndarray] = []
     buf_yh: list[np.ndarray] = []
     army_ids: list[str] = []
+    history: list[dict] = []
+    start_round = 1
 
     def eval_batch(
         cands: list[dict],
@@ -282,99 +287,185 @@ def main() -> None:
         return scores, heatmaps
 
     # -------------------------------------------------------------------------
-    # ROUND 0: Diverse Constructive Initialization Across All 5 TH17 Styles
+    # ROUND 0 (or RESUME from existing replay_buffer.npz + archive.jsonl!)
     # -------------------------------------------------------------------------
-    r0_dir = work_dir / "r0-gen"
-    gen_cmd = [
-        str(clash_bin),
-        "th17",
-        "generate",
-        "--count",
-        str(args.init_pool),
-        "--seed",
-        str(args.seed),
-        "--out",
-        str(r0_dir),
-    ]
-    if args.no_crafting:
-        gen_cmd.append("--no-crafting")
-    if args.no_eq_tower:
-        gen_cmd.append("--no-eq-tower")
-    print(f"[Round 0] Generating {args.init_pool} hygiene-passing TH17 bases...")
-    print(" ", run_cmd(gen_cmd))
+    prior_champions: list[dict] = []
 
-    r0_cands = read_jsonl(r0_dir / "candidates.jsonl")
-    r0_x = load_f32_bin(str(r0_dir / "tensors.f32"), (len(r0_cands), FULL_CHANNELS, SIDE, SIDE))
-    r0_s = load_f32_bin(str(r0_dir / "scalars.f32"), (len(r0_cands), SCALAR_DIM))
+    def save_checkpoint(champions_list: list[dict] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x_cat = np.concatenate(buf_x, axis=0)
+        s_cat = np.concatenate(buf_s, axis=0)
+        ys_cat = np.concatenate(buf_ys, axis=0)
+        ya_cat = np.concatenate(buf_ya, axis=0)
+        yang_cat = np.concatenate(buf_yang, axis=0)
+        yh_cat = np.concatenate(buf_yh, axis=0)
+        assert len(archive_rows) == int(x_cat.shape[0]), (
+            f"archive_rows ({len(archive_rows)}) != replay_buffer ({x_cat.shape[0]})"
+        )
+        np.savez_compressed(
+            replay_path,
+            x=x_cat,
+            s=s_cat,
+            y_sum=ys_cat,
+            y_army=ya_cat,
+            y_ang=yang_cat,
+            y_heat=yh_cat,
+            army_ids=np.array(army_ids),
+        )
+        write_jsonl(archive_path, archive_rows)
+        ckpt_summary = {
+            "elapsed_s": round(time.time() - t0, 1),
+            "device": gpu_name,
+            "seed": args.seed,
+            "total_evaluated": len(archive_rows),
+            "history": history,
+            "champions": champions_list if champions_list is not None else prior_champions,
+        }
+        (out_dir / "summary.json").write_text(json.dumps(ckpt_summary, indent=2), encoding="utf-8")
+        return x_cat, s_cat, ys_cat, ya_cat, yang_cat, yh_cat
 
-    # Pick balanced initial evaluation batch spanning all 5 styles by highest structural hygiene
-    by_style: dict[str, list[int]] = {}
-    for i, c in enumerate(r0_cands):
-        by_style.setdefault(c["style"], []).append(i)
-    for st in by_style:
-        by_style[st].sort(key=lambda i: -float(r0_cands[i]["audit"]["hygiene_score"]))
-    init_indices: list[int] = []
-    ptr = 0
-    styles_sorted = sorted(by_style.keys())
-    while len(init_indices) < min(args.init_eval, len(r0_cands)):
-        added = False
-        for st in styles_sorted:
-            if ptr < len(by_style[st]) and len(init_indices) < args.init_eval:
-                init_indices.append(by_style[st][ptr])
-                added = True
-        if not added:
-            break
-        ptr += 1
+    resumed = False
+    if args.resume and replay_path.is_file():
+        npz = np.load(replay_path, allow_pickle=False)
+        loaded_armies = [str(a) for a in npz["army_ids"].tolist()]
+        if archive_path.is_file():
+            loaded_archive = read_jsonl(archive_path)
+        else:
+            # Backward-compatible reconstruction from work/r{k}-layouts.jsonl + work/r{k}-scores.jsonl
+            loaded_archive = []
+            k_rnd = 0
+            while True:
+                lf = work_dir / f"r{k_rnd}-layouts.jsonl"
+                sf = work_dir / f"r{k_rnd}-scores.jsonl"
+                if not lf.is_file() or not sf.is_file():
+                    break
+                l_rows = read_jsonl(lf)
+                s_rows = read_jsonl(sf)
+                for lr, sr in zip(l_rows, s_rows):
+                    m = dict(lr)
+                    m["eval"] = sr
+                    m["th17_worst_army"] = sr["th17_worst_army"]
+                    m["heat_idx"] = len(loaded_archive)
+                    loaded_archive.append(m)
+                k_rnd += 1
+        n_npz = int(npz["x"].shape[0])
+        if len(loaded_archive) >= n_npz and n_npz > 0:
+            loaded_archive = loaded_archive[:n_npz]
+            buf_x.append(npz["x"].astype(np.float32))
+            buf_s.append(npz["s"].astype(np.float32))
+            buf_ys.append(npz["y_sum"].astype(np.float32))
+            buf_ya.append(npz["y_army"].astype(np.float32))
+            buf_yang.append(npz["y_ang"].astype(np.float32))
+            buf_yh.append(npz["y_heat"].astype(np.float32))
+            army_ids = loaded_armies
+            for idx_a, m in enumerate(loaded_archive):
+                m["heat_idx"] = idx_a
+                if m.get("layout_hash"):
+                    seen_layout_hashes.add(m["layout_hash"])
+                archive_rows.append(m)
+            sum_path = out_dir / "summary.json"
+            if sum_path.is_file():
+                prev_sum = json.loads(sum_path.read_text(encoding="utf-8"))
+                history = list(prev_sum.get("history", []))
+                prior_champions = list(prev_sum.get("champions", []))
+                prev_seed = prev_sum.get("seed")
+                if prev_seed is not None and int(prev_seed) != int(args.seed):
+                    print(
+                        f"[Resume][WARN] Prior campaign seed={prev_seed} != --seed {args.seed}; "
+                        f"use --seed {prev_seed} for strict CRN label consistency!"
+                    )
+                if history:
+                    start_round = int(history[-1]["round"]) + 1
+            else:
+                start_round = max(1, len(list(work_dir.glob("r*-scores.jsonl"))))
+            resumed = True
+            write_jsonl(archive_path, archive_rows)
+            best_prev = max(archive_rows, key=lambda r: float(r["eval"]["composite_score"]))
+            print(
+                f"[Resume] Loaded {len(archive_rows)} prior bases ({len(seen_layout_hashes)} unique hashes) "
+                f"from {out_dir} | Continuing from Round {start_round}..{start_round + args.rounds - 1} | "
+                f"Prior best={best_prev['eval']['composite_score']:.1f} ({best_prev['id']} {best_prev['style']})"
+            )
 
-    print(f"[Round 0] Running exact 24h-scout Red-Team on {len(init_indices)} initial bases...")
-    r0_scores, r0_heats = eval_batch(
-        r0_cands, r0_x, r0_s, init_indices, "r0", args.seed + 100
-    )
-    army_ids = [row["army_id"] for row in r0_scores[0]["per_army"]]
-    ys0, ya0, yang0 = extract_targets(r0_scores, army_ids)
+    if not resumed:
+        r0_dir = work_dir / "r0-gen"
+        gen_cmd = [
+            str(clash_bin),
+            "th17",
+            "generate",
+            "--count",
+            str(args.init_pool),
+            "--seed",
+            str(args.seed),
+            "--out",
+            str(r0_dir),
+        ]
+        if args.no_crafting:
+            gen_cmd.append("--no-crafting")
+        if args.no_eq_tower:
+            gen_cmd.append("--no-eq-tower")
+        print(f"[Round 0] Generating {args.init_pool} hygiene-passing TH17 bases...")
+        print(" ", run_cmd(gen_cmd))
 
-    buf_x.append(r0_x[init_indices])
-    buf_s.append(r0_s[init_indices])
-    buf_ys.append(ys0)
-    buf_ya.append(ya0)
-    buf_yang.append(yang0)
-    buf_yh.append(r0_heats)
+        r0_cands = read_jsonl(r0_dir / "candidates.jsonl")
+        r0_x = load_f32_bin(str(r0_dir / "tensors.f32"), (len(r0_cands), FULL_CHANNELS, SIDE, SIDE))
+        r0_s = load_f32_bin(str(r0_dir / "scalars.f32"), (len(r0_cands), SCALAR_DIM))
 
-    seen_layout_hashes: set[str] = set()
-    for k_i, idx in enumerate(init_indices):
-        merged = dict(r0_cands[idx])
-        merged["eval"] = r0_scores[k_i]
-        merged["th17_worst_army"] = r0_scores[k_i]["th17_worst_army"]
-        merged["heat_idx"] = len(archive_rows)
-        if merged.get("layout_hash"):
-            seen_layout_hashes.add(merged["layout_hash"])
-        archive_rows.append(merged)
+        # Pick balanced initial evaluation batch spanning all 5 styles by highest structural hygiene
+        by_style: dict[str, list[int]] = {}
+        for i, c in enumerate(r0_cands):
+            by_style.setdefault(c["style"], []).append(i)
+        for st in by_style:
+            by_style[st].sort(key=lambda i: -float(r0_cands[i]["audit"]["hygiene_score"]))
+        init_indices: list[int] = []
+        ptr = 0
+        styles_sorted = sorted(by_style.keys())
+        while len(init_indices) < min(args.init_eval, len(r0_cands)):
+            added = False
+            for st in styles_sorted:
+                if ptr < len(by_style[st]) and len(init_indices) < args.init_eval:
+                    init_indices.append(by_style[st][ptr])
+                    added = True
+            if not added:
+                break
+            ptr += 1
 
-    history: list[dict] = []
+        print(f"[Round 0] Running exact 24h-scout Red-Team on {len(init_indices)} initial bases...")
+        r0_scores, r0_heats = eval_batch(
+            r0_cands, r0_x, r0_s, init_indices, "r0", args.seed + 100
+        )
+        army_ids = [row["army_id"] for row in r0_scores[0]["per_army"]]
+        ys0, ya0, yang0 = extract_targets(r0_scores, army_ids)
+
+        buf_x.append(r0_x[init_indices])
+        buf_s.append(r0_s[init_indices])
+        buf_ys.append(ys0)
+        buf_ya.append(ya0)
+        buf_yang.append(yang0)
+        buf_yh.append(r0_heats)
+
+        for k_i, idx in enumerate(init_indices):
+            merged = dict(r0_cands[idx])
+            merged["eval"] = r0_scores[k_i]
+            merged["th17_worst_army"] = r0_scores[k_i]["th17_worst_army"]
+            merged["heat_idx"] = len(archive_rows)
+            if merged.get("layout_hash"):
+                seen_layout_hashes.add(merged["layout_hash"])
+            archive_rows.append(merged)
+        save_checkpoint()
+
     critic = CriticEnsemble(num_armies=len(army_ids), n_folds=4, device=device)
 
     # -------------------------------------------------------------------------
-    # ROUNDS 1..R: RTX 4090 Co-Evolution Loop (Critic + Neural Attacker <-> Base Architect)
+    # ROUNDS start_round..end_round: RTX 4090 Co-Evolution Loop
     # -------------------------------------------------------------------------
-    for rnd in range(1, args.rounds + 1):
+    end_round = start_round + args.rounds - 1
+    for rnd in range(start_round, end_round + 1):
         X_all = np.concatenate(buf_x, axis=0)
         S_all = np.concatenate(buf_s, axis=0)
         YS_all = np.concatenate(buf_ys, axis=0)
         YA_all = np.concatenate(buf_ya, axis=0)
         YANG_all = np.concatenate(buf_yang, axis=0)
         YH_all = np.concatenate(buf_yh, axis=0)
-
-        # Save persistent replay buffer for multi-day resumption!
-        np.savez_compressed(
-            replay_path,
-            x=X_all,
-            s=S_all,
-            y_sum=YS_all,
-            y_army=YA_all,
-            y_ang=YANG_all,
-            y_heat=YH_all,
-            army_ids=np.array(army_ids),
-        )
 
         # 1. Train RTX 4090 Multi-Army UNet Defense Critic
         tc = time.time()
@@ -386,7 +477,7 @@ def main() -> None:
             X_all, YA_all, YANG_all, device=device, epochs=args.epochs, seed=args.seed + rnd * 59
         )
         print(
-            f"[Round {rnd}/{args.rounds}] RTX 4090 Trained on n={len(X_all)} bases ({time.time()-tc:.1f}s) | "
+            f"[Round {rnd}/{end_round}] RTX 4090 Trained on n={len(X_all)} bases ({time.time()-tc:.1f}s) | "
             f"Critic OOF rho={c_metrics.oof_spearman:+.3f} MAE={c_metrics.oof_score_mae:.1f} "
             f"army_MAE={c_metrics.oof_army_mae:.3f} heat_MSE={c_metrics.oof_heat_mse:.4f} | "
             f"Attacker loss={atk_loss:.3f}"
@@ -435,7 +526,7 @@ def main() -> None:
         ]
         if args.no_eq_tower:
             mut_cmd.append("--no-eq-tower")
-        print(f"[Round {rnd}/{args.rounds}] Mutating {args.mut_pool} hygiene-passing children...")
+        print(f"[Round {rnd}/{end_round}] Mutating {args.mut_pool} hygiene-passing children...")
         print(" ", run_cmd(mut_cmd))
 
         m_cands = read_jsonl(mut_dir / "candidates.jsonl")
@@ -487,7 +578,7 @@ def main() -> None:
         best_row = max(archive_rows, key=lambda r: float(r["eval"]["composite_score"]))
         be = best_row["eval"]
         print(
-            f"[Round {rnd}/{args.rounds}] Best Archive: {best_row['id']} ({best_row['style']}) | "
+            f"[Round {rnd}/{end_round}] Best Archive: {best_row['id']} ({best_row['style']}) | "
             f"score={be['composite_score']:.1f} | TH17 worst={be['th17_worst_3star']*100:.0f}% "
             f"mean={be['th17_mean_3star']*100:.0f}% stars={be['th17_avg_stars']:.2f} | "
             f"Dip 3*={be['dip_mean_3star']*100:.0f}% stars={be['dip_avg_stars']:.2f}"
@@ -506,7 +597,20 @@ def main() -> None:
                 "best_style": best_row["style"],
             }
         )
+        # Persist replay buffer + archive + summary at END of every round so zero bases are ever lost!
+        save_checkpoint()
 
+    # Final refit on the complete n_total replay buffer before saving checkpoint weights
+    X_fin, S_fin, YS_fin, YA_fin, _, YH_fin = save_checkpoint()
+    tc_fin = time.time()
+    fin_metrics = critic.fit(
+        X_fin, S_fin, YS_fin, YA_fin, YH_fin, epochs=args.epochs, seed=args.seed + (end_round + 1) * 31
+    )
+    print(
+        f"[Final Critic] RTX 4090 Trained on full n={len(X_fin)} bases ({time.time()-tc_fin:.1f}s) | "
+        f"Critic OOF rho={fin_metrics.oof_spearman:+.3f} MAE={fin_metrics.oof_score_mae:.1f} "
+        f"army_MAE={fin_metrics.oof_army_mae:.3f} heat_MSE={fin_metrics.oof_heat_mse:.4f}"
+    )
     # Save trained models
     torch.save([m.state_dict() for m in critic.models], out_dir / "critic_ensemble.pt")
 
@@ -592,7 +696,15 @@ def main() -> None:
     summary = {
         "elapsed_s": round(time.time() - t0, 1),
         "device": gpu_name,
+        "seed": args.seed,
         "total_evaluated": len(archive_rows),
+        "final_critic": {
+            "n_samples": len(archive_rows),
+            "oof_spearman": fin_metrics.oof_spearman,
+            "oof_score_mae": fin_metrics.oof_score_mae,
+            "oof_army_mae": fin_metrics.oof_army_mae,
+            "oof_heat_mse": fin_metrics.oof_heat_mse,
+        },
         "history": history,
         "champions": confirmed_results,
     }
