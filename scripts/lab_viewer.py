@@ -299,6 +299,24 @@ function drawBaseLayout(canvas, layout, includeHidden) {
       ctx.fill();
     }
   }
+  // Spell Tower Aura Rings (Rage 5.0t purple, Invis 4.5t cyan, Poison 5.0t orange, EQ 4.7t amber)
+  for (const b of (layout.buildings || [])) {
+    if (b.key !== "st") continue;
+    const mode = b.mode || "rage";
+    const r = mode === "invis" ? 4.5 : (mode === "eq" || mode === "quake") ? 4.7 : 5.0;
+    const col = mode === "invis" ? "rgba(56,189,248,0.85)" : mode === "rage" ? "rgba(192,132,252,0.85)" : mode === "poison" ? "rgba(251,146,60,0.80)" : "rgba(250,204,21,0.80)";
+    const fill = mode === "invis" ? "rgba(56,189,248,0.09)" : mode === "rage" ? "rgba(192,132,252,0.10)" : mode === "poison" ? "rgba(251,146,60,0.08)" : "rgba(250,204,21,0.08)";
+    ctx.save();
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.arc((b.x + 1.0) * cell, (b.y + 1.0) * cell, r * cell, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function renderBaseFilters() {
@@ -340,8 +358,28 @@ function renderSelectedBase() {
   $("selBaseTitle").textContent = b.id;
   $("selBaseBadge").innerHTML = `<span class="badge fam-${escHtml(fam)}">${escHtml(fam)}</span>`;
   drawBaseLayout($("baseCanvas"), b.layout || {}, showHidden);
+  const bldgs = (b.layout && b.layout.buildings) || [];
+  const DEF_KEYS = new Set(["th","cc","mono","scatter","firespitter","inferno","mgt","crafting","xbow","ric","mat","ad","bt","wt","at"]);
+  const stSummary = bldgs.filter(x => x.key === "st").map(st => {
+    const mode = st.mode || "rage";
+    const sx = st.x + 1.0, sy = st.y + 1.0;
+    const cnt = bldgs.filter(o => {
+      if (o === st || !DEF_KEYS.has(o.key)) return false;
+      if (mode === "invis" && (o.key === "bt" || o.key === "wt" || o.key === "at")) return false;
+      if (mode !== "invis" && o.key === "cc") return false;
+      const sz = B_SIZE[o.key] || 3, bx = o.x + sz / 2, by = o.y + sz / 2;
+      if (mode === "rage") {
+        const hh = Math.max(1, sz - 1) * 0.5;
+        return Math.hypot(Math.max(0, Math.abs(bx - sx) - hh), Math.max(0, Math.abs(by - sy) - hh)) <= 5.0;
+      }
+      if (mode === "invis") return Math.hypot(bx - sx, by - sy) <= 4.5;
+      return Math.hypot(bx - sx, by - sy) <= 6.5;
+    }).length;
+    return `${mode.toUpperCase()}@${st.x},${st.y} (${cnt} defs)`;
+  }).join(" · ") || "-";
   $("baseDetails").innerHTML = `
     <div class="kv"><span>MAP-Elites Cell</span><b>${escHtml(d.cell_label || m.cell_label || "-")}</b></div>
+    <div class="kv"><span>Spell Towers</span><b>${escHtml(stSummary)}</b></div>
     <div class="kv"><span>TH Centrality / Compartments / Core Spread</span><b>${(d.th_centrality ?? 0).toFixed(1)}t / ${escHtml(d.closed_compartments ?? "-")} / ${(d.core_spread ?? 0).toFixed(1)}t</b></div>
     <div class="kv"><span>Anchor Stars vs Evolved Stars</span><b>${(m.anchor_mean_stars ?? 0).toFixed(2)}★ vs ${(m.evolved_mean_stars ?? 0).toFixed(2)}★</b></div>
     <div class="kv"><span>Hygiene Audit</span><b>${a.passed ? "PASSED" : "LEGAL ONLY"} (score ${(a.hygiene_score ?? 0).toFixed(1)})</b></div>`;

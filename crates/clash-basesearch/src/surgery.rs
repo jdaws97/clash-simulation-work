@@ -1439,8 +1439,15 @@ pub fn propose_lab_surgical_neighbor(
         healer_heat: heat,
         ..WarCwlEval::default()
     };
+    let parent_st_ok = crate::audit::spell_towers_have_good_coverage(base, &catalog);
+    let parent_st_total: usize = base
+        .buildings
+        .iter()
+        .filter(|b| b.key == "st")
+        .map(|st| crate::audit::spell_tower_covered_count(base, st, &catalog).0)
+        .sum();
     let policy = strict_th17_policy();
-    for _attempt in 0..40 {
+    for _attempt in 0..48 {
         let mut cand = base.clone();
         let n_ops = if rng.chance(0.40) {
             1
@@ -1467,6 +1474,19 @@ pub fn propose_lab_surgical_neighbor(
         }
         if admit(cand.clone(), rules, Arc::clone(&catalog), &policy).is_err() {
             continue;
+        }
+        let cand_st_ok = crate::audit::spell_towers_have_good_coverage(&cand, &catalog);
+        if !cand_st_ok {
+            let cand_st_total: usize = cand
+                .buildings
+                .iter()
+                .filter(|b| b.key == "st")
+                .map(|st| crate::audit::spell_tower_covered_count(&cand, st, &catalog).0)
+                .sum();
+            // Never degrade Spell Tower coverage; if parent was weak, only accept strict improvement!
+            if parent_st_ok || cand_st_total <= parent_st_total {
+                continue;
+            }
         }
         let rep = audit_layout(&cand, &catalog);
         if require_hygiene && !rep.passed {

@@ -1608,6 +1608,183 @@ pub fn pack_th17_buildings(
         } else {
             &all_non_dead
         };
+        let score_st = |p: &PackGrid, x: i32, y: i32| -> f64 {
+            let cx = x as f64 + 1.0;
+            let cy = y as f64 + 1.0;
+            let ed = p.footprint_ext_dist(x, y, 2);
+            let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
+            let bait_pen = if map_edge < 9 {
+                -10_000.0 - (9 - map_edge) as f64 * 1_000.0
+            } else if map_edge < 11 {
+                -(11 - map_edge) as f64 * 35.0
+            } else {
+                18.0
+            };
+            let other_st_pen: f64 = p
+                .buildings
+                .iter()
+                .filter(|b| b.key == "st")
+                .map(|b| {
+                    let d = b.dist(cx, cy);
+                    if is_double_invis {
+                        if d < 2.8 {
+                            -35.0
+                        } else if d <= 6.8 {
+                            12.0
+                        } else {
+                            -2.5 * (d - 6.8)
+                        }
+                    } else if d < 6.5 {
+                        -45.0
+                    } else if d < 9.0 {
+                        -10.0
+                    } else {
+                        6.0
+                    }
+                })
+                .sum();
+            let arrow_mult = if st_mode == Mode::Invis { 2.5 } else { 1.8 };
+            let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * arrow_mult;
+
+            match st_mode {
+                Mode::Rage | Mode::Invis => {
+                    let mut value = 0.0;
+                    let mut count = 0usize;
+                    let mut covers_th = false;
+                    for (b, &(half, dps)) in p.buildings.iter().zip(&coverage) {
+                        let audit_eligible = if st_mode == Mode::Invis {
+                            matches!(
+                                b.key,
+                                "th" | "cc"
+                                    | "mono"
+                                    | "scatter"
+                                    | "inferno"
+                                    | "firespitter"
+                                    | "mgt"
+                                    | "xbow"
+                                    | "ric"
+                                    | "mat"
+                                    | "ad"
+                                    | "crafting"
+                            )
+                        } else {
+                            matches!(
+                                b.key,
+                                "th" | "mono"
+                                    | "scatter"
+                                    | "inferno"
+                                    | "firespitter"
+                                    | "mgt"
+                                    | "xbow"
+                                    | "ric"
+                                    | "mat"
+                                    | "ad"
+                                    | "bt"
+                                    | "wt"
+                                    | "at"
+                                    | "crafting"
+                            )
+                        };
+                        if !audit_eligible
+                            || !tower_reaches(st_mode, b.cx() - cx, b.cy() - cy, half)
+                        {
+                            continue;
+                        }
+                        count += 1;
+                        if b.key == "th" {
+                            covers_th = true;
+                        }
+                        let shared = p.buildings.iter().any(|prev| {
+                            prev.key == "st"
+                                && prev.mode == Some(st_mode)
+                                && tower_reaches(
+                                    st_mode,
+                                    b.cx() - prev.cx(),
+                                    b.cy() - prev.cy(),
+                                    half,
+                                )
+                        });
+                        let eff_dps = if b.key == "cc" { 240.0 } else { dps };
+                        let effect = if st_mode == Mode::Rage {
+                            0.65 * eff_dps
+                        } else {
+                            eff_dps
+                        };
+                        value += effect * if shared { 0.25 } else { 1.0 };
+                        if st_mode == Mode::Invis && b.key == "th" && !shared {
+                            value += 800.0;
+                        }
+                    }
+                    let sparse_pen = if st_mode == Mode::Rage {
+                        if count < 3 {
+                            1_200.0 + (3 - count) as f64 * 400.0
+                        } else if count == 3 {
+                            120.0
+                        } else {
+                            0.0
+                        }
+                    } else if count < 2 {
+                        1_400.0
+                    } else if count == 2 && !covers_th {
+                        650.0
+                    } else {
+                        0.0
+                    };
+                    let count_bonus =
+                        count as f64 * if st_mode == Mode::Invis { 65.0 } else { 55.0 };
+                    ed * 4.0 + bait_pen + count_bonus + value / 3.5 - sparse_pen + other_st_pen
+                        - arrow_pen
+                }
+                _ => {
+                    // Poison / EQ (9.0t trigger, 5.0t/4.7t splash): MUST sit inside a dense >=3-defense killbox!
+                    let mut count = 0usize;
+                    let mut value = 0.0;
+                    for (b, &(_, dps)) in p.buildings.iter().zip(&coverage) {
+                        if !matches!(
+                            b.key,
+                            "th" | "mono"
+                                | "scatter"
+                                | "inferno"
+                                | "firespitter"
+                                | "mgt"
+                                | "xbow"
+                                | "ric"
+                                | "mat"
+                                | "ad"
+                                | "bt"
+                                | "wt"
+                                | "at"
+                                | "crafting"
+                        ) {
+                            continue;
+                        }
+                        if b.dist(cx, cy) <= 6.5 {
+                            count += 1;
+                            value += dps;
+                        }
+                    }
+                    let sparse_pen = if count < 3 {
+                        900.0 + (3 - count) as f64 * 300.0
+                    } else {
+                        0.0
+                    };
+                    let anchor = if i == 0 { th_pos } else { mono_pos };
+                    let d_anc = (cx - anchor.0).hypot(cy - anchor.1);
+                    let d_cc = (cx - cc_pos.0).hypot(cy - cc_pos.1);
+                    let range_score = if (2.5..=6.2).contains(&d_anc) {
+                        22.0 - (d_anc - 4.2).abs() * 2.5
+                    } else {
+                        -3.5 * (d_anc - 4.2).abs()
+                    };
+                    let cc_bonus = if d_cc <= 7.0 { 8.0 } else { 0.0 };
+                    ed * 6.0 + bait_pen + (count as f64) * 42.0 + value / 6.0 - sparse_pen
+                        + range_score
+                        + cc_bonus
+                        + other_st_pen
+                        - arrow_pen
+                }
+            }
+        };
         let _ = place_in_rooms(
             &mut pack,
             skel,
@@ -1617,132 +1794,7 @@ pub fn pack_th17_buildings(
             Some(st_mode),
             true,
             rng,
-            |p, _, _, x, y| {
-                let cx = x as f64 + 1.0;
-                let cy = y as f64 + 1.0;
-                let ed = p.footprint_ext_dist(x, y, 2);
-                let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
-                // Edge depth is a structural filter. Cast timing is tested in battle.
-                let bait_pen = if map_edge < 9 {
-                    -10_000.0 - (9 - map_edge) as f64 * 1_000.0
-                } else if map_edge < 11 {
-                    -(11 - map_edge) as f64 * 55.0
-                } else {
-                    18.0
-                };
-                let other_st_pen: f64 = p
-                    .buildings
-                    .iter()
-                    .filter(|b| b.key == "st")
-                    .map(|b| {
-                        let d = b.dist(cx, cy);
-                        if is_double_invis {
-                            // Sequential Double-Invis core (like r18a & r18b!): ideal 3.2..=6.5t apart!
-                            if d < 2.8 {
-                                -35.0
-                            } else if d <= 6.8 {
-                                12.0
-                            } else {
-                                -2.5 * (d - 6.8)
-                            }
-                        } else if d < 6.5 {
-                            -45.0
-                        } else if d < 9.0 {
-                            -10.0
-                        } else {
-                            6.0
-                        }
-                    })
-                    .sum();
-                let arrow_mult = if st_mode == Mode::Invis { 4.2 } else { 2.8 };
-                let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * arrow_mult;
-
-                match st_mode {
-                    Mode::Rage | Mode::Invis => {
-                        let mut value = 0.0;
-                        let mut count = 0;
-                        for (b, &(half, dps)) in p.buildings.iter().zip(&coverage) {
-                            let audit_eligible = if st_mode == Mode::Invis {
-                                matches!(
-                                    b.key,
-                                    "th" | "cc"
-                                        | "mono"
-                                        | "scatter"
-                                        | "inferno"
-                                        | "firespitter"
-                                        | "mgt"
-                                        | "xbow"
-                                        | "ric"
-                                        | "mat"
-                                        | "ad"
-                                        | "crafting"
-                                )
-                            } else {
-                                matches!(
-                                    b.key,
-                                    "th" | "mono"
-                                        | "scatter"
-                                        | "inferno"
-                                        | "firespitter"
-                                        | "mgt"
-                                        | "xbow"
-                                        | "ric"
-                                        | "mat"
-                                        | "ad"
-                                        | "bt"
-                                        | "wt"
-                                        | "at"
-                                        | "crafting"
-                                )
-                            };
-                            if !audit_eligible
-                                || !tower_reaches(st_mode, b.cx() - cx, b.cy() - cy, half)
-                            {
-                                continue;
-                            }
-                            count += 1;
-                            let shared = p.buildings.iter().any(|prev| {
-                                prev.key == "st"
-                                    && prev.mode == Some(st_mode)
-                                    && tower_reaches(
-                                        st_mode,
-                                        b.cx() - prev.cx(),
-                                        b.cy() - prev.cy(),
-                                        half,
-                                    )
-                            });
-                            let eff_dps = if b.key == "cc" { 240.0 } else { dps };
-                            let effect = if st_mode == Mode::Rage {
-                                0.6 * eff_dps
-                            } else {
-                                eff_dps
-                            };
-                            value += effect * if shared { 0.15 } else { 1.0 };
-                            if st_mode == Mode::Invis && b.key == "th" && !shared {
-                                value += 650.0;
-                            }
-                        }
-                        let sparse = if count < 2 { 500.0 } else { 0.0 };
-                        ed * 5.0 + bait_pen + value / 10.0 - sparse + other_st_pen - arrow_pen
-                    }
-                    _ => {
-                        // Poison / EQ (9.0t trigger): guard TH/Monolith/CC killbox or central choke!
-                        let anchor = if i == 0 { th_pos } else { mono_pos };
-                        let d_anc = (cx - anchor.0).hypot(cy - anchor.1);
-                        let d_cc = (cx - cc_pos.0).hypot(cy - cc_pos.1);
-                        let range_score = if (3.0..=6.2).contains(&d_anc) {
-                            20.0 - (d_anc - 4.5).abs() * 2.5
-                        } else {
-                            -4.0 * (d_anc - 4.5).abs()
-                        };
-                        let cc_bonus = if d_cc <= 7.0 { 6.0 } else { 0.0 };
-                        let gap = p.min_bldg_gap(x, y, 2, true);
-                        let gap_score = if gap >= 1 { 5.0 } else { -6.0 };
-                        ed * 10.0 + bait_pen + range_score + cc_bonus + gap_score + other_st_pen
-                            - arrow_pen
-                    }
-                }
-            },
+            |p, _, _, x, y| score_st(p, x, y),
         )
         .or_else(|| {
             place_in_rooms(
@@ -1754,11 +1806,7 @@ pub fn pack_th17_buildings(
                 Some(st_mode),
                 true,
                 rng,
-                |p, _, _, x, y| {
-                    let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
-                    let pen = if map_edge < 9 { -10_000.0 } else { 0.0 };
-                    p.footprint_ext_dist(x, y, 2) * 8.0 + pen
-                },
+                |p, _, _, x, y| score_st(p, x, y),
             )
         })
         .or_else(|| {
@@ -1770,11 +1818,7 @@ pub fn pack_th17_buildings(
                 Some(st_mode),
                 true,
                 rng,
-                |p, _, x, y| {
-                    let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
-                    let pen = if map_edge < 9 { -10_000.0 } else { 0.0 };
-                    p.footprint_ext_dist(x, y, 2) * 8.0 + pen
-                },
+                |p, _, x, y| score_st(p, x, y),
             )
         });
     }

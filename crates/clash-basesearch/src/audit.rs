@@ -123,6 +123,96 @@ pub(crate) fn protected_core(key: &str) -> bool {
     )
 }
 
+/// Count how many key defenses/core structures fall inside a Spell Tower's effective aura
+/// using exact simulator geometry (Rage: 5.0t hitbox edge; Invis: 4.5t center; Poison/EQ: 6.5t core zone).
+/// Returns `(covered_count, covers_town_hall)`.
+pub fn spell_tower_covered_count(
+    layout: &Layout,
+    st: &clash_layout::model::BuildingPlacement,
+    catalog: &Catalog,
+) -> (usize, bool) {
+    let sx = st.position.0 as f64 + 1.0;
+    let sy = st.position.1 as f64 + 1.0;
+    let mode = st.mode.unwrap_or(clash_layout::model::Mode::Rage);
+    let mut count = 0usize;
+    let mut covers_th = false;
+    for b in &layout.buildings {
+        if b.id == st.id {
+            continue;
+        }
+        let eligible = match mode {
+            clash_layout::model::Mode::Invis => matches!(
+                b.key.as_str(),
+                "th" | "cc"
+                    | "mono"
+                    | "scatter"
+                    | "firespitter"
+                    | "inferno"
+                    | "mgt"
+                    | "crafting"
+                    | "xbow"
+                    | "ric"
+                    | "mat"
+                    | "ad"
+            ),
+            _ => matches!(
+                b.key.as_str(),
+                "th" | "mono"
+                    | "scatter"
+                    | "firespitter"
+                    | "inferno"
+                    | "mgt"
+                    | "crafting"
+                    | "xbow"
+                    | "ric"
+                    | "mat"
+                    | "ad"
+                    | "bt"
+                    | "wt"
+                    | "at"
+            ),
+        };
+        if !eligible {
+            continue;
+        }
+        let s = building_size(&b.key) as f64;
+        let bx = b.position.0 as f64 + s * 0.5;
+        let by = b.position.1 as f64 + s * 0.5;
+        let reached = match mode {
+            clash_layout::model::Mode::Rage | clash_layout::model::Mode::Invis => {
+                crate::packer::tower_reaches(
+                    mode,
+                    bx - sx,
+                    by - sy,
+                    crate::packer::half_hit(catalog, &b.key, s as i32),
+                )
+            }
+            _ => (bx - sx).hypot(by - sy) <= 6.5,
+        };
+        if reached {
+            count += 1;
+            if b.key == "th" {
+                covers_th = true;
+            }
+        }
+    }
+    (count, covers_th)
+}
+
+/// True when every Spell Tower on the layout covers a strong multi-defense cluster:
+/// - Rage: >= 3 defenses within 5.0t hitbox edge
+/// - Invis: >= 3 core buildings within 4.5t center (or >= 2 including Town Hall)
+/// - Poison / EQ: >= 3 defenses within 6.5t core engagement zone
+pub fn spell_towers_have_good_coverage(layout: &Layout, catalog: &Catalog) -> bool {
+    layout.buildings.iter().filter(|b| b.key == "st").all(|st| {
+        let (cnt, has_th) = spell_tower_covered_count(layout, st, catalog);
+        match st.mode.unwrap_or(clash_layout::model::Mode::Rage) {
+            clash_layout::model::Mode::Invis => cnt >= 3 || (cnt >= 2 && has_th),
+            _ => cnt >= 3,
+        }
+    })
+}
+
 /// Compute exact structural hygiene + tactical anti-dissection metrics for ANY `Layout`
 /// (works identically on our generated bases AND on real pro reference bases!).
 pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
@@ -550,85 +640,31 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         } else if st_edge < 11 {
             shallow_spell_towers += 1;
         }
-        if st.mode == Some(clash_layout::model::Mode::Rage) {
-            let raged = layout
-                .buildings
-                .iter()
-                .filter(|b| {
-                    b.id != st.id
-                        && matches!(
-                            b.key.as_str(),
-                            "th" | "mono"
-                                | "scatter"
-                                | "firespitter"
-                                | "inferno"
-                                | "mgt"
-                                | "crafting"
-                                | "xbow"
-                                | "ric"
-                                | "mat"
-                                | "ad"
-                                | "bt"
-                                | "wt"
-                                | "at"
-                        )
-                })
-                .filter(|b| {
-                    let s = building_size(&b.key) as f64;
-                    let bx = b.position.0 as f64 + s * 0.5;
-                    let by = b.position.1 as f64 + s * 0.5;
-                    crate::packer::tower_reaches(
-                        clash_layout::model::Mode::Rage,
-                        bx - sx,
-                        by - sy,
-                        crate::packer::half_hit(catalog, &b.key, s as i32),
-                    )
-                })
-                .count();
-            if raged < 2 {
-                failures.push(format!(
-                    "Rage Spell Tower covers only {raged} defense(s) within 5.0t (need >= 2)"
-                ));
+        let (covered, covers_th) = spell_tower_covered_count(layout, st, catalog);
+        match st.mode.unwrap_or(clash_layout::model::Mode::Rage) {
+            clash_layout::model::Mode::Rage => {
+                if covered < 3 {
+                    failures.push(format!(
+                        "Rage Spell Tower covers only {covered} defense(s) within 5.0t (need >= 3)"
+                    ));
+                }
             }
-        } else if st.mode == Some(clash_layout::model::Mode::Invis) {
-            let cloaked = layout
-                .buildings
-                .iter()
-                .filter(|b| {
-                    b.id != st.id
-                        && matches!(
-                            b.key.as_str(),
-                            "th" | "mono"
-                                | "scatter"
-                                | "firespitter"
-                                | "inferno"
-                                | "cc"
-                                | "mgt"
-                                | "crafting"
-                                | "xbow"
-                                | "ric"
-                                | "mat"
-                                | "ad"
-                        )
-                })
-                .filter(|b| {
-                    let s = building_size(&b.key) as f64;
-                    let bx = b.position.0 as f64 + s * 0.5;
-                    let by = b.position.1 as f64 + s * 0.5;
-                    crate::packer::tower_reaches(
-                        clash_layout::model::Mode::Invis,
-                        bx - sx,
-                        by - sy,
-                        crate::packer::half_hit(catalog, &b.key, s as i32),
-                    )
-                })
-                .count();
-            if cloaked < 2 {
-                failures.push(format!(
-                    "Invis Spell Tower cloaks only {cloaked} core/def building(s) within 4.5t (need >= 2)"
-                ));
+            clash_layout::model::Mode::Invis => {
+                if covered < 3 && !(covered >= 2 && covers_th) {
+                    failures.push(format!(
+                        "Invis Spell Tower cloaks only {covered} core/def building(s) within 4.5t (need >= 3 or >= 2 w/ TH)"
+                    ));
+                }
+            }
+            _ => {
+                if covered < 3 {
+                    failures.push(format!(
+                        "Poison/EQ Spell Tower guards only {covered} defense(s) within 6.5t (need >= 3)"
+                    ));
+                }
             }
         }
+        let _ = (sx, sy);
     }
 
     // Composite continuous structural score (for fast Tier-0 ranking among passing bases)
