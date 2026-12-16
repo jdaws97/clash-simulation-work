@@ -73,6 +73,9 @@ pub struct PackGrid {
     /// Distance outward from nearest wall tile (for contour-hugging trash ring!).
     pub wall_dist: [[i32; VILLAGE as usize]; VILLAGE as usize],
     pub buildings: Vec<PlacedBldg>,
+    /// Allow core placement with `ext_dist <= 5.0` inside preferred rooms/fallback
+    /// (true for open-channel freeform / diagonal topologies, false for strict Procedural).
+    pub relax_standoff: bool,
 }
 
 impl PackGrid {
@@ -135,6 +138,7 @@ impl PackGrid {
             ext_dist,
             wall_dist,
             buildings: Vec::with_capacity(100),
+            relax_standoff: false,
         }
     }
 
@@ -387,6 +391,31 @@ where
     if let Some((_, x, y)) = best {
         return Some(pack.place(skel, key, size, x, y, mode, is_core));
     }
+    // Relaxed second pass inside the SAME preferred rooms for open-channel / teaser / diamond
+    // topologies where the designed TH/Killbox pocket intentionally has ext_dist <= 5.0.
+    if pack.relax_standoff && crate::audit::protected_core(key) {
+        for &rid in rooms {
+            let Some(room) = skel.rooms.iter().find(|r| r.id == rid) else {
+                continue;
+            };
+            for y in room.y0..=(room.y1 - size + 1) {
+                for x in room.x0..=(room.x1 - size + 1) {
+                    if !pack.fits_inside_room(skel, rid, x, y, size) {
+                        continue;
+                    }
+                    let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
+                    let rim_pen = if is_key_def && edge < 6 { -400.0 } else { 0.0 };
+                    let s = score_fn(pack, skel, rid, x, y) + rim_pen + rng.next_f64() * 0.15;
+                    if best.is_none_or(|(bs, _, _)| s > bs) {
+                        best = Some((s, x, y));
+                    }
+                }
+            }
+        }
+        if let Some((_, x, y)) = best {
+            return Some(pack.place(skel, key, size, x, y, mode, is_core));
+        }
+    }
     None
 }
 
@@ -426,19 +455,21 @@ where
     }
     // Relaxed legality-only fallback for open-channel / teaser / diamond topologies
     // where exterior distance <= 5.0 is intentional.
-    for y in 2..(VILLAGE - size - 1) {
-        for x in 2..(VILLAGE - size - 1) {
-            if !pack.fits_interior_any(skel, x, y, size) {
-                continue;
-            }
-            let s = score_fn(pack, skel, x, y) + rng.next_f64() * 0.15;
-            if best.is_none_or(|(bs, _, _)| s > bs) {
-                best = Some((s, x, y));
+    if pack.relax_standoff {
+        for y in 2..(VILLAGE - size - 1) {
+            for x in 2..(VILLAGE - size - 1) {
+                if !pack.fits_interior_any(skel, x, y, size) {
+                    continue;
+                }
+                let s = score_fn(pack, skel, x, y) + rng.next_f64() * 0.15;
+                if best.is_none_or(|(bs, _, _)| s > bs) {
+                    best = Some((s, x, y));
+                }
             }
         }
-    }
-    if let Some((_, x, y)) = best {
-        return Some(pack.place(skel, key, size, x, y, mode, is_core));
+        if let Some((_, x, y)) = best {
+            return Some(pack.place(skel, key, size, x, y, mode, is_core));
+        }
     }
     None
 }
@@ -713,8 +744,10 @@ pub fn pack_th17_buildings(
     rng: &mut Rng64,
     catalog: &Catalog,
     squad_barracks: bool,
+    relax_standoff: bool,
 ) -> Result<PackGrid, String> {
     let mut pack = PackGrid::from_skeleton(skel);
+    pack.relax_standoff = relax_standoff;
 
     let rooms_of = |role: RoomRole| -> Vec<usize> {
         skel.rooms

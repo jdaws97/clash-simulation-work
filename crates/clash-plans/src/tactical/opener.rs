@@ -141,8 +141,10 @@ impl ArmyCapabilities {
                 "Healer" => healer_count += count,
                 "Wall Breaker" => wall_breaker_count += count,
                 "Super Wall Breaker" => super_wb_count += count,
-                "Minion" | "Archer" | "Barbarian" | "Super Barbarian" | "Wizard"
-                | "Baby Dragon" | "Goblin" => {
+                "Minion" | "Archer" | "Barbarian" | "Goblin" => {
+                    cleanup_candidates.push((name.clone(), count, housing as i64));
+                }
+                "Super Barbarian" | "Wizard" | "Baby Dragon" if count <= 2 => {
                     cleanup_candidates.push((name.clone(), count, housing as i64));
                 }
                 _ => {
@@ -1142,11 +1144,20 @@ fn giant_arrow_directive(ray: &GiantArrowRay) -> OpenerDirective {
         ray.deploy_pos.0 + 18.0 * ray.dir.0,
         ray.deploy_pos.1 + 18.0 * ray.dir.1,
     );
+    let target_key = if ray.ad_hits > 0 {
+        "ad"
+    } else if ray.sweeper_hits > 0 {
+        "sweeper"
+    } else if ray.spell_tower_hits > 0 {
+        "st"
+    } else {
+        "ad"
+    };
     OpenerDirective {
         kind: OpenerKind::GiantArrowQueen,
         deploy_pos: ray.deploy_pos,
         target_pos,
-        target_key: "ad".to_owned(),
+        target_key: target_key.to_owned(),
         invis_mask_centers: Vec::new(),
         invis_offset_pos: None,
         spirit_fox_synced: false,

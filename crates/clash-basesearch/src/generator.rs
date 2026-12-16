@@ -92,8 +92,13 @@ impl BaseDescriptor {
         let mut th_centrality = 0.0;
         let mut cores = Vec::new();
         for b in &layout.buildings {
-            let cx = f64::from(b.position.0) + 1.5;
-            let cy = f64::from(b.position.1) + 1.5;
+            let half = match b.key.as_str() {
+                "th" | "camp" | "workshop" | "herohall" => 2.0,
+                "inferno" | "st" | "sweeper" | "bh" | "banner" | "tesla" | "bob" => 1.0,
+                _ => 1.5,
+            };
+            let cx = f64::from(b.position.0) + half;
+            let cy = f64::from(b.position.1) + half;
             if b.key == "th" {
                 th_centrality = (cx - mid).hypot(cy - mid).clamp(0.0, 25.0);
             }

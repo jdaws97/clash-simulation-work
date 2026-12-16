@@ -197,8 +197,25 @@ input[type=range]{flex:1;min-width:160px;accent-color:var(--gold)}
 "use strict";
 const DATA = /*LAB_DATA*/{};
 const $ = id => document.getElementById(id);
+const escHtml = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 1400); };
-const copyText = txt => { navigator.clipboard?.writeText(txt).then(() => toast("Copied to clipboard")).catch(() => toast("Copy failed")); };
+const copyText = txt => {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast("Copied to clipboard")).catch(() => fallbackCopy(txt));
+  } else {
+    fallbackCopy(txt);
+  }
+};
+function fallbackCopy(txt) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(ok ? "Copied to clipboard" : "Copy failed");
+  } catch { toast("Copy failed"); }
+}
 
 // Tabs
 document.querySelectorAll(".tab").forEach(btn => {
@@ -220,14 +237,14 @@ const replays = DATA.replays || [];
 const matrix = DATA.matrix || {};
 
 const statItems = [
-  ["Rounds", hist.length || 1],
+  ["Rounds", hist.length],
   ["MAP-Elites Cells", bases.length],
   ["Armies (Anchors+Evo)", armies.length],
   ["Top Base Score", lastH.best_base_score != null ? lastH.best_base_score.toFixed(1) : (bases[0]?.psro_score?.toFixed?.(1) ?? "-")],
   ["Top Anchor Breaker", lastH.best_anchor_breaker != null ? "+" + lastH.best_anchor_breaker.toFixed(2) : "-"],
   ["Spot-Check Replays", replays.length],
 ];
-$("topStats").innerHTML = statItems.map(([k, v]) => `<div class="stat"><span>${k}</span><strong>${v}</strong></div>`).join("");
+$("topStats").innerHTML = statItems.map(([k, v]) => `<div class="stat"><span>${escHtml(k)}</span><strong>${escHtml(v)}</strong></div>`).join("");
 
 // ---- Tab 1: MAP-Elites Base Grid + 44x44 Village Canvas ----
 const B_SIZE = {th:4,camp:4,workshop:4,herohall:4,inferno:2,st:2,sweeper:2,bh:2,banner:2,tesla:2,bob:2};
@@ -271,13 +288,14 @@ function drawBaseLayout(canvas, layout, includeHidden) {
       ctx.fillText(lbl, (b.x + sz / 2) * cell, (b.y + sz / 2) * cell);
     }
   }
-  // Traps
+  // Traps (2x2 traps giant/giga center at +1.0, 1x1 traps center at +0.5)
   if (includeHidden) {
     for (const tr of (layout.traps || [])) {
       const col = tr.key === "giga" ? "#f43f5e" : tr.key === "tornado" ? "#38bdf8" : tr.key === "seeking" ? "#facc15" : "#fb923c";
+      const off = (tr.key === "giant" || tr.key === "giga") ? 1.0 : 0.5;
       ctx.fillStyle = col;
       ctx.beginPath();
-      ctx.arc((tr.x + 0.5) * cell, (tr.y + 0.5) * cell, cell * 0.36, 0, Math.PI * 2);
+      ctx.arc((tr.x + off) * cell, (tr.y + off) * cell, cell * (off > 0.5 ? 0.55 : 0.36), 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -285,7 +303,7 @@ function drawBaseLayout(canvas, layout, includeHidden) {
 
 function renderBaseFilters() {
   const fams = ["all", ...Array.from(new Set(bases.map(b => b.family || "custom")))];
-  $("famFilters").innerHTML = fams.map(f => `<button class="${f === activeFam ? "active" : ""}" data-fam="${f}">${f}</button>`).join("");
+  $("famFilters").innerHTML = fams.map(f => `<button class="${f === activeFam ? "active" : ""}" data-fam="${escHtml(f)}">${escHtml(f)}</button>`).join("");
   $("famFilters").querySelectorAll("button").forEach(btn => btn.onclick = () => { activeFam = btn.dataset.fam; renderBaseFilters(); renderBaseCards(); });
 }
 
@@ -299,10 +317,10 @@ function renderBaseCards() {
     const cell = b.descriptor?.cell_label || m.cell_label || "cell";
     return `<div class="card ${i === selBaseIdx ? "sel" : ""}" data-idx="${i}">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-        <strong style="font-size:13px">${b.id}</strong>
-        <span class="badge fam-${fam}">${fam}</span>
+        <strong style="font-size:13px">${escHtml(b.id)}</strong>
+        <span class="badge fam-${escHtml(fam)}">${escHtml(fam)}</span>
       </div>
-      <div style="font-size:11px;color:var(--muted);margin-top:3px">${cell}</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:3px">${escHtml(cell)}</div>
       <div class="kv"><span>PSRO Score</span><b>${(b.psro_score ?? m.defense_score ?? 0).toFixed(1)}</b></div>
       <div class="kv"><span>Mean / Worst ★</span><b>${(m.mean_stars ?? 0).toFixed(2)} / ${(m.worst_stars ?? 0).toFixed(2)}</b></div>
       <div class="kv"><span>Hold %</span><b>${((m.hold_rate ?? 0) * 100).toFixed(0)}%</b></div>
@@ -318,12 +336,13 @@ function renderSelectedBase() {
   const m = b.metrics || {};
   const d = b.descriptor || {};
   const a = b.audit || {};
+  const fam = b.family || "custom";
   $("selBaseTitle").textContent = b.id;
-  $("selBaseBadge").innerHTML = `<span class="badge fam-${b.family || "custom"}">${b.family || "custom"}</span>`;
+  $("selBaseBadge").innerHTML = `<span class="badge fam-${escHtml(fam)}">${escHtml(fam)}</span>`;
   drawBaseLayout($("baseCanvas"), b.layout || {}, showHidden);
   $("baseDetails").innerHTML = `
-    <div class="kv"><span>MAP-Elites Cell</span><b>${d.cell_label || "-"}</b></div>
-    <div class="kv"><span>TH Centrality / Compartments / Core Spread</span><b>${(d.th_centrality ?? 0).toFixed(1)}t / ${d.closed_compartments ?? "-"} / ${(d.core_spread ?? 0).toFixed(1)}t</b></div>
+    <div class="kv"><span>MAP-Elites Cell</span><b>${escHtml(d.cell_label || m.cell_label || "-")}</b></div>
+    <div class="kv"><span>TH Centrality / Compartments / Core Spread</span><b>${(d.th_centrality ?? 0).toFixed(1)}t / ${escHtml(d.closed_compartments ?? "-")} / ${(d.core_spread ?? 0).toFixed(1)}t</b></div>
     <div class="kv"><span>Anchor Stars vs Evolved Stars</span><b>${(m.anchor_mean_stars ?? 0).toFixed(2)}★ vs ${(m.evolved_mean_stars ?? 0).toFixed(2)}★</b></div>
     <div class="kv"><span>Hygiene Audit</span><b>${a.passed ? "PASSED" : "LEGAL ONLY"} (score ${(a.hygiene_score ?? 0).toFixed(1)})</b></div>`;
 }
@@ -350,14 +369,14 @@ function renderArmies() {
     const breaker = Number(m.anchor_breaker_bonus ?? 0);
     return `<div class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-        <strong>${a.id}</strong>
+        <strong>${escHtml(a.id)}</strong>
         <span class="badge ${a.is_anchor ? "fam-anchor" : "fam-evo"}">${a.is_anchor ? "meta anchor" : "evolved"}</span>
       </div>
-      <div style="font-size:11px;color:var(--muted);margin:3px 0 6px">${a.niche_key || m.niche_key || "-"}</div>
+      <div style="font-size:11px;color:var(--muted);margin:3px 0 6px">${escHtml(a.niche_key || m.niche_key || "-")}</div>
       <div class="kv"><span>Offense / PSRO Score</span><b>${(a.psro_score ?? m.offense_score ?? 0).toFixed(1)}</b></div>
       <div class="kv"><span>Mean ★ / 3★ Rate / Dest</span><b>${(m.mean_stars ?? 0).toFixed(2)}★ / ${((m.three_star_rate ?? 0) * 100).toFixed(0)}% / ${(m.mean_destruction ?? 0).toFixed(1)}%</b></div>
       ${!a.is_anchor ? `<div class="kv"><span>Anchor-Breaker Bonus</span><b style="color:${breaker > 0 ? "var(--green)" : "var(--muted)"}">+${breaker.toFixed(2)}</b></div>` : ""}
-      <div class="recipe">${recipe.replace(/</g, "&lt;")}</div>
+      <div class="recipe">${escHtml(recipe)}</div>
       <div style="margin-top:8px"><button data-copy-army="${idx}">Copy Recipe</button></div>
     </div>`;
   }).join("");
@@ -379,12 +398,12 @@ function renderMatrix() {
   let html = "<table><thead><tr><th>Base (Family · Nash w)</th>";
   ma.forEach((a, ai) => {
     const w = wa[ai] != null ? `<br><small>w=${(wa[ai] * 100).toFixed(0)}%</small>` : "";
-    html += `<th title="${a.niche_key}">${a.id}${a.is_anchor ? " ★" : ""}${w}</th>`;
+    html += `<th title="${escHtml(a.niche_key)}">${escHtml(a.id)}${a.is_anchor ? " ★" : ""}${w}</th>`;
   });
   html += "<th>Def Score</th></tr></thead><tbody>";
   mb.forEach((b, bi) => {
     const w = wb[bi] != null ? ` · w=${(wb[bi] * 100).toFixed(0)}%` : "";
-    html += `<tr><td class="row-hdr">${b.id} <span class="badge fam-${b.family}">${b.family}</span><small style="color:var(--muted)">${w}</small></td>`;
+    html += `<tr><td class="row-hdr">${escHtml(b.id)} <span class="badge fam-${escHtml(b.family)}">${escHtml(b.family)}</span><small style="color:var(--muted)">${w}</small></td>`;
     ma.forEach((a, ai) => {
       const c = cells[bi]?.[ai];
       if (!c) { html += "<td>-</td>"; return; }
@@ -431,7 +450,7 @@ function decodeReplay(rec) {
       else if (u.length === 6) { tx = u[4]; ty = u[5]; }
       else if (u.length === 7) { tx = u[4]; ty = u[5]; invis = !!u[6]; }
       else if (u.length >= 8) { tx = u[4]; ty = u[5]; invis = !!u[6]; maxHp = u[7]; }
-      return {id: u[0], x: u[1], y: u[2], hp: u[3], maxHp, tx, ty, invis, ...def};
+      return {...def, id: u[0], x: u[1], y: u[2], hp: u[3], maxHp, tx, ty, invis};
     });
     decoded.push({
       t: f.t, destruction: curDest, stars: curStars,
@@ -456,11 +475,11 @@ function drawReplayFrame() {
     ctx.fillRect(w[0] * cell + 1, w[1] * cell + 1, cell - 2, cell - 2);
   });
 
-  // Buildings
+  // Buildings (ReplayTrace emits top-left village coordinates b.x, b.y)
   for (const b of (tr.buildings || [])) {
     const hp = f.bHp.get(b.id) ?? b.max_hp;
     const alive = hp > 0.5;
-    const x0 = (b.x - b.w / 2) * cell, y0 = (b.y - b.h / 2) * cell;
+    const x0 = b.x * cell, y0 = b.y * cell;
     ctx.fillStyle = !alive ? "#1e293b" : b.is_th ? "#facc15" : b.is_cc ? "#38bdf8" : b.is_defense ? "#f97316" : "#475569";
     ctx.globalAlpha = alive ? 0.85 : 0.35;
     ctx.fillRect(x0 + 1, y0 + 1, b.w * cell - 2, b.h * cell - 2);
@@ -511,7 +530,7 @@ function drawReplayFrame() {
   $("rpScrub").value = rpIdx;
   $("rpHeader").textContent = `${rpCur.rec.base_id} vs ${rpCur.rec.army_id}`;
   $("rpMeta").innerHTML = `
-    <div class="kv"><span>Reason</span><b>${rpCur.rec.reason}</b></div>
+    <div class="kv"><span>Reason</span><b>${escHtml(rpCur.rec.reason)}</b></div>
     <div class="kv"><span>Clock</span><b>${f.t.toFixed(2)}s / ${(tr.duration_s ?? 180).toFixed(1)}s</b></div>
     <div class="kv"><span>Live Score</span><b>${f.stars}★ · ${f.destruction.toFixed(1)}%</b></div>
     <div class="kv"><span>Final Result</span><b>${rpCur.rec.stars}★ · ${rpCur.rec.destruction.toFixed(1)}%</b></div>
@@ -526,16 +545,16 @@ function loadReplay(idx) {
   rpFrames = rpCur.frames;
   rpIdx = 0;
   $("rpScrub").max = Math.max(0, rpFrames.length - 1);
-  $("rpEvents").innerHTML = rpCur.allEvents.map(e => `<div class="ev"><b>${e.t.toFixed(1)}s</b> [${e.kind}] ${e.label}</div>`).join("") || "<div class='ev'>No milestone events recorded.</div>";
+  $("rpEvents").innerHTML = rpCur.allEvents.map(e => `<div class="ev"><b>${e.t.toFixed(1)}s</b> [${escHtml(e.kind)}] ${escHtml(e.label)}</div>`).join("") || "<div class='ev'>No milestone events recorded.</div>";
   drawReplayFrame();
 }
 
 if (replays.length) {
-  $("replaySelect").innerHTML = replays.map((r, i) => `<option value="${i}">${r.reason}: ${r.base_id} vs ${r.army_id} (${r.stars}★ ${r.destruction.toFixed(0)}%)</option>`).join("");
+  $("replaySelect").innerHTML = replays.map((r, i) => `<option value="${i}">${escHtml(r.reason)}: ${escHtml(r.base_id)} vs ${escHtml(r.army_id)} (${r.stars}★ ${r.destruction.toFixed(0)}%)</option>`).join("");
   $("replaySelect").onchange = e => loadReplay(Number(e.target.value));
   $("rpScrub").oninput = e => { rpIdx = Number(e.target.value); drawReplayFrame(); };
   $("rpPrev").onclick = () => { stopReplay(); rpIdx = Math.max(0, rpIdx - 1); drawReplayFrame(); };
-  $("rpNext").onclick = () => { stopReplay(); rpIdx = Math.min(rpFrames.length - 1, rpIdx + 1); drawReplayFrame(); };
+  $("rpNext").onclick = () => { stopReplay(); rpIdx = Math.min(Math.max(0, rpFrames.length - 1), rpIdx + 1); drawReplayFrame(); };
   $("rpPlay").onclick = () => {
     if (rpPlaying) { stopReplay(); return; }
     if (rpIdx >= rpFrames.length - 1) rpIdx = 0;

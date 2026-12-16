@@ -254,6 +254,8 @@ pub fn compile_candidate(
                     if *h > 0 {
                         let count = *h;
                         *h = 0;
+                        // Healers cannot heal a flying Grand Warden; ensure ground mode for Warden Walk.
+                        put(&mut plan, "warden_mode", string("ground"));
                         let mut hs = step_obj(
                             "opener_healers",
                             "deploy",
@@ -616,6 +618,8 @@ pub fn compile_candidate(
                     if *h > 0 {
                         let count = *h;
                         *h = 0;
+                        // Healers cannot heal a flying Grand Warden; ensure ground mode for Warden Walk.
+                        put(&mut plan, "warden_mode", string("ground"));
                         let mut hs = step_obj(
                             "opener_qc_healers",
                             "deploy",
@@ -1057,7 +1061,12 @@ pub fn compile_candidate(
                     trigger_after("funnel_hero", 1.0 + 0.5 * react),
                 );
                 put(&mut ga, "equipment", array([string("Giant Arrow")]));
-                put(&mut ga, "aim", string("building:ad"));
+                let ga_aim = if decision.giant_arrow_deploy_pos.is_some() {
+                    "building:ad"
+                } else {
+                    "arrow"
+                };
+                put(&mut ga, "aim", string(ga_aim));
                 steps.push(ga);
             }
             // Fire Dragon Duke's Rocket Backpack if equipped on flank funnel.
@@ -2130,9 +2139,34 @@ pub fn compile_candidate(
         }
     }
 
-    let main_ref = main_start_id
-        .clone()
-        .unwrap_or_else(|| "main_wave_0".to_owned());
+    let main_ref = match main_start_id.clone() {
+        Some(id) => id,
+        None => {
+            // Fall back to the first emitted main-group deploy step (or any deploy step)
+            // so dependent Phase 4/5 steps never reference a missing `"main_wave_0"` ID.
+            let fallback_idx = steps
+                .iter()
+                .position(|s| {
+                    s.get("action").and_then(Json::opt_str) == Some("deploy")
+                        && s.get("group").and_then(Json::opt_str) == Some("main")
+                })
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .position(|s| s.get("action").and_then(Json::opt_str) == Some("deploy"))
+                });
+            if let Some(idx) = fallback_idx {
+                put(&mut steps[idx], "primary", Json::Bool(true));
+                steps[idx]
+                    .get("id")
+                    .and_then(Json::opt_str)
+                    .unwrap_or("main_wave_0")
+                    .to_owned()
+            } else {
+                "main_wave_0".to_owned()
+            }
+        }
+    };
     phases.push(TacticalPhaseSpec {
         window: format!(
             "0:{:02}–1:{:02}",
@@ -2149,7 +2183,10 @@ pub fn compile_candidate(
     // =========================================================================
     // PHASE 4: REACTIVE CORE SPELLS & TACTICAL HERO EQUIPMENT ABILITIES
     // =========================================================================
-    if caps.has_eternal_tome || caps.has_heroic_torch {
+    let has_opener_fireball = steps
+        .iter()
+        .any(|s| s.get("id").and_then(Json::opt_str) == Some("opener_fireball"));
+    if (caps.has_eternal_tome || caps.has_heroic_torch) && !has_opener_fireball {
         let tome_when = if let Some(blimp_id) = &blimp_step_id {
             trigger_any(vec![
                 trigger_after(blimp_id, 2.5 + 0.5 * react),
@@ -2382,13 +2419,16 @@ pub fn compile_candidate(
             "Rage Spell",
             "group:main",
             "main",
-            trigger_all(vec![
-                trigger_kv("group_inside", string("main")),
-                trigger_after(&main_ref, 9.5 * tempo),
-                trigger_any(vec![
-                    trigger_kv("destruction", Json::Num(28.0)),
-                    trigger_after(&main_ref, 12.5 * tempo),
+            trigger_any(vec![
+                trigger_all(vec![
+                    trigger_kv("group_inside", string("main")),
+                    trigger_after(&main_ref, 9.5 * tempo),
+                    trigger_any(vec![
+                        trigger_kv("destruction", Json::Num(28.0)),
+                        trigger_after(&main_ref, 12.5 * tempo),
+                    ]),
                 ]),
+                trigger_after(&main_ref, 22.0 * tempo),
             ]),
         );
         put(&mut rg, "every", Json::Num(16.0 * tempo));
@@ -2404,9 +2444,12 @@ pub fn compile_candidate(
             "Totem Spell",
             "threat:main",
             "main",
-            trigger_all(vec![
-                trigger_kv("group_inside", string("main")),
-                trigger_after(&main_ref, 9.5 * tempo),
+            trigger_any(vec![
+                trigger_all(vec![
+                    trigger_kv("group_inside", string("main")),
+                    trigger_after(&main_ref, 9.5 * tempo),
+                ]),
+                trigger_after(&main_ref, 20.0 * tempo),
             ]),
         );
         let totem_cadence = if caps.totem_count >= 8 {
@@ -2429,14 +2472,17 @@ pub fn compile_candidate(
             "Freeze Spell",
             "threat:main",
             "main",
-            trigger_all(vec![
-                trigger_kv("group_inside", string("main")),
-                trigger_after(&main_ref, 11.5 * tempo),
-                trigger_any(vec![
-                    trigger_kv("destruction", Json::Num(28.0)),
-                    trigger_near_th("main", 10.5),
-                    trigger_after(&main_ref, 14.0 * tempo),
+            trigger_any(vec![
+                trigger_all(vec![
+                    trigger_kv("group_inside", string("main")),
+                    trigger_after(&main_ref, 11.5 * tempo),
+                    trigger_any(vec![
+                        trigger_kv("destruction", Json::Num(28.0)),
+                        trigger_near_th("main", 10.5),
+                        trigger_after(&main_ref, 14.0 * tempo),
+                    ]),
                 ]),
+                trigger_after(&main_ref, 24.0 * tempo),
             ]),
         );
         put(&mut fr, "every", Json::Num(8.5 * tempo));

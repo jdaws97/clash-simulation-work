@@ -171,7 +171,7 @@ fn field_kind_label(tag: &Tag) -> Option<&'static str> {
         Tag::Poison | Tag::DefPoison => Some("poison"),
         Tag::Invis | Tag::DefInvis => Some("invis"),
         Tag::Jump => Some("jump"),
-        Tag::Overgrowth => Some("overgrowth"),
+        Tag::Overgrowth | Tag::TeslaOvergrowth => Some("overgrowth"),
         Tag::Heal => Some("heal"),
         Tag::Haste => Some("haste"),
         Tag::Clone => Some("clone"),

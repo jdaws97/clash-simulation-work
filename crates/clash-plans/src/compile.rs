@@ -2568,6 +2568,15 @@ impl Compiler<'_> {
                 }
             }
         }
+        for item in plan.at("cc_troops").arr() {
+            if let Some(name) = item.opt_str() {
+                if let Ok(record) = self.record(name) {
+                    if !matches!(text(record, "kind", ""), "troop" | "super_troop") {
+                        problems.push(format!("{name} is not a Clan Castle troop"));
+                    }
+                }
+            }
+        }
         if let Err(error) = self.legal_inner(plan, &mut problems) {
             problems.push(error);
         }

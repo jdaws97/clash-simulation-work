@@ -35,7 +35,7 @@ fn set_wall(skel: &mut WallSkeleton, x: i32, y: i32, budget: usize) {
         return;
     }
     let (ux, uy) = (x as usize, y as usize);
-    if !skel.grid[uy][ux] && skel.wall_count < budget {
+    if !skel.grid[uy][ux] && skel.wall_count < budget && !skel.would_make_2x2(x, y) {
         skel.grid[uy][ux] = true;
         skel.wall_count += 1;
     }
@@ -213,11 +213,11 @@ pub fn build_diagonal_skeleton(rng: &mut Rng64) -> WallSkeleton {
             budget,
         );
 
-        // 4 outer corner bastions flanking the diagonal facets
-        draw_rect_pocket(&mut skel, 6, 6, 13, 13, Some(0), budget);
-        draw_rect_pocket(&mut skel, 30, 6, 37, 13, Some(1), budget);
-        draw_rect_pocket(&mut skel, 6, 30, 13, 37, Some(3), budget);
-        draw_rect_pocket(&mut skel, 30, 30, 37, 37, Some(2), budget);
+        // 4 outer corner bastions pulled clear of the r_outer=14 diagonal facets
+        draw_rect_pocket(&mut skel, 5, 5, 11, 11, Some(0), budget);
+        draw_rect_pocket(&mut skel, 32, 5, 38, 11, Some(1), budget);
+        draw_rect_pocket(&mut skel, 5, 32, 11, 38, Some(3), budget);
+        draw_rect_pocket(&mut skel, 32, 32, 38, 38, Some(2), budget);
 
         // Core + 4 cardinal diamond wedges + 4 corner flank rooms
         planned.push((cx - 4, cy - 4, cx + 5, cy + 5, RoomRole::TownHall, false));
@@ -253,10 +253,10 @@ pub fn build_diagonal_skeleton(rng: &mut Rng64) -> WallSkeleton {
             RoomRole::OuterWing,
             open_edge.is_some(),
         ));
-        planned.push((7, 7, 12, 12, RoomRole::OuterWing, true));
-        planned.push((31, 7, 36, 12, RoomRole::OuterWing, true));
-        planned.push((7, 31, 12, 36, RoomRole::OuterWing, true));
-        planned.push((31, 31, 36, 36, RoomRole::OuterWing, true));
+        planned.push((6, 6, 10, 10, RoomRole::OuterWing, true));
+        planned.push((33, 6, 37, 10, RoomRole::OuterWing, true));
+        planned.push((6, 33, 10, 37, RoomRole::OuterWing, true));
+        planned.push((33, 33, 37, 37, RoomRole::OuterWing, true));
     } else {
         // Twin Diagonal Diamonds offset along a 45-degree axis + twin off-axis diamond wings
         // (Anti-2-Star / Split-Core Diamond Fortress, ~270 structural walls).

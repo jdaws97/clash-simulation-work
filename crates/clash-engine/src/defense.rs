@@ -811,6 +811,8 @@ pub fn act(battle: &mut Battle, owner: BuildingId) {
     if battle.building(owner).disabled(t) {
         let w = weapon_mut(battle, owner);
         w.lock_time = 0.0;
+        w.extra.trigger = None;
+        w.extra.hit_triggers.clear();
         if w.kind != Tag::Eagle {
             w.burst_left = 0;
         }
@@ -2246,6 +2248,7 @@ pub fn hook_impact(battle: &mut Battle, pending: Pending) {
             }
         }
     }
+    let prev_bucket = battle.bucket_of(target);
     let unit = battle.unit_mut(target);
     unit.x = nx;
     unit.y = ny;
@@ -2253,6 +2256,7 @@ pub fn hook_impact(battle: &mut Battle, pending: Pending) {
     unit.target = None;
     units::reset_beam(unit);
     if target.team == Team::Atk {
+        battle.update_bucket(target, prev_bucket);
         battle.buckets_dirty = true;
     }
     battle.record_replay_event("ability", nx, ny, "Hook Pull");
@@ -2264,9 +2268,10 @@ pub fn ricochet_impact(battle: &mut Battle, pending: Pending) {
         return;
     };
     let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
-    if battle.unit(target).indirect_targetable(battle) {
-        battle.hit_unit(target, pending.damage, None, "normal", None);
+    if !battle.unit(target).indirect_targetable(battle) {
+        return;
     }
+    battle.hit_unit(target, pending.damage, None, "normal", None);
     let mut best = None;
     let mut best_distance = bounce_range;
     let mut near = std::mem::take(&mut battle.defense_scratch);
@@ -2373,9 +2378,10 @@ pub fn super_wizard_impact(battle: &mut Battle, pending: Pending) {
         return;
     };
     let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
-    if battle.unit(target).indirect_targetable(battle) {
-        battle.hit_unit(target, pending.damage, None, "normal", None);
+    if !battle.unit(target).indirect_targetable(battle) {
+        return;
     }
+    battle.hit_unit(target, pending.damage, None, "normal", None);
     let mut hit = vec![target.id];
     let mut near = std::mem::take(&mut battle.defense_scratch);
     for _ in 0..chain {

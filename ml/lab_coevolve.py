@@ -136,13 +136,13 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def solve_zero_sum_nash(
-    payoff_attacker: list[list[float]], iters: int = 200
+    payoff_attacker: list[list[float]], iters: int = 1600
 ) -> tuple[list[float], list[float]]:
     """Approximate Nash mixed strategies for a zero-sum Bases x Armies matrix.
 
     `payoff_attacker[b][a]` is the attacker's payoff (higher = better for army `a`,
-    worse for base `b`). Uses deterministic multiplicative-weights updates (zero
-    external dependencies) so PSRO weights focus pressure on hard counters.
+    worse for base `b`). Uses Hedge multiplicative-weights updates with per-player
+    optimal learning rates and tail-half iterate averaging for tight convergence.
     """
     n_bases = len(payoff_attacker)
     if n_bases == 0:
@@ -151,7 +151,6 @@ def solve_zero_sum_nash(
     if n_armies == 0:
         return ([1.0 / n_bases] * n_bases, [])
 
-    # Normalize payoffs into [0, 1] for stable exponential weights.
     flat = [v for row in payoff_attacker for v in row]
     lo, hi = min(flat), max(flat)
     span = max(hi - lo, 1e-6)
@@ -161,37 +160,39 @@ def solve_zero_sum_nash(
     w_a = [1.0 / n_armies] * n_armies
     avg_b = [0.0] * n_bases
     avg_a = [0.0] * n_armies
-    eta = 0.35 / math.sqrt(max(iters, 1))
+    eta_b = math.sqrt(2.0 * math.log(max(n_bases, 2)) / max(iters, 1)) * 2.5
+    eta_a = math.sqrt(2.0 * math.log(max(n_armies, 2)) / max(iters, 1)) * 2.5
+    warmup = iters // 2
+    samples = 0
 
-    for _ in range(iters):
-        # Expected attacker payoff per base against current army mixture (defender minimizes).
+    for step in range(iters):
         exp_b = [
             sum(norm[b][a] * w_a[a] for a in range(n_armies)) for b in range(n_bases)
         ]
-        # Expected attacker payoff per army against current base mixture (attacker maximizes).
         exp_a = [
             sum(norm[b][a] * w_b[b] for b in range(n_bases)) for a in range(n_armies)
         ]
 
-        # Multiplicative update with log-sum-exp shift for numerical stability.
-        b_logits = [-eta * v for v in exp_b]
+        b_logits = [-eta_b * v for v in exp_b]
         b_max = max(b_logits)
         w_b = [w_b[i] * math.exp(b_logits[i] - b_max) for i in range(n_bases)]
         sb = sum(w_b) or 1.0
         w_b = [x / sb for x in w_b]
 
-        a_logits = [eta * v for v in exp_a]
+        a_logits = [eta_a * v for v in exp_a]
         a_max = max(a_logits)
         w_a = [w_a[j] * math.exp(a_logits[j] - a_max) for j in range(n_armies)]
         sa = sum(w_a) or 1.0
         w_a = [x / sa for x in w_a]
 
-        for i in range(n_bases):
-            avg_b[i] += w_b[i]
-        for j in range(n_armies):
-            avg_a[j] += w_a[j]
+        if step >= warmup:
+            samples += 1
+            for i in range(n_bases):
+                avg_b[i] += w_b[i]
+            for j in range(n_armies):
+                avg_a[j] += w_a[j]
 
-    inv = 1.0 / max(iters, 1)
+    inv = 1.0 / max(samples, 1)
     return ([x * inv for x in avg_b], [x * inv for x in avg_a])
 
 
@@ -238,10 +239,28 @@ def update_map_elites_bases(
     nash_base_scores: list[float],
     round_idx: int,
 ) -> int:
-    """Insert or replace MAP-Elites base archive cells; returns count of improvements."""
+    """Refresh re-evaluated incumbents, then insert or replace MAP-Elites cells."""
     by_id = {b["id"]: b for b in evaluated_bases}
+    summaries = matrix_report.get("bases", [])
+
+    # Pass 1: Unconditionally refresh incumbents that were re-evaluated in this round
+    # so weak early-round elites never retain stale high-water marks against stronger pools.
+    eval_by_id: dict[str, tuple[float, dict[str, Any]]] = {}
+    for idx, summary in enumerate(summaries):
+        score = float(nash_base_scores[idx]) if idx < len(nash_base_scores) else float(summary["defense_score"])
+        eval_by_id[summary["id"]] = (score, summary)
+    for cell, entry in list(archive.items()):
+        eid = entry.get("id")
+        if eid in eval_by_id:
+            new_score, new_summary = eval_by_id[eid]
+            entry["psro_score"] = new_score
+            entry["metrics"] = new_summary
+            if new_summary.get("cell_label"):
+                entry.setdefault("descriptor", {})["cell_label"] = new_summary["cell_label"]
+
+    # Pass 2: Insert new cells or replace incumbents when a challenger scores strictly higher.
     improved = 0
-    for idx, summary in enumerate(matrix_report.get("bases", [])):
+    for idx, summary in enumerate(summaries):
         bid = summary["id"]
         rec = by_id.get(bid)
         if rec is None:
@@ -249,11 +268,12 @@ def update_map_elites_bases(
         cell = str(summary.get("cell_label") or rec.get("descriptor", {}).get("cell_label") or "unknown")
         score = float(nash_base_scores[idx]) if idx < len(nash_base_scores) else float(summary["defense_score"])
         prev = archive.get(cell)
-        if prev is None or score > float(prev.get("psro_score", -1.0)):
+        if prev is None or (prev.get("id") != bid and score > float(prev.get("psro_score", -1.0))):
             entry = dict(rec)
             entry["psro_score"] = score
             entry["round_found"] = round_idx
             entry["metrics"] = summary
+            entry.setdefault("descriptor", {})["cell_label"] = cell
             archive[cell] = entry
             improved += 1
     return improved
@@ -265,11 +285,36 @@ def update_diverse_armies(
     matrix_report: dict[str, Any],
     nash_army_scores: list[float],
     round_idx: int,
+    anchors: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Update diverse evolved army archive keyed by niche_key; skips frozen anchors."""
+    """Refresh re-evaluated incumbents + frozen anchors, then update evolved army niches."""
     by_id = {a["id"]: a for a in evaluated_armies}
+    summaries = matrix_report.get("armies", [])
+    eval_by_id: dict[str, tuple[float, dict[str, Any]]] = {}
+    for idx, summary in enumerate(summaries):
+        score = float(nash_army_scores[idx]) if idx < len(nash_army_scores) else float(summary["offense_score"])
+        eval_by_id[summary["id"]] = (score, summary)
+
+    # Refresh frozen meta anchors so viewer cards show live stars/destruction/offense stats.
+    if anchors is not None:
+        for anc in anchors:
+            aid = anc.get("id")
+            if aid in eval_by_id:
+                anc_score, anc_summary = eval_by_id[aid]
+                anc["psro_score"] = anc_score
+                anc["metrics"] = anc_summary
+
+    # Pass 1: Unconditionally refresh incumbents present in this round's matrix.
+    for entry in archive.values():
+        eid = entry.get("id")
+        if eid in eval_by_id:
+            new_score, new_summary = eval_by_id[eid]
+            entry["psro_score"] = new_score
+            entry["metrics"] = new_summary
+
+    # Pass 2: Insert new niches or replace incumbents beaten in the current round.
     improved = 0
-    for idx, summary in enumerate(matrix_report.get("armies", [])):
+    for idx, summary in enumerate(summaries):
         if summary.get("is_anchor", False):
             continue
         aid = summary["id"]
@@ -279,7 +324,7 @@ def update_diverse_armies(
         niche = str(summary.get("niche_key") or rec.get("niche_key") or "unknown")
         score = float(nash_army_scores[idx]) if idx < len(nash_army_scores) else float(summary["offense_score"])
         prev = archive.get(niche)
-        if prev is None or score > float(prev.get("psro_score", -1.0)):
+        if prev is None or (prev.get("id") != aid and score > float(prev.get("psro_score", -1.0))):
             entry = dict(rec)
             entry["psro_score"] = score
             entry["round_found"] = round_idx
@@ -343,37 +388,27 @@ def load_anchor_base_record(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     layout = json.loads(path.read_text(encoding="utf-8"))
+    # Omit synthetic descriptor.cell_label so Rust `clash lab matrix` computes its real
+    # MAP-Elites cell from geometry (`BaseDescriptor::compute`).
     return {
         "id": "anchor-target17",
         "family": "anchor",
         "layout_hash": "anchor-target17",
-        "descriptor": {
-            "th_centrality": 6.0,
-            "closed_compartments": 12,
-            "core_spread": 8.0,
-            "structural_wall_ratio": 0.9,
-            "cell_label": "anchor|target17|ref",
-        },
-        "audit": {"passed": True, "hygiene_score": 100.0},
         "layout": layout,
     }
 
 
-def optional_gpu_prescreen(
-    cand_dir: Path,
+def prescreen_candidates(
     candidates: list[dict[str, Any]],
     target_count: int,
     archive: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Optionally use PyTorch/CUDA (RTX 4090) structural scoring when oversampling.
+    """Prioritize unseen MAP-Elites cells, then rank by structural hygiene score.
 
-    Falls back gracefully to diversity-first selection if PyTorch/CUDA is unavailable.
-    Never replaces real Rust simulation scores; only prioritizes which candidates enter
-    the matrix when `len(candidates) > target_count`.
+    Never replaces real Rust simulation scores; only trims oversampled candidate batches.
     """
     if len(candidates) <= target_count:
         return candidates
-    # Prioritize unseen MAP-Elites cells first, then fill by audit hygiene score.
     unseen = [c for c in candidates if str(c.get("descriptor", {}).get("cell_label", "")) not in archive]
     seen = [c for c in candidates if str(c.get("descriptor", {}).get("cell_label", "")) in archive]
     unseen.sort(key=lambda c: float(c.get("audit", {}).get("hygiene_score", 0.0)), reverse=True)
@@ -398,7 +433,9 @@ def save_checkpoint(
         "anchors": anchors,
         "history": history,
     }
-    (out_dir / "checkpoint.json").write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
+    ckpt_tmp = out_dir / "checkpoint.json.tmp"
+    ckpt_tmp.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
+    ckpt_tmp.replace(out_dir / "checkpoint.json")
     (out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
     sorted_bases = sorted(base_archive.values(), key=lambda r: float(r.get("psro_score", 0.0)), reverse=True)
@@ -418,8 +455,6 @@ def load_checkpoint(out_dir: Path) -> dict[str, Any] | None:
 
 
 def run_coevolution(args: argparse.Namespace) -> Path:
-    preset = PRESETS[args.mode]
-    rounds = args.rounds if args.rounds is not None else preset.rounds
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     clash = find_clash_bin(args.clash_bin)
@@ -429,19 +464,32 @@ def run_coevolution(args: argparse.Namespace) -> Path:
     anchors: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     start_round = 0
+    mode_name = args.mode
+    base_seed = args.seed
 
     if args.resume:
         ckpt = load_checkpoint(out_dir)
         if ckpt is not None:
+            saved_state = ckpt.get("state", {})
+            if args.mode is None and saved_state.get("mode") in PRESETS:
+                mode_name = str(saved_state["mode"])
+            if args.seed is None and saved_state.get("seed") is not None:
+                base_seed = int(saved_state["seed"])
             base_archive = ckpt.get("base_archive", {})
             army_archive = ckpt.get("army_archive", {})
             anchors = ckpt.get("anchors", [])
             history = ckpt.get("history", [])
-            start_round = int(ckpt.get("state", {}).get("completed_rounds", 0))
-            print(
-                f"Resuming {out_dir} from round {start_round}/{rounds} "
-                f"({len(base_archive)} base cells, {len(army_archive)} army niches)"
-            )
+            start_round = int(saved_state.get("completed_rounds", 0))
+
+    mode_name = mode_name or "fast"
+    base_seed = 20261215 if base_seed is None else base_seed
+    preset = PRESETS[mode_name]
+    rounds = args.rounds if args.rounds is not None else preset.rounds
+    if args.resume and start_round > 0:
+        print(
+            f"Resuming {out_dir} (mode={mode_name}, seed={base_seed}) from round {start_round}/{rounds} "
+            f"({len(base_archive)} base cells, {len(army_archive)} army niches)"
+        )
 
     anchor_base = load_anchor_base_record(Path("data/generated/target17.json"))
 
@@ -449,10 +497,10 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         t0 = time.perf_counter()
         rdir = out_dir / f"round_{r:02d}"
         rdir.mkdir(parents=True, exist_ok=True)
-        rseed = args.seed + r * 1009
+        rseed = base_seed + r * 1009
 
         # 1. Generate candidate bases across all 3 families (Procedural, Freeform, Diagonal).
-        gen_count = preset.bases_per_round * (2 if args.gpu_guide else 1)
+        gen_count = preset.bases_per_round * (2 if args.oversample else 1)
         cand_bases_dir = rdir / "cand_bases"
         run_cmd(
             [
@@ -475,10 +523,14 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         )
         fresh_bases = read_jsonl(cand_bases_dir / "bases.jsonl")
         if r == 0 and anchor_base is not None:
-            fresh_bases.insert(0, anchor_base)
-        fresh_bases = optional_gpu_prescreen(
-            cand_bases_dir, fresh_bases, preset.bases_per_round, base_archive
-        )
+            # Keep anchor-target17 pinned outside prescreen truncation so it is always benchmarked.
+            fresh_bases = [anchor_base] + prescreen_candidates(
+                fresh_bases, max(preset.bases_per_round - 1, 1), base_archive
+            )
+        else:
+            fresh_bases = prescreen_candidates(
+                fresh_bases, preset.bases_per_round, base_archive
+            )
 
         # 2. Sample or evolve universal ArmyGenomes (+ frozen anchors on round 0).
         cand_armies_path = rdir / "cand_armies.jsonl"
@@ -571,7 +623,9 @@ def run_coevolution(args: argparse.Namespace) -> Path:
             )
 
         base_imps = update_map_elites_bases(base_archive, active_bases, matrix_report, nash_b, r)
-        army_imps = update_diverse_armies(army_archive, active_armies, matrix_report, nash_a, r)
+        army_imps = update_diverse_armies(
+            army_archive, active_armies, matrix_report, nash_a, r, anchors=anchors
+        )
 
         fam_counts: dict[str, int] = {}
         for entry in base_archive.values():
@@ -607,7 +661,7 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         history.append(round_stat)
         save_checkpoint(
             out_dir,
-            {"mode": args.mode, "seed": args.seed, "completed_rounds": r + 1},
+            {"mode": mode_name, "seed": base_seed, "completed_rounds": r + 1},
             base_archive,
             army_archive,
             anchors,
@@ -636,16 +690,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--mode",
         choices=sorted(PRESETS.keys()),
-        default="fast",
-        help="Execution preset: smoke (CI), fast (~5-min lab), campaign (overnight)",
+        default=None,
+        help="Execution preset: smoke (CI), fast (~5-min lab), campaign (overnight). Defaults to checkpoint mode on --resume or 'fast'.",
     )
     ap.add_argument("--rounds", type=int, default=None, help="Override round count")
-    ap.add_argument("--seed", type=int, default=20261215, help="Base deterministic seed")
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Base deterministic seed (defaults to checkpoint seed on --resume or 20261215)",
+    )
     ap.add_argument("--threads", type=int, default=14, help="Rust rayon worker threads")
     ap.add_argument("--out", default="local/fast-lab", help="Output run directory (ignored local/)")
     ap.add_argument("--clash-bin", default=None, help="Explicit path to clash binary")
     ap.add_argument("--resume", action="store_true", help="Resume from out/checkpoint.json")
-    ap.add_argument("--gpu-guide", action="store_true", help="Oversample & pre-screen bases")
+    ap.add_argument(
+        "--oversample",
+        "--gpu-guide",
+        dest="oversample",
+        action="store_true",
+        help="Oversample 2x candidate bases and pre-screen by unseen MAP-Elites cells + hygiene",
+    )
     ap.add_argument("--no-viewer", action="store_true", help="Skip generating lab.html at end")
     return ap.parse_args(argv)
 

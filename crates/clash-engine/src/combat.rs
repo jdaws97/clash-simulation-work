@@ -60,6 +60,9 @@ impl Battle {
             return 0.0;
         }
         let t = self.t;
+        if t < u.active_at {
+            return 0.0;
+        }
         if u.underground && kind != "th_poison" {
             return 0.0;
         }
@@ -338,7 +341,8 @@ impl Battle {
             return 0.0;
         }
         if let EntityRef::Building(id) = target {
-            if self.t < self.building(id).overgrown_until {
+            let b = self.building(id);
+            if self.t < b.overgrown_until || (b.hidden_tesla && !b.revealed) {
                 return 0.0;
             }
             if self.effect != Tag::Meteor {
@@ -356,11 +360,13 @@ impl Battle {
                     let spatial = std::sync::Arc::clone(&self.spatial);
                     for &tower_idx in &spatial.invis_towers {
                         let tower = &mut self.buildings[tower_idx];
+                        if !tower.alive || tower.extra.unavailable || tower.disabled(t) {
+                            continue;
+                        }
                         let Some(w) = &mut tower.weapon else {
                             continue;
                         };
-                        if tower.alive
-                            && w.kind == Tag::SpellTower
+                        if w.kind == Tag::SpellTower
                             && w.mode.as_deref() == Some("invis")
                             && w.cooldown <= 0.0
                             // Match Tag::DefInvis center-distance check (spells.rs:319) so

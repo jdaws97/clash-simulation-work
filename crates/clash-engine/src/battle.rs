@@ -191,6 +191,12 @@ impl Battle {
         self.buckets[index].1.push(reference);
     }
 
+    #[inline]
+    pub(crate) fn bucket_of(&self, reference: UnitRef) -> (i32, i32) {
+        let unit = self.unit(reference);
+        ((unit.x / BUCKET) as i32, (unit.y / BUCKET) as i32)
+    }
+
     pub(crate) fn insert_into_bucket(&mut self, reference: UnitRef) {
         if !self.buckets_initialized {
             return;

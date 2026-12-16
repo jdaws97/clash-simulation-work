@@ -694,10 +694,12 @@ impl Battle {
         }
         if d <= reach {
             if self.unit(reference).name_id == Name::SkyWagon {
-                let EntityRef::Building(building) = target else {
-                    return;
+                let valid = match target {
+                    EntityRef::Building(building) => self.is_defense_target(building),
+                    EntityRef::Unit(u) => Self::is_defending_warden_statue(self.unit(u)),
+                    _ => false,
                 };
-                if !self.is_defense_target(building) {
+                if !valid {
                     return;
                 }
                 if self.t >= self.unit(reference).extra.next {

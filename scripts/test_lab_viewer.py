@@ -85,6 +85,9 @@ class LabViewerTests(unittest.TestCase):
             self.assertIn("pane-replays", html)
             self.assertIn("diag-0001", html)
             self.assertIn("Champion Base vs Top Army", html)
+            self.assertIn("const x0 = b.x * cell, y0 = b.y * cell;", html)
+            self.assertIn("return {...def, id: u[0],", html)
+            self.assertIn("escHtml(", html)
             self.assertNotIn("/*LAB_DATA*/{}", html)
 
 

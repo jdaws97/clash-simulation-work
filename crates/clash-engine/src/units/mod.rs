@@ -721,13 +721,15 @@ fn pre_tick_effect(battle: &mut Battle, unit: UnitRef) -> bool {
     }
     if battle.unit(unit).kind == Tag::Pet {
         heroes::pet_passives(battle, unit);
+        if t < battle.unit(unit).extra.pushed_until {
+            // Let Battle::act_attacker apply smooth Air Sweeper pushback displacement.
+            return false;
+        }
         if battle.unit(unit).can_act(t) {
             let dt = battle.dt;
             let pet = battle.unit_mut(unit);
             pet.cooldown = (pet.cooldown - dt).max(-dt);
-            if t >= pet.extra.pushed_until {
-                heroes::act_pet(battle, unit);
-            }
+            heroes::act_pet(battle, unit);
         }
         return true;
     }
@@ -738,8 +740,17 @@ fn pre_tick_effect(battle: &mut Battle, unit: UnitRef) -> bool {
         }
         let hero = battle.unit(unit);
         if hero.dash.is_some() {
+            let dt = battle.dt;
+            if t < hero.extra.pushed_until {
+                if let Some(dash) = battle.unit_mut(unit).dash.as_mut() {
+                    dash.until += dt;
+                }
+                return false;
+            }
             if t >= hero.frozen_until && t >= hero.stun_until {
                 heroes::dash_step(battle, unit);
+            } else if let Some(dash) = battle.unit_mut(unit).dash.as_mut() {
+                dash.until += dt;
             }
             return true;
         }
@@ -1268,6 +1279,7 @@ pub fn advance_log(battle: &mut Battle, field: &mut Field) -> bool {
                     let b = &battle.buildings[index];
                     if b.alive
                         && b.counted
+                        && (!b.hidden_tesla || b.revealed)
                         && !log.hit_buildings.contains(&b.id)
                         && b.edge_distance(px, py) < 0.8
                     {
@@ -1491,7 +1503,7 @@ fn on_death_effect(battle: &mut Battle, unit: UnitRef) {
             );
             for &idx in &nearby {
                 let b = &mut battle.buildings[idx];
-                if b.alive {
+                if b.alive && (!b.hidden_tesla || b.revealed) {
                     let d = b.edge_distance(x, y);
                     if d <= radius {
                         let dur = if d <= inner_radius {
@@ -2535,7 +2547,7 @@ pub fn attack_targets_near(
         );
         for &idx in &nearby {
             let b = &battle.buildings[idx];
-            if b.alive && b.counted {
+            if b.alive && b.counted && (!b.hidden_tesla || b.revealed) {
                 targets.push(EntityRef::Building(b.id));
             }
         }
@@ -2613,7 +2625,7 @@ pub fn attack_targets(battle: &mut Battle, unit: UnitRef, walls: bool) -> Vec<En
             battle
                 .buildings
                 .iter()
-                .filter(|b| b.alive && b.counted)
+                .filter(|b| b.alive && b.counted && (!b.hidden_tesla || b.revealed))
                 .map(|b| EntityRef::Building(b.id)),
         );
         if walls {

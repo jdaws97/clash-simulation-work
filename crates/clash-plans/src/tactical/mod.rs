@@ -505,7 +505,15 @@ pub fn visible_traps(layout: &Json) -> Result<Vec<Json>, String> {
 /// `clash_scoring::scouting::hidden_sample`. Excludes hidden traps, Teslas, and CC contents.
 fn strip_hidden_visible_only(layout: &Json, catalog: &Catalog, _seed: i64) -> Result<Json, String> {
     let mut visible = object();
-    for key in ["town_hall", "walls", "wall_levels", "heroes", "guardian"] {
+    for key in [
+        "town_hall",
+        "walls",
+        "wall_level",
+        "wall_levels",
+        "heroes",
+        "hero_levels",
+        "guardian",
+    ] {
         if let Some(value) = layout.get(key) {
             put(&mut visible, key, value.clone());
         }

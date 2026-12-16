@@ -922,7 +922,15 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     }
     let village = (catalog.world as f64 - 2.0 * catalog.margin) as i64;
     let mut visible = Json::Obj(Vec::new());
-    for key in ["town_hall", "walls", "wall_levels", "heroes", "guardian"] {
+    for key in [
+        "town_hall",
+        "walls",
+        "wall_level",
+        "wall_levels",
+        "heroes",
+        "hero_levels",
+        "guardian",
+    ] {
         if let Some(value) = layout.get(key) {
             put(&mut visible, key, value.clone());
         }

@@ -267,7 +267,7 @@ fn cmd_generate_bases(args: GenerateBasesArgs) -> Result<(), String> {
                     let (sp, sc) =
                         encode_layout_tensors(layout, catalog.as_ref(), Some(&built.audit));
                     let rec = BaseRecord {
-                        id: format!("{}-{:04}", fam.slug(), idx),
+                        id: format!("{}-{}-{:04}", fam.slug(), &lhash[..6], idx),
                         family: fam.slug().to_owned(),
                         layout_hash: lhash,
                         descriptor: desc,
@@ -342,12 +342,21 @@ fn cmd_evolve_armies(args: EvolveArmiesArgs) -> Result<(), String> {
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
     if args.anchors {
-        let mut specs = meta_v2::builds_for_th(17);
-        if args.th19_dips {
-            specs.extend(meta_v2::builds_for_th(18).into_iter().take(2));
-            specs.extend(meta_v2::builds_for_th(19).into_iter().take(2));
-        }
-        for spec in specs.into_iter().take(args.max_anchors) {
+        let mut chosen_specs = Vec::new();
+        let dip_specs = if args.th19_dips && args.max_anchors >= 2 {
+            let dip_budget = (args.max_anchors / 3).clamp(1, 4);
+            meta_v2::builds_for_th(18)
+                .into_iter()
+                .take(dip_budget)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let th17_budget = args.max_anchors.saturating_sub(dip_specs.len());
+        chosen_specs.extend(meta_v2::builds_for_th(17).into_iter().take(th17_budget));
+        chosen_specs.extend(dip_specs);
+
+        for spec in chosen_specs {
             let mut genome = ArmyGenome::from_meta_spec(spec);
             genome.repair(&catalog.stats);
             let id = format!("anchor-{}", spec.id());

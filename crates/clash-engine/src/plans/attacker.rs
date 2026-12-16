@@ -675,9 +675,10 @@ impl AttackPlan {
             return true;
         }
         let (hp, eq_hits) = self.cluster_state(battle);
-        if battle
-            .visible_buildings()
-            .any(|b| b.alive && b.key == "ad" && lookup(&hp, b.id, 0.0) > 1e-9)
+        if available >= 3
+            && battle
+                .visible_buildings()
+                .any(|b| b.alive && b.key == "ad" && lookup(&hp, b.id, 0.0) > 1e-9)
         {
             return false;
         }

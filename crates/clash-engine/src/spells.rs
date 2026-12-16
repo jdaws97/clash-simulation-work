@@ -1176,6 +1176,8 @@ fn retarget(battle: &mut Battle, target: EntityRef) {
                 w.multi.clear();
                 w.lock_time = 0.0;
                 w.burst_left = 0;
+                w.extra.trigger = None;
+                w.extra.hit_triggers.clear();
             }
         }
         EntityRef::Unit(reference) => {
@@ -1548,6 +1550,7 @@ pub fn quake_hit(battle: &mut Battle, field: &mut Field) {
                 && b.counted
                 && !matches!(b.key.as_str(), "gs" | "es" | "ds")
                 && !(b.key == "tesla" && !b.revealed)
+                && battle.t >= b.overgrown_until
                 && b.edge_distance(field.x, field.y) <= field.radius
             {
                 let target = EntityRef::Building(b.id);
@@ -1607,10 +1610,15 @@ pub fn quake_hit(battle: &mut Battle, field: &mut Field) {
         battle.attackers_near(field.x, field.y, field.radius)
     };
     for reference in pool {
-        let u = battle.unit_mut(reference);
-        if u.flying || field.kind == Tag::DefQuake && !affected(u) {
+        let u = battle.unit(reference);
+        if u.flying
+            || !u.indirect_targetable(battle)
+            || crate::effects::invulnerable(u, battle.t)
+            || field.kind == Tag::DefQuake && !affected(u)
+        {
             continue;
         }
+        let u = battle.unit_mut(reference);
         let target = EntityRef::Unit(reference);
         let count = match field
             .extra
@@ -1709,7 +1717,8 @@ fn clone_field(battle: &mut Battle, f: &mut Field) -> bool {
             capacity -= housing;
             let spots = spawn_spots(battle, f.x, f.y, f.radius, flying);
             if spots.is_empty() {
-                return false;
+                capacity += housing;
+                break;
             }
             let index = battle.rng.as_mut().expect("battle rng").below(spots.len());
             let (x, y) = spots[index];
@@ -2035,6 +2044,7 @@ fn revive(battle: &mut Battle, hero: UnitRef, percentage: f64) {
     effects::health_aura(battle.unit_mut(hero), 0.0, 0.0);
     battle.unit_mut(hero).alive = true;
     if hero.team == Team::Atk {
+        battle.insert_into_bucket(hero);
         battle.buckets_dirty = true;
     }
     crate::heroes::apply_auras(battle);
@@ -2164,6 +2174,7 @@ fn totem(battle: &mut Battle, f: &Field) -> bool {
     battle.monolith_housing += unit.housing;
     battle.attackers.push(unit);
     battle.attacker_order.push(reference);
+    battle.insert_into_bucket(reference);
     battle.buckets_dirty = true;
     let until = battle.t + 0.2;
     for index in 0..battle.buildings.len() {

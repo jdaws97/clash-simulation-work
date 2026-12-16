@@ -442,3 +442,107 @@ fn mp15_stage_simulation_is_bit_exact_deterministic() {
     );
     let _ = EntityRef::Building(BuildingId(0));
 }
+
+#[test]
+fn mp16_unrevealed_hidden_tesla_is_immune_to_spells_and_hit_building() {
+    let mut b = stage(
+        r#"{"buildings":[{"key":"tesla","x":20,"y":20},{"key":"gs","x":30,"y":30}],
+            "walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"tesla":15,"gs":17}}"#,
+    );
+    let tid = b.buildings.iter().find(|bl| bl.key == "tesla").unwrap().id;
+    assert!(!b.building(tid).revealed);
+    let max_hp = b.building(tid).max_hp;
+    let tx = b.building(tid).x;
+    let ty = b.building(tid).y;
+
+    // Direct hit_building & Lightning/Earthquake spells must deal 0 damage while concealed.
+    assert_eq!(
+        b.hit_building(EntityRef::Building(tid), 5000.0, None, "normal"),
+        0.0
+    );
+    spells::cast_effect(&mut b, "Lightning Spell", tx, ty, None);
+    spells::cast_effect(&mut b, "Earthquake Spell", tx, ty, None);
+    for _ in 0..15 {
+        b.step();
+    }
+    assert!(!b.building(tid).revealed);
+    assert_eq!(b.building(tid).hp, max_hp);
+    assert_eq!(b.building(tid).eq_hits, 0);
+}
+
+#[test]
+fn mp17_overgrowth_field_is_recorded_in_replay_trace_and_blocks_eq_counter() {
+    let mut b = stage(
+        r#"{"buildings":[{"key":"mono","x":20,"y":20}],
+            "walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"mono":4}}"#,
+    );
+    let mid = b.buildings[0].id;
+    let mx = b.building(mid).x;
+    let my = b.building(mid).y;
+    let max_hp = b.building(mid).max_hp;
+
+    spells::cast_effect(&mut b, "Overgrowth Spell", mx, my, None);
+    b.step();
+    spells::cast_effect(&mut b, "Earthquake Spell", mx, my, None);
+    for _ in 0..10 {
+        b.step();
+    }
+    assert_eq!(
+        b.building(mid).hp,
+        max_hp,
+        "Overgrown building must take 0 Earthquake damage"
+    );
+    assert_eq!(
+        b.building(mid).eq_hits,
+        0,
+        "Earthquake on Overgrown building must not consume diminishing-returns hit counter"
+    );
+
+    // Also verify ReplayTrace records active Overgrowth field (Tag::TeslaOvergrowth).
+    let mut b2 = stage(
+        r#"{"buildings":[{"key":"mono","x":20,"y":20}],
+            "walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"mono":4}}"#,
+    );
+    let mx2 = b2.buildings[0].x;
+    let my2 = b2.buildings[0].y;
+    b2.spawn("Archer", Team::Atk, 4.0, 4.0, SpawnOptions::default());
+    spells::cast_effect(&mut b2, "Overgrowth Spell", mx2, my2, None);
+    let (_res, trace) = b2.run_with_replay("att", "base");
+    let has_og = trace
+        .frames
+        .iter()
+        .any(|f| f.fields.iter().any(|fl| fl.kind == "overgrowth"));
+    assert!(has_og, "ReplayTrace must emit active Overgrowth fields");
+}
+
+#[test]
+fn mp18_frozen_invis_spell_tower_does_not_arm_or_fire_instant_zero_fuse() {
+    let mut b = stage(
+        r#"{"buildings":[
+                {"key":"st","x":20,"y":20,"mode":"invis"},
+                {"key":"gs","x":20,"y":23}
+            ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"st":3,"gs":17}}"#,
+    );
+    let st_id = b.buildings.iter().find(|bl| bl.key == "st").unwrap().id;
+    let gs_id = b.buildings.iter().find(|bl| bl.key == "gs").unwrap().id;
+    let st_x = b.building(st_id).x;
+    let st_y = b.building(st_id).y;
+
+    // Freeze the Invisibility Spell Tower, wait for spell landing, then damage an adjacent storage.
+    spells::cast_effect(&mut b, "Freeze Spell", st_x, st_y, None);
+    for _ in 0..8 {
+        b.step();
+    }
+    assert!(b.building(st_id).disabled(b.t));
+
+    let atk = b.spawn("Root Rider", Team::Atk, 10.0, 20.0, SpawnOptions::default());
+    b.src_obj = Some(EntityRef::Unit(atk));
+    b.hit_building(EntityRef::Building(gs_id), 200.0, None, "normal");
+    b.src_obj = None;
+
+    let w = b.building(st_id).weapon.as_ref().unwrap();
+    assert!(
+        w.extra.hit_triggers.is_empty(),
+        "Frozen Spell Tower must not record invisibility hit_triggers while disabled"
+    );
+}

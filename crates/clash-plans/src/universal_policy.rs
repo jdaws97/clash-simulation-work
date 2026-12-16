@@ -2,7 +2,7 @@
 //!
 //! Plays ANY legal `ArmyGenome` (or build JSON) against any visible `TacticalMap`
 //! by composing dynamic openers, funnels, breaches, and reactive micro-control,
-//! with optional `tempo_scale` pacing overrides.
+//! with recursive `tempo_scale` pacing overrides.
 
 use clash_data::json::Json;
 use clash_engine::layout::tactical::TacticalMap;
@@ -34,14 +34,7 @@ impl UniversalPolicy {
         top_k: usize,
     ) -> Result<Vec<TacticalCandidate>, String> {
         let build = genome.to_build_json();
-        let mut cands =
-            synthesize_tactical_plans(compiler, &build, tactical_map, self.skill, top_k.max(1))?;
-        if (genome.tempo_scale - 1.0).abs() > 0.02 {
-            for cand in &mut cands {
-                scale_plan_delays(&mut cand.plan, genome.tempo_scale);
-            }
-        }
-        Ok(cands)
+        self.propose_plans(compiler, &build, tactical_map, top_k)
     }
 }
 
@@ -57,11 +50,51 @@ impl AttackerPolicy for UniversalPolicy {
         tactical_map: &TacticalMap,
         top_k: usize,
     ) -> Result<Vec<TacticalCandidate>, String> {
-        synthesize_tactical_plans(compiler, build, tactical_map, self.skill, top_k.max(1))
+        let mut cands =
+            synthesize_tactical_plans(compiler, build, tactical_map, self.skill, top_k.max(1))?;
+        let tempo_scale = build
+            .get("tempo_scale")
+            .and_then(|v| match v {
+                Json::Num(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(1.0);
+        if (tempo_scale - 1.0).abs() > 0.02 {
+            for cand in &mut cands {
+                scale_plan_delays(&mut cand.plan, tempo_scale);
+            }
+        }
+        Ok(cands)
     }
 }
 
-/// Apply a bounded tempo scaling factor to timed `when` delays inside a `PlaybookPlan`.
+/// Recursively scale timed triggers (`delay`, `t`) inside `when`/`until` (`all`/`any` trees)
+/// and repeating `every` cadences, while preserving tight `< 1.0s` micro-reaction delays.
+fn scale_trigger_tree(node: &mut Json, scale: f64) {
+    match node {
+        Json::Obj(fields) => {
+            for (k, v) in fields.iter_mut() {
+                if k == "delay" || k == "t" {
+                    if let Json::Num(n) = v {
+                        if *n >= 1.0 {
+                            *n = (*n * scale * 10.0).round() / 10.0;
+                        }
+                    }
+                } else if k == "all" || k == "any" {
+                    scale_trigger_tree(v, scale);
+                }
+            }
+        }
+        Json::Arr(items) => {
+            for item in items.iter_mut() {
+                scale_trigger_tree(item, scale);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply a bounded tempo scaling factor to timed delays and cadences inside a `PlaybookPlan`.
 fn scale_plan_delays(plan: &mut Json, tempo_scale: f64) {
     let scale = tempo_scale.clamp(0.70, 1.35);
     let Json::Obj(fields) = plan else {
@@ -74,11 +107,13 @@ fn scale_plan_delays(plan: &mut Json, tempo_scale: f64) {
         let Json::Obj(sfields) = step else {
             continue;
         };
-        if let Some((_, Json::Obj(when))) = sfields.iter_mut().find(|(k, _)| k == "when") {
-            for (wk, wv) in when.iter_mut() {
-                if (wk == "delay" || wk == "t") && matches!(wv, Json::Num(_)) {
-                    if let Json::Num(v) = wv {
-                        *v = (*v * scale * 10.0).round() / 10.0;
+        for (sk, sv) in sfields.iter_mut() {
+            if sk == "when" || sk == "until" {
+                scale_trigger_tree(sv, scale);
+            } else if sk == "every" {
+                if let Json::Num(n) = sv {
+                    if *n >= 1.0 {
+                        *n = (*n * scale * 10.0).round() / 10.0;
                     }
                 }
             }

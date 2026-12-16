@@ -158,10 +158,19 @@ pub fn army_niche_key(desc: &ArmyDescriptor) -> String {
 
 fn make_battle_options(seed: u64) -> Json {
     Json::Obj(vec![
-        ("seed".to_owned(), Json::Num(seed as f64)),
+        ("seed".to_owned(), Json::Num((seed & 0x7FFF_FFFF) as f64)),
         ("town_hall".to_owned(), Json::Num(17.0)),
         ("battle_mode".to_owned(), Json::Str("war".to_owned())),
     ])
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 fn round3(v: f64) -> f64 {
@@ -186,6 +195,7 @@ fn hash_id(id: &str) -> u64 {
 }
 
 struct PreparedBase {
+    vis_fp: u64,
     tactical: TacticalMap,
     compiled_real: Arc<CompiledLayout>,
     compiled_scouts: Vec<Arc<CompiledLayout>>,
@@ -197,6 +207,7 @@ struct CellEvalOut {
     cell: PayoffCell,
     heatmap: Vec<f32>,
     chosen_plan: Json,
+    rep_seed_idx: usize,
 }
 
 /// Evaluate the full `bases × armies` payoff matrix deterministically in parallel.
@@ -222,18 +233,16 @@ pub fn evaluate_payoff_matrix(
     let prepared_bases: Vec<PreparedBase> = run_in_pool(cfg.threads, || {
         bases
             .par_iter()
-            .enumerate()
-            .map(|(bi, base)| {
+            .map(|base| {
                 let real_json = base.layout.to_json();
+                let vis_fp = crate::visible_layout_fingerprint(&base.layout);
                 let tactical = TacticalMap::analyze(&base.layout, &catalog)?;
                 let compiled_real =
                     setup::compile_layout(&real_json, &opts_def, Arc::clone(&catalog))
                         .map_err(|e| format!("base {} compile: {e:?}", base.id))?;
                 let mut compiled_scouts = Vec::with_capacity(n_scout);
                 for si in 0..n_scout {
-                    let sseed = (cfg
-                        .seed
-                        .wrapping_add((bi as u64 + 1) * 104_729 + si as u64 * 17 + 13)
+                    let sseed = (mix64(cfg.seed ^ vis_fp ^ ((si as u64 + 1) * 0x9e37_79b9))
                         & 0x7FFF_FFFF) as i64;
                     let sampled = hidden_sample(&real_json, &catalog, sseed)?;
                     let compiled = setup::compile_layout(&sampled, &opts_def, Arc::clone(&catalog))
@@ -241,6 +250,7 @@ pub fn evaluate_payoff_matrix(
                     compiled_scouts.push(compiled);
                 }
                 Ok(PreparedBase {
+                    vis_fp,
                     tactical,
                     compiled_real,
                     compiled_scouts,
@@ -311,9 +321,12 @@ pub fn evaluate_payoff_matrix(
                         let mut s_dest = 0.0;
                         let mut s_time = 0.0;
                         for (si, scout_compiled) in pb.compiled_scouts.iter().enumerate() {
-                            let sseed = cfg
-                                .seed
-                                .wrapping_add(army_slot * 131 + bi as u64 * 19 + si as u64 * 7);
+                            let sseed = mix64(
+                                cfg.seed
+                                    ^ pb.vis_fp
+                                    ^ army_slot.wrapping_mul(131)
+                                    ^ (si as u64 + 1).wrapping_mul(0x517c_c1b7),
+                            );
                             let opts = make_battle_options(sseed);
                             let mut b = setup::build_compiled(scout_compiled, &cand.plan, &opts)
                                 .map_err(|e| {
@@ -353,6 +366,7 @@ pub fn evaluate_payoff_matrix(
                 let mut trap_sum = 0.0;
                 let mut troph_sum = 0.0;
                 let mut heat = vec![0.0_f32; GRID_LEN];
+                let mut seed_scores: Vec<(usize, f64)> = Vec::with_capacity(n_eval);
 
                 for ei in 0..n_eval {
                     let eseed = cfg
@@ -362,6 +376,7 @@ pub fn evaluate_payoff_matrix(
                     let mut battle = setup::build_compiled(&pb.compiled_real, &chosen_plan, &opts)
                         .map_err(|e| format!("{} vs {} eval {ei}: {e:?}", bases[bi].id, army.id))?;
                     let (res, tel) = battle.run_with_telemetry();
+                    seed_scores.push((ei, res.stars as f64 + 0.01 * res.destruction as f64));
                     stars_sum += res.stars as f64;
                     dest_sum += res.destruction as f64;
                     if res.stars >= 3 {
@@ -391,6 +406,12 @@ pub fn evaluate_payoff_matrix(
                 }
 
                 let inv = 1.0 / n_eval as f64;
+                let mean_perf = (stars_sum + 0.01 * dest_sum) * inv;
+                let rep_seed_idx = seed_scores
+                    .iter()
+                    .min_by(|a, b| (a.1 - mean_perf).abs().total_cmp(&(b.1 - mean_perf).abs()))
+                    .map(|&(ei, _)| ei)
+                    .unwrap_or(0);
                 let cell = PayoffCell {
                     base_idx: bi,
                     army_idx: ai,
@@ -409,6 +430,7 @@ pub fn evaluate_payoff_matrix(
                     cell,
                     heatmap: heat,
                     chosen_plan,
+                    rep_seed_idx,
                 })
             })
             .collect()
@@ -423,6 +445,8 @@ pub fn evaluate_payoff_matrix(
         (0..n_bases).map(|_| Vec::with_capacity(n_armies)).collect();
     let mut chosen_plans: Vec<Vec<Json>> =
         (0..n_bases).map(|_| Vec::with_capacity(n_armies)).collect();
+    let mut rep_seeds: Vec<Vec<usize>> =
+        (0..n_bases).map(|_| Vec::with_capacity(n_armies)).collect();
     let mut base_heatmaps: Vec<Vec<f32>> = vec![vec![0.0_f32; GRID_LEN]; n_bases];
 
     for item in raw_cells {
@@ -431,6 +455,7 @@ pub fn evaluate_payoff_matrix(
         }
         cells[item.bi].push(item.cell);
         chosen_plans[item.bi].push(item.chosen_plan);
+        rep_seeds[item.bi].push(item.rep_seed_idx);
     }
 
     // Normalize each base heatmap to [0, 1] for neural critic & trap hints.
@@ -629,7 +654,10 @@ pub fn evaluate_payoff_matrix(
 
         for (bi, ai, reason) in picks {
             let army_slot = hash_id(&armies[ai].id);
-            let eseed = cfg.seed.wrapping_add(700_003 + army_slot * 977);
+            let ei = rep_seeds[bi][ai];
+            let eseed = cfg
+                .seed
+                .wrapping_add(700_003 + army_slot * 977 + ei as u64 * 53);
             let opts = make_battle_options(eseed);
             let (res, trace) = run_compiled_with_replay(
                 &prepared_bases[bi].compiled_real,

@@ -133,28 +133,41 @@ pub(crate) fn finalize_skeleton_rooms(
         }
     }
 
-    // Guarantee every planned room interior is clear of accidental overlapping wing walls
-    // (especially the 4x4 Town Hall pocket) before flood-filling room masks.
-    for &(ix0, iy0, ix1, iy1, role, _) in planned {
-        if matches!(role, RoomRole::TownHall | RoomRole::CentralCc) {
-            for y in iy0.max(5)..=iy1.min(VILLAGE - 6) {
-                for x in ix0.max(5)..=ix1.min(VILLAGE - 6) {
-                    set_wall(skel, x, y, false);
-                }
-            }
-        }
-    }
-
     skel.rooms.clear();
     for (idx, &(ix0, iy0, ix1, iy1, role, open_mouth)) in planned.iter().enumerate() {
         let mut tiles = Vec::new();
-        for y in iy0.max(4)..=iy1.min(VILLAGE - 5) {
-            for x in ix0.max(4)..=ix1.min(VILLAGE - 5) {
+        let mut mouth_tiles = Vec::new();
+        let x_lo = ix0.max(4);
+        let x_hi = ix1.min(VILLAGE - 5);
+        let y_lo = iy0.max(4);
+        let y_hi = iy1.min(VILLAGE - 5);
+        for y in y_lo..=y_hi {
+            for x in x_lo..=x_hi {
                 let (ux, uy) = (x as usize, y as usize);
-                if !skel.grid[uy][ux] && skel.room_id[uy][ux].is_none() {
-                    skel.interior[uy][ux] = true;
-                    skel.room_id[uy][ux] = Some(idx);
-                    tiles.push((x, y));
+                if skel.grid[uy][ux] || skel.room_id[uy][ux].is_some() {
+                    continue;
+                }
+                // Closed rooms must strictly exclude exterior grass (e.g. corners outside 45-deg diamonds).
+                if !open_mouth && exterior[uy][ux] {
+                    continue;
+                }
+                skel.interior[uy][ux] = true;
+                skel.room_id[uy][ux] = Some(idx);
+                tiles.push((x, y));
+                if open_mouth && (x == x_lo || x == x_hi || y == y_lo || y == y_hi) {
+                    let wall_flanks = (skel.is_wall(x - 1, y) || skel.is_wall(x + 1, y))
+                        || (skel.is_wall(x, y - 1) || skel.is_wall(x, y + 1));
+                    let open_out = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        (nx < x_lo || nx > x_hi || ny < y_lo || ny > y_hi)
+                            && (0..VILLAGE).contains(&nx)
+                            && (0..VILLAGE).contains(&ny)
+                            && !skel.grid[ny as usize][nx as usize]
+                    });
+                    if open_out && wall_flanks && mouth_tiles.len() < 4 {
+                        mouth_tiles.push((x, y));
+                    }
                 }
             }
         }
@@ -170,14 +183,14 @@ pub(crate) fn finalize_skeleton_rooms(
         skel.rooms.push(RoomSpec {
             id: real_id,
             role,
-            x0: ix0,
-            y0: iy0,
-            x1: ix1,
-            y1: iy1,
+            x0: x_lo,
+            y0: y_lo,
+            x1: x_hi,
+            y1: y_hi,
             center: (cx, cy),
             tiles,
             has_open_mouth: open_mouth,
-            mouth_tiles: Vec::new(),
+            mouth_tiles,
         });
     }
 
@@ -292,17 +305,17 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 &mut skel, outer_x0, outer_y0, outer_x1, outer_y1, open_side, 1, budget,
             );
 
-            // Place 3 asymmetric flanking bastions inside the ring
+            // Place 3 asymmetric flanking bastions strictly outside the TH island + moat
             let wings = [
                 (
                     outer_x0 + 1,
                     outer_y0 + 1,
-                    (cx - hw - 1).max(outer_x0 + 5),
+                    cx - hw - 2,
                     cy - 1,
                     RoomRole::Killbox,
                 ),
                 (
-                    (cx + hw + 1).min(outer_x1 - 5),
+                    cx + hw + 2,
                     outer_y0 + 1,
                     outer_x1 - 1,
                     cy + 2,
@@ -310,7 +323,7 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 ),
                 (
                     outer_x0 + 1,
-                    (cy + hh + 1).min(outer_y1 - 5),
+                    cy + hh + 2,
                     outer_x1 - 1,
                     outer_y1 - 1,
                     RoomRole::HeavyFlank,
@@ -343,11 +356,12 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 draw_enclosure(&mut skel, l_x0, y0, l_x1, y1, None, 0, budget);
                 draw_enclosure(&mut skel, r_x0, y0, r_x1, y1, None, 0, budget);
                 let my = (y0 + y1) / 2;
+                let my_r = my + rng.range_i32(-1, 1);
                 for x in l_x0..=l_x1 {
                     set_wall(&mut skel, x, my, true);
                 }
                 for x in r_x0..=r_x1 {
-                    set_wall(&mut skel, x, my + rng.range_i32(-1, 1), true);
+                    set_wall(&mut skel, x, my_r, true);
                 }
                 // C-shaped open bait pocket at channel ends
                 let top_y0 = (y0 - 6).max(5);
@@ -369,7 +383,14 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                     RoomRole::TownHall,
                     false,
                 ));
-                planned.push((r_x0 + 1, y0 + 1, r_x1 - 1, my - 1, RoomRole::Killbox, false));
+                planned.push((
+                    r_x0 + 1,
+                    y0 + 1,
+                    r_x1 - 1,
+                    my_r - 1,
+                    RoomRole::Killbox,
+                    false,
+                ));
                 planned.push((
                     l_x0 + 1,
                     my + 1,
@@ -380,7 +401,7 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 ));
                 planned.push((
                     r_x0 + 1,
-                    my + 1,
+                    my_r + 1,
                     r_x1 - 1,
                     y1 - 1,
                     RoomRole::HeavyFlank,
@@ -405,11 +426,12 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 draw_enclosure(&mut skel, x0, t_y0, x1, t_y1, None, 0, budget);
                 draw_enclosure(&mut skel, x0, b_y0, x1, b_y1, None, 0, budget);
                 let mx = (x0 + x1) / 2;
+                let mx_b = mx + rng.range_i32(-1, 1);
                 for y in t_y0..=t_y1 {
                     set_wall(&mut skel, mx, y, true);
                 }
                 for y in b_y0..=b_y1 {
-                    set_wall(&mut skel, mx + rng.range_i32(-1, 1), y, true);
+                    set_wall(&mut skel, mx_b, y, true);
                 }
                 planned.push((
                     x0 + 1,
@@ -423,13 +445,13 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 planned.push((
                     x0 + 1,
                     b_y0 + 1,
-                    mx - 1,
+                    mx_b - 1,
                     b_y1 - 1,
                     RoomRole::CentralCc,
                     false,
                 ));
                 planned.push((
-                    mx + 1,
+                    mx_b + 1,
                     b_y0 + 1,
                     x1 - 1,
                     b_y1 - 1,
@@ -439,13 +461,13 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
             }
         }
         _ => {
-            // Corner Teaser TH + Deep Opposite Killbox + Open Bait Funnel
+            // Corner Teaser TH + Deep Opposite Killbox + Disjoint Central CC + Open Bait Funnels
             let corner = rng.next_usize(4);
             let (th_cx, th_cy, kb_cx, kb_cy) = match corner {
-                0 => (13, 13, 29, 29),
-                1 => (30, 13, 14, 29),
-                2 => (13, 30, 29, 14),
-                _ => (30, 30, 14, 14),
+                0 => (11, 11, 31, 31),
+                1 => (32, 11, 12, 31),
+                2 => (11, 32, 31, 12),
+                _ => (32, 32, 12, 12),
             };
             draw_enclosure(
                 &mut skel,
@@ -459,20 +481,24 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
             );
             draw_enclosure(
                 &mut skel,
-                kb_cx - 6,
-                kb_cy - 6,
-                kb_cx + 6,
-                kb_cy + 6,
+                kb_cx - 5,
+                kb_cy - 5,
+                kb_cx + 5,
+                kb_cy + 5,
                 Some(corner),
                 2,
                 budget,
             );
-            // Central CC island bridging the diagonal
-            draw_enclosure(&mut skel, 17, 17, 27, 27, None, 0, budget);
+            // Disjoint Central CC island bridging the diagonal + outer ring shield walls
+            draw_enclosure(&mut skel, 18, 18, 25, 25, None, 0, budget);
+            draw_enclosure(&mut skel, 5, 17, 15, 26, Some(3), 1, budget);
+            draw_enclosure(&mut skel, 28, 17, 38, 26, Some(1), 1, budget);
+            draw_enclosure(&mut skel, 17, 5, 26, 15, Some(0), 1, budget);
+            draw_enclosure(&mut skel, 17, 28, 26, 38, Some(2), 1, budget);
             // Flanking open-mouth C-wings on the off-diagonal corners
             let (f1x, f1y, f2x, f2y) = match corner {
-                0 | 3 => (30, 13, 13, 30),
-                _ => (13, 13, 30, 30),
+                0 | 3 => (32, 11, 11, 32),
+                _ => (11, 11, 32, 32),
             };
             draw_enclosure(
                 &mut skel,
@@ -503,14 +529,14 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 false,
             ));
             planned.push((
-                kb_cx - 5,
-                kb_cy - 5,
-                kb_cx + 5,
-                kb_cy + 5,
+                kb_cx - 4,
+                kb_cy - 4,
+                kb_cx + 4,
+                kb_cy + 4,
                 RoomRole::Killbox,
                 true,
             ));
-            planned.push((18, 18, 26, 26, RoomRole::CentralCc, false));
+            planned.push((19, 19, 24, 24, RoomRole::CentralCc, false));
             planned.push((
                 f1x - 4,
                 f1y - 4,

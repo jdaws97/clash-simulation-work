@@ -10,9 +10,9 @@ use clash_data::json::Json;
 use clash_data::stats::Stats;
 use serde::{Deserialize, Serialize};
 
-use crate::armies::{array, object, put, string};
+use crate::armies::{array, is_siege, object, put, string};
 use crate::meta_v2::MetaBuildSpec;
-use crate::plans::{flag, number};
+use crate::plans::{flag, number, text};
 
 /// Deterministic SplitMix64 PRNG local to army evolution.
 #[derive(Clone, Debug)]
@@ -124,6 +124,8 @@ pub const SIEGES: &[&str] = &[
     "Stone Slammer",
     "Troop Launcher",
     "Sky Wagon",
+    "Battle Drill",
+    "Wall Wrecker",
 ];
 
 pub const BREWED_SPELLS: &[&str] = &[
@@ -173,6 +175,7 @@ pub const PETS: &[&str] = &[
     "Electro Owl",
     "Angry Jelly",
     "Sneezy",
+    "Greedy Raven",
 ];
 
 pub fn hero_equipment_pool(hero: &str) -> &'static [&'static str] {
@@ -254,7 +257,33 @@ impl ArmyDescriptor {
 }
 
 fn is_available_at_th(stats: &Stats, name: &str, th: i64) -> bool {
-    stats.max_level(name, th).is_some()
+    if stats.max_level(name, th).is_none() {
+        return false;
+    }
+    let attrs = stats.attrs(name);
+    for (req_field, building) in [
+        ("Barracks Level Required", "Barracks"),
+        ("Dark Barracks Level Required", "Dark Barracks"),
+        ("Workshop Level Required", "Workshop"),
+        ("Spell Factory Level Required", "Spell Factory"),
+        ("Dark Spell Factory Level Required", "Dark Spell Factory"),
+    ] {
+        let need = number(attrs, req_field, 0.0).round() as i64;
+        if need > 0 && stats.max_level(building, th).unwrap_or(0) < need {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_camp_troop_kind(stats: &Stats, name: &str) -> bool {
+    let rec = stats.record(name);
+    matches!(text(rec, "kind", ""), "troop" | "super_troop")
+}
+
+fn is_super_troop(stats: &Stats, name: &str) -> bool {
+    let rec = stats.record(name);
+    flag(rec, "super") || text(rec, "kind", "") == "super_troop"
 }
 
 fn filter_pool<'a>(stats: &Stats, pool: &'a [&'a str], th: i64) -> Vec<&'a str> {
@@ -273,11 +302,18 @@ fn is_flying_troop(stats: &Stats, name: &str) -> bool {
 }
 
 fn is_siege_name(name: &str) -> bool {
-    SIEGES.contains(&name)
+    is_siege(name)
 }
 
 fn is_spell_name(name: &str) -> bool {
     name.ends_with("Spell")
+}
+
+fn cc_spell_cap_for_th(th: i64) -> i64 {
+    match th {
+        ..=17 => TH17_CC_SPELL_CAP,
+        _ => 4,
+    }
 }
 
 fn camp_cap_for_th(th: i64) -> i64 {
@@ -664,15 +700,30 @@ impl ArmyGenome {
     pub fn repair(&mut self, stats: &Stats) {
         let camp_cap = camp_cap_for_th(self.th);
         let cc_cap = cc_troop_cap_for_th(self.th);
+        let cc_spell_cap = cc_spell_cap_for_th(self.th);
 
         let th = self.th;
-        // Merge duplicate troop/spell names & drop zero/negative or TH-unavailable counts.
+        // Merge duplicate troop/spell names & drop zero/negative, non-troop, or TH-unavailable counts.
         self.troops = merge_counts(&self.troops, |n| {
             !is_siege_name(n)
                 && !is_spell_name(n)
+                && is_camp_troop_kind(stats, n)
                 && housing_of(stats, n) > 0
                 && is_available_at_th(stats, n, th)
         });
+        // CoC hard cap: at most 2 distinct boosted Super Troop types in army camps.
+        let mut supers: Vec<(String, i64)> = self
+            .troops
+            .iter()
+            .filter(|(n, _)| is_super_troop(stats, n))
+            .map(|(n, c)| (n.clone(), housing_of(stats, n) * *c))
+            .collect();
+        if supers.len() > 2 {
+            supers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let keep: Vec<String> = supers.into_iter().take(2).map(|(n, _)| n).collect();
+            self.troops
+                .retain(|(n, _)| !is_super_troop(stats, n) || keep.iter().any(|k| k == n));
+        }
         if self.troops.is_empty() {
             self.troops.push(("Dragon".to_owned(), 10));
         }
@@ -725,6 +776,7 @@ impl ArmyGenome {
         self.cc_troops = merge_counts(&self.cc_troops, |n| {
             !is_siege_name(n)
                 && !is_spell_name(n)
+                && is_camp_troop_kind(stats, n)
                 && housing_of(stats, n) > 0
                 && is_available_at_th(stats, n, th)
         });
@@ -746,18 +798,14 @@ impl ArmyGenome {
         self.cc_spells = merge_counts(&self.cc_spells, |n| {
             is_spell_name(n) && housing_of(stats, n) > 0 && is_available_at_th(stats, n, th)
         });
-        trim_to_cap(&mut self.cc_spells, stats, TH17_CC_SPELL_CAP);
+        trim_to_cap(&mut self.cc_spells, stats, cc_spell_cap);
         let cs_used: i64 = self
             .cc_spells
             .iter()
             .map(|(n, c)| housing_of(stats, n) * *c)
             .sum();
-        if cs_used < TH17_CC_SPELL_CAP {
-            add_count(
-                &mut self.cc_spells,
-                "Freeze Spell",
-                TH17_CC_SPELL_CAP - cs_used,
-            );
+        if cs_used < cc_spell_cap {
+            add_count(&mut self.cc_spells, "Freeze Spell", cc_spell_cap - cs_used);
         }
 
         // Ensure 4 distinct TH-legal heroes, valid per-hero equipment, and 4 distinct TH-legal pets.
@@ -814,12 +862,30 @@ impl ArmyGenome {
             used_pets.push(slot.pet.clone());
         }
 
-        // Align Warden ground/air mode with army air ratio unless explicitly overridden cleanly.
+        // Align Warden ground/air mode with army air ratio and Fireball+Healer walk legality.
         let desc = self.descriptor(stats);
-        if desc.air_ratio >= 0.70 {
+        let healers: i64 = self
+            .troops
+            .iter()
+            .filter(|(n, _)| n == "Healer")
+            .map(|(_, c)| *c)
+            .sum();
+        let has_fireball = self
+            .heroes
+            .iter()
+            .any(|h| h.hero == "Grand Warden" && h.equipment.iter().any(|e| e == "Fireball"));
+        if has_fireball && healers >= 3 {
+            self.warden_mode = "ground".to_owned();
+        } else if desc.air_ratio >= 0.70 {
             self.warden_mode = "air".to_owned();
         } else if desc.air_ratio <= 0.30 {
             self.warden_mode = "ground".to_owned();
+        } else if self.warden_mode != "air" && self.warden_mode != "ground" {
+            self.warden_mode = if desc.air_ratio >= 0.50 {
+                "air".to_owned()
+            } else {
+                "ground".to_owned()
+            };
         }
         // Set charge_hero automatically if RC carries Electro Boots + >=4 Invis, or Queen + >=4 Healers.
         let invis: i64 = self
@@ -827,12 +893,6 @@ impl ArmyGenome {
             .iter()
             .chain(self.cc_spells.iter())
             .filter(|(n, _)| n == "Invisibility Spell")
-            .map(|(_, c)| *c)
-            .sum();
-        let healers: i64 = self
-            .troops
-            .iter()
-            .filter(|(n, _)| n == "Healer")
             .map(|(_, c)| *c)
             .sum();
         let rc_boots = self.heroes.iter().any(|h| {
@@ -917,6 +977,9 @@ impl ArmyGenome {
         put(&mut build, "share", Json::Num(1.0));
         put(&mut build, "war_share", Json::Num(1.0));
         put(&mut build, "warden_mode", string(&self.warden_mode));
+        if (self.tempo_scale - 1.0).abs() > 0.02 {
+            put(&mut build, "tempo_scale", Json::Num(self.tempo_scale));
+        }
 
         let mut troops = object();
         for (name, count) in &self.troops {
@@ -1088,5 +1151,65 @@ mod tests {
             let res = b.run();
             assert!(res.time > 0.0 && res.destruction <= 100);
         }
+    }
+
+    #[test]
+    fn repair_enforces_super_troop_cap_siege_kinds_th18_cc_spells_and_fireball_warden_mode() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let catalog = Catalog::load(&root.join("data/generated/catalog.json")).unwrap();
+        let mut g = ArmyGenome {
+            id: "edge-1".to_owned(),
+            name: "Edge".to_owned(),
+            th: 17,
+            warden_mode: "air".to_owned(),
+            troops: vec![
+                ("Super Bowler".to_owned(), 4),
+                ("Super Yeti".to_owned(), 4),
+                ("Super Wall Breaker".to_owned(), 4),
+                ("Super Barbarian".to_owned(), 4),
+                ("Battle Drill".to_owned(), 1),
+                ("Healer".to_owned(), 4),
+                ("Dragon".to_owned(), 6),
+            ],
+            spells: vec![("Rage Spell".to_owned(), 3)],
+            siege: "Battle Drill".to_owned(),
+            cc_troops: vec![("Wall Wrecker".to_owned(), 1), ("Yeti".to_owned(), 2)],
+            cc_spells: vec![("Freeze Spell".to_owned(), 3)],
+            heroes: vec![HeroSlot {
+                hero: "Grand Warden".to_owned(),
+                equipment: ["Fireball".to_owned(), "Rage Gem".to_owned()],
+                pet: "Unicorn".to_owned(),
+            }],
+            charge_hero: None,
+            tempo_scale: 1.0,
+            preferred_opener: None,
+        };
+        g.repair(&catalog.stats);
+        let super_types = g
+            .troops
+            .iter()
+            .filter(|(n, _)| is_super_troop(&catalog.stats, n))
+            .count();
+        assert!(super_types <= 2, "must cap boosted super troops to <= 2");
+        assert_eq!(g.siege, "Battle Drill");
+        assert!(!g.troops.iter().any(|(n, _)| n == "Battle Drill"));
+        assert!(!g.cc_troops.iter().any(|(n, _)| n == "Wall Wrecker"));
+        assert_eq!(
+            g.warden_mode, "ground",
+            "Fireball + Healers must keep Grand Warden on ground mode"
+        );
+
+        let mut g18 = g.clone();
+        g18.th = 18;
+        g18.cc_spells = vec![("Freeze Spell".to_owned(), 4)];
+        g18.heroes[0].pet = "Greedy Raven".to_owned();
+        g18.repair(&catalog.stats);
+        let cc_sp_used: i64 = g18
+            .cc_spells
+            .iter()
+            .map(|(n, c)| housing_of(&catalog.stats, n) * *c)
+            .sum();
+        assert_eq!(cc_sp_used, 4, "TH18 CC spells cap must be 4");
+        assert!(g18.heroes.iter().any(|h| h.pet == "Greedy Raven"));
     }
 }

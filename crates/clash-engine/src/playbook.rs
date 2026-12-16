@@ -2369,7 +2369,8 @@ impl PlaybookPlan {
             }
             return false;
         }
-        if fireball || champion {
+        let wants_fireball = fireball && !step.id.contains("tome") && !step.id.contains("torch");
+        if wants_fireball || champion {
             return self.attack.cluster_ability(battle, hero, false);
         }
         heroes::activate(battle, hero, false);
@@ -3552,68 +3553,79 @@ impl PlaybookPlan {
                     && !self.done(&step.id)
                     && !self.cancelled(&step.id)
             });
-            let predictive_warden = battle
-                .attackers_pool()
-                .find(|u| {
-                    u.alive
-                        && u.name_id == Name::GrandWarden
-                        && !u.ability_used
-                        && u.kit.as_ref().is_some_and(|k| k.has("Eternal Tome"))
-                })
-                .map(Unit::reference)
-                .filter(|&r| {
-                    let Some(reason) = plans::predictive_warden_tome_reason(battle, r) else {
-                        return false;
-                    };
-                    if !has_planned_tome
-                        || matches!(
-                            reason,
-                            "giga_bomb_fuse" | "imminent_th_bomb" | "blimp_core_escort"
-                        )
-                    {
-                        return true;
-                    }
-                    let gw = battle.unit(r);
-                    if t - gw.spawned_at < 6.0 || !self.main_started(battle) {
-                        return false;
-                    }
-                    // Require meaningful physical interior presence (NEVER pop Tome on outer grass
-                    // just because an RC-charge opener already pushed destruction >= 25%!).
-                    let center = battle.catalog.world as f64 / 2.0;
-                    let gw_inside_box = Self::interior(battle, gw.x, gw.y, 7.5);
-                    let gw_in_interior = if self.reactive_v2 {
-                        gw_inside_box
-                            && (battle.th.is_some_and(|id| {
-                                let th = battle.building(id);
-                                th.alive && gw.dist(th.x, th.y) <= 13.0
-                            }) || gw.dist(center, center) <= 13.5)
-                    } else {
-                        battle.th.is_some_and(|id| {
+            let has_pending_aimed_fireball = self.steps.iter().any(|step| {
+                step.action == Action::Ability
+                    && step.what.as_deref() == Some("Grand Warden")
+                    && step.aim.is_some()
+                    && !self.done(&step.id)
+                    && !self.cancelled(&step.id)
+            });
+            let predictive_warden = if has_pending_aimed_fireball {
+                None
+            } else {
+                battle
+                    .attackers_pool()
+                    .find(|u| {
+                        u.alive
+                            && u.name_id == Name::GrandWarden
+                            && !u.ability_used
+                            && u.kit.as_ref().is_some_and(|k| k.has("Eternal Tome"))
+                    })
+                    .map(Unit::reference)
+            }
+            .filter(|&r| {
+                let Some(reason) = plans::predictive_warden_tome_reason(battle, r) else {
+                    return false;
+                };
+                if !has_planned_tome
+                    || matches!(
+                        reason,
+                        "giga_bomb_fuse" | "imminent_th_bomb" | "blimp_core_escort"
+                    )
+                {
+                    return true;
+                }
+                let gw = battle.unit(r);
+                if t - gw.spawned_at < 6.0 || !self.main_started(battle) {
+                    return false;
+                }
+                // Require meaningful physical interior presence (NEVER pop Tome on outer grass
+                // just because an RC-charge opener already pushed destruction >= 25%!).
+                let center = battle.catalog.world as f64 / 2.0;
+                let gw_inside_box = Self::interior(battle, gw.x, gw.y, 7.5);
+                let gw_in_interior = if self.reactive_v2 {
+                    gw_inside_box
+                        && (battle.th.is_some_and(|id| {
                             let th = battle.building(id);
-                            th.alive && gw.dist(th.x, th.y) <= 13.5
-                        }) || gw.dist(center, center) <= 14.0
-                            || battle.destruction() >= 25
-                    };
-                    if !gw_in_interior {
-                        return false;
-                    }
-                    let aura_housing: i64 = battle
-                        .attackers_near(gw.x, gw.y, 9.0)
-                        .into_iter()
-                        .filter_map(|unit_ref| {
-                            let u = battle.unit(unit_ref);
-                            (u.alive && u.name_id != Name::Totem && u.kind != Tag::Pet)
-                                .then(|| plans::unit_cluster_weight(u))
-                        })
-                        .sum();
-                    let main_housing: i64 = self
-                        .group_units(battle, "main")
-                        .into_iter()
-                        .map(|unit_ref| plans::unit_cluster_weight(battle.unit(unit_ref)))
-                        .sum();
-                    aura_housing >= 80
-                        || (main_housing > 0 && aura_housing as f64 >= main_housing as f64 * 0.40)
-                });
+                            th.alive && gw.dist(th.x, th.y) <= 13.0
+                        }) || gw.dist(center, center) <= 13.5)
+                } else {
+                    battle.th.is_some_and(|id| {
+                        let th = battle.building(id);
+                        th.alive && gw.dist(th.x, th.y) <= 13.5
+                    }) || gw.dist(center, center) <= 14.0
+                        || battle.destruction() >= 25
+                };
+                if !gw_in_interior {
+                    return false;
+                }
+                let aura_housing: i64 = battle
+                    .attackers_near(gw.x, gw.y, 9.0)
+                    .into_iter()
+                    .filter_map(|unit_ref| {
+                        let u = battle.unit(unit_ref);
+                        (u.alive && u.name_id != Name::Totem && u.kind != Tag::Pet)
+                            .then(|| plans::unit_cluster_weight(u))
+                    })
+                    .sum();
+                let main_housing: i64 = self
+                    .group_units(battle, "main")
+                    .into_iter()
+                    .map(|unit_ref| plans::unit_cluster_weight(battle.unit(unit_ref)))
+                    .sum();
+                aura_housing >= 80
+                    || (main_housing > 0 && aura_housing as f64 >= main_housing as f64 * 0.40)
+            });
             if let Some(warden) = predictive_warden {
                 heroes::activate(battle, warden, false);
                 if battle.unit(warden).ability_used {

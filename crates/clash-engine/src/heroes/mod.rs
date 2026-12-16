@@ -965,6 +965,11 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
         unit.alive = false;
         unit.hp = 0.0;
         if hero.team == Team::Atk {
+            if battle.unit(hero).name_id == Name::RoyalChampion {
+                if let Some(tel) = &mut battle.telemetry {
+                    tel.on_rc_recall_or_death(t);
+                }
+            }
             battle.buckets_dirty = true;
         }
         spells::maybe_revive(battle, hero);
@@ -1965,6 +1970,8 @@ fn boots_quake_hit(battle: &mut Battle, field: &mut Field) {
         let building = &battle.buildings[index];
         if !(building.alive
             && building.counted
+            && (!building.hidden_tesla || building.revealed)
+            && battle.t >= building.overgrown_until
             && building.edge_distance(field.x, field.y) <= field.radius)
         {
             continue;
@@ -1989,7 +1996,11 @@ fn boots_quake_hit(battle: &mut Battle, field: &mut Field) {
     }
     for defender in battle.defenders_near(field.x, field.y, field.radius) {
         let unit = battle.unit(defender);
-        if unit.flying || unit.kind == Tag::TrapSkeleton {
+        if unit.flying
+            || unit.kind == Tag::TrapSkeleton
+            || !unit.indirect_targetable(battle)
+            || crate::effects::invulnerable(unit, battle.t)
+        {
             continue;
         }
         let target = EntityRef::Unit(defender);
@@ -2607,6 +2618,7 @@ pub fn end_dash(battle: &mut Battle, hero: UnitRef) {
                 battle.attacker_order.push(pet);
             }
             if pet.team == Team::Atk {
+                battle.insert_into_bucket(pet);
                 battle.buckets_dirty = true;
             }
         }
@@ -2616,9 +2628,14 @@ pub fn end_dash(battle: &mut Battle, hero: UnitRef) {
 // heroes.py:991-1011.
 pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
     let t = battle.t;
+    let dt = battle.dt;
     if t < battle.unit(hero).extra.pushed_until {
+        if let Some(dash) = battle.unit_mut(hero).dash.as_mut() {
+            dash.until += dt;
+        }
         return;
     }
+    let prev_bucket = battle.bucket_of(hero);
     let dash = battle.unit(hero).dash.as_ref().expect("active dash");
     let remaining = 0.0_f64.max(dash.until - t);
     let step = 15.0 * battle.dt.min(remaining);
@@ -2627,6 +2644,7 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
     unit.x += dx * step;
     unit.y += dy * step;
     if hero.team == Team::Atk {
+        battle.update_bucket(hero, prev_bucket);
         battle.buckets_dirty = true;
     }
     for index in 0..battle.buildings.len() {
@@ -2635,6 +2653,7 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
         let dash = unit.dash.as_ref().expect("active dash");
         let target = EntityRef::Building(building.id);
         if building.alive
+            && (!building.hidden_tesla || building.revealed)
             && !dash.hit.contains(&target)
             && building.edge_distance(unit.x, unit.y)
                 <= clash_layout::tactical::air_opening::BACKPACK_RADIUS
@@ -2677,10 +2696,15 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
     }
     let dash = battle.unit(hero).dash.as_ref().expect("active dash");
     if t + battle.dt >= dash.until {
+        let prev_bucket = battle.bucket_of(hero);
         let (x, y) = dash.end;
         let unit = battle.unit_mut(hero);
         unit.x = x;
         unit.y = y;
+        if hero.team == Team::Atk {
+            battle.update_bucket(hero, prev_bucket);
+            battle.buckets_dirty = true;
+        }
         end_dash(battle, hero);
     }
 }

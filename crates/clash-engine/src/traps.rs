@@ -784,9 +784,7 @@ fn tornado_cell_blocked(battle: &Battle, x: f64, y: f64) -> bool {
 // Smooth wall-sliding tornado pull: ground units slide along wall faces and respect
 // building hitboxes and world bounds instead of clipping into structures.
 pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, _until: f64) {
-    if reference.team == Team::Atk {
-        battle.buckets_dirty = true;
-    }
+    let prev_bucket = battle.bucket_of(reference);
     let max_coord = (battle.catalog.world as f64 - 0.25).max(0.25);
     let nx = nx.clamp(0.25, max_coord);
     let ny = ny.clamp(0.25, max_coord);
@@ -795,6 +793,10 @@ pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, _
         let unit = battle.unit_mut(reference);
         unit.x = nx;
         unit.y = ny;
+        if reference.team == Team::Atk {
+            battle.update_bucket(reference, prev_bucket);
+            battle.buckets_dirty = true;
+        }
         return;
     }
     let (x, y) = (unit.x, unit.y);
@@ -804,6 +806,10 @@ pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, _
         let unit = battle.unit_mut(reference);
         unit.x = nx;
         unit.y = ny;
+        if reference.team == Team::Atk {
+            battle.update_bucket(reference, prev_bucket);
+            battle.buckets_dirty = true;
+        }
         return;
     }
     // Try sliding cleanly along either cardinal axis before stopping at contact.
@@ -840,4 +846,8 @@ pub fn tornado_move(battle: &mut Battle, reference: UnitRef, nx: f64, ny: f64, _
     let unit = battle.unit_mut(reference);
     unit.x = sx;
     unit.y = sy;
+    if reference.team == Team::Atk {
+        battle.update_bucket(reference, prev_bucket);
+        battle.buckets_dirty = true;
+    }
 }

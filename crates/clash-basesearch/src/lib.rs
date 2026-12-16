@@ -134,102 +134,118 @@ pub fn build_th17_from_skeleton(
         &mut slot_rng,
         &catalog,
         rules.town_halls[&17].buildings.contains_key("squad"),
+        family_tag.is_some(),
     )?;
 
     // Repair any interior spawn holes by relocating exterior non-core buildings directly over
     // the largest remaining hole cluster (NOT floating wall dots, NOT Hidden Teslas!).
-    for _pass in 0..32 {
-        let holes = find_interior_spawn_holes(&skel, &pack.buildings);
-        if holes.is_empty() {
-            break;
-        }
-        // Pick the hole tile with most hole neighbors so 1 building clears an entire pocket!
-        let &(hx, hy) = holes
-            .iter()
-            .max_by_key(|&&(ax, ay)| {
-                holes
-                    .iter()
-                    .filter(|&&(bx, by)| (ax - bx).abs() <= 2 && (ay - by).abs() <= 2)
-                    .count()
-            })
-            .unwrap();
-        // ONLY use high-HP storages or minor defenses (`wt/at/bt`) to patch any rare interior hole —
-        // NEVER pull Gold Mines, Collectors, Drills, Helper Hut, OR outer anti-FF Mortars inside walls!
-        let cand_idx = pack
-            .buildings
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, b)| {
-                b.room_id.is_none()
-                    && !b.is_core
-                    && matches!(b.key, "gs" | "es" | "ds" | "wt" | "at" | "bt")
-            })
-            .or_else(|| {
-                if family_tag.is_some() {
+    let mut relocated = vec![false; pack.buildings.len()];
+    let repair_holes = |skel: &WallSkeleton,
+                        pack: &mut crate::packer::PackGrid,
+                        relocated: &mut [bool]| {
+        for _pass in 0..32 {
+            let holes = find_interior_spawn_holes(skel, &pack.buildings);
+            if holes.is_empty() {
+                break;
+            }
+            let &(hx, hy) = holes
+                .iter()
+                .max_by_key(|&&(ax, ay)| {
+                    holes
+                        .iter()
+                        .filter(|&&(bx, by)| (ax - bx).abs() <= 2 && (ay - by).abs() <= 2)
+                        .count()
+                })
+                .unwrap();
+
+            let mut candidates: Vec<usize> = pack
+                .buildings
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|&(i, b)| {
+                    !relocated[i]
+                        && b.room_id.is_none()
+                        && !b.is_core
+                        && matches!(b.key, "gs" | "es" | "ds" | "wt" | "at" | "bt")
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if family_tag.is_some() {
+                candidates.extend(
                     pack.buildings
                         .iter()
                         .enumerate()
                         .rev()
-                        .find(|(_, b)| b.room_id.is_none() && !b.is_core)
-                } else {
-                    None
-                }
-            })
-            .map(|(i, _)| i);
-        let Some(bi) = cand_idx else {
-            break;
-        };
-        let sz = pack.buildings[bi].size;
-        let old_x = pack.buildings[bi].x;
-        let old_y = pack.buildings[bi].y;
-        for dy in 0..sz {
-            for dx in 0..sz {
-                pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = false;
-            }
-        }
-        // Choose the legal position covering the MAXIMUM number of interior holes!
-        let mut best_pos: Option<(usize, i32, i32)> = None;
-        for oy in -(sz)..=1 {
-            for ox in -(sz)..=1 {
-                let nx = hx + ox;
-                let ny = hy + oy;
-                if nx >= 0
-                    && ny >= 0
-                    && nx + sz <= VILLAGE
-                    && ny + sz <= VILLAGE
-                    && pack.fits(nx, ny, sz)
-                {
-                    let covered = holes
-                        .iter()
-                        .filter(|&&(px, py)| {
-                            px >= nx - 1 && px <= nx + sz && py >= ny - 1 && py <= ny + sz
+                        .filter(|&(i, b)| {
+                            !relocated[i]
+                                && b.room_id.is_none()
+                                && !b.is_core
+                                && !matches!(b.key, "gs" | "es" | "ds" | "wt" | "at" | "bt")
                         })
-                        .count();
-                    if covered > 0 && best_pos.is_none_or(|(bc, _, _)| covered > bc) {
-                        best_pos = Some((covered, nx, ny));
+                        .map(|(i, _)| i),
+                );
+            }
+
+            let mut patched = false;
+            for bi in candidates {
+                let sz = pack.buildings[bi].size;
+                let old_x = pack.buildings[bi].x;
+                let old_y = pack.buildings[bi].y;
+                for dy in 0..sz {
+                    for dx in 0..sz {
+                        pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = false;
+                    }
+                }
+                let mut best_pos: Option<(usize, i32, i32)> = None;
+                for oy in -(sz)..=1 {
+                    for ox in -(sz)..=1 {
+                        let nx = hx + ox;
+                        let ny = hy + oy;
+                        if nx >= 0
+                            && ny >= 0
+                            && nx + sz <= VILLAGE
+                            && ny + sz <= VILLAGE
+                            && pack.fits(nx, ny, sz)
+                        {
+                            let covered = holes
+                                .iter()
+                                .filter(|&&(px, py)| {
+                                    px >= nx - 1 && px <= nx + sz && py >= ny - 1 && py <= ny + sz
+                                })
+                                .count();
+                            if covered > 0 && best_pos.is_none_or(|(bc, _, _)| covered > bc) {
+                                best_pos = Some((covered, nx, ny));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, nx, ny)) = best_pos {
+                    for dy in 0..sz {
+                        for dx in 0..sz {
+                            pack.occupied[(ny + dy) as usize][(nx + dx) as usize] = true;
+                        }
+                    }
+                    pack.buildings[bi].x = nx;
+                    pack.buildings[bi].y = ny;
+                    pack.buildings[bi].room_id = skel.room_id[ny as usize][nx as usize];
+                    relocated[bi] = true;
+                    patched = true;
+                    break;
+                } else {
+                    for dy in 0..sz {
+                        for dx in 0..sz {
+                            pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = true;
+                        }
                     }
                 }
             }
-        }
-        if let Some((_, nx, ny)) = best_pos {
-            for dy in 0..sz {
-                for dx in 0..sz {
-                    pack.occupied[(ny + dy) as usize][(nx + dx) as usize] = true;
-                }
+            if !patched {
+                break;
             }
-            pack.buildings[bi].x = nx;
-            pack.buildings[bi].y = ny;
-            pack.buildings[bi].room_id = skel.room_id[ny as usize][nx as usize];
-        } else {
-            for dy in 0..sz {
-                for dx in 0..sz {
-                    pack.occupied[(old_y + dy) as usize][(old_x + dx) as usize] = true;
-                }
-            }
-            break;
         }
-    }
+    };
+    repair_holes(&skel, &mut pack, &mut relocated);
 
     // Finish exact 325 walls using authentic outer anti-WB corner spacers (ZERO interior clutter!)
     let mut wall_rng = Rng64::new(genome.slot_seed ^ 0x51a7_c0de);
@@ -242,6 +258,8 @@ pub fn build_th17_from_skeleton(
             }
         }
     }
+    // Re-check once after adding exterior finish walls in case a new pocket closed off.
+    repair_holes(&skel, &mut pack, &mut relocated);
 
     // Place 5 Hidden Teslas + 47 TH17 traps via wall-aware path graph & anti-clumping engine
     let mut trap_rng = Rng64::new(genome.trap_seed);

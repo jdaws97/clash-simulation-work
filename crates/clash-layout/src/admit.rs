@@ -1103,6 +1103,16 @@ pub fn admit(
                 }
                 layout.setup.levels.insert(key.clone(), lv.clone());
             }
+            for (key, lv) in &layout.setup.levels {
+                if !levels.contains_key(key) {
+                    report.push(
+                        "account_level",
+                        &format!("$.levels.{key}"),
+                        "no unowned level override",
+                        level_json(lv),
+                    );
+                }
+            }
             for (key, lv) in hero_levels {
                 if layout.setup.hero_levels.get(key).is_some_and(|v| v != lv) {
                     report.push(
