@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod generator;
 pub mod genome;
 pub mod mutate;
 pub mod packer;
