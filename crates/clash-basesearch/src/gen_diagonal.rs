@@ -35,7 +35,11 @@ fn set_wall(skel: &mut WallSkeleton, x: i32, y: i32, budget: usize) {
         return;
     }
     let (ux, uy) = (x as usize, y as usize);
-    if !skel.grid[uy][ux] && skel.wall_count < budget && !skel.would_make_2x2(x, y) {
+    if !skel.grid[uy][ux]
+        && skel.wall_count < budget
+        && !skel.would_make_2x2(x, y)
+        && !skel.would_make_1tile_alley(x, y)
+    {
         skel.grid[uy][ux] = true;
         skel.wall_count += 1;
     }
@@ -163,7 +167,7 @@ pub fn build_diagonal_skeleton(rng: &mut Rng64) -> WallSkeleton {
         let cx = 21 + rng.range_i32(-1, 1);
         let cy = 21 + rng.range_i32(-1, 1);
         let r_inner = rng.range_i32(5, 6);
-        let r_outer = rng.range_i32(13, 14);
+        let r_outer = rng.range_i32(14, 15);
         let open_edge = if rng.chance(0.45) {
             Some(rng.next_usize(4))
         } else {
@@ -219,37 +223,37 @@ pub fn build_diagonal_skeleton(rng: &mut Rng64) -> WallSkeleton {
         draw_rect_pocket(&mut skel, 5, 32, 11, 38, Some(3), budget);
         draw_rect_pocket(&mut skel, 32, 32, 38, 38, Some(2), budget);
 
-        // Core + 4 cardinal diamond wedges + 4 corner flank rooms
-        planned.push((cx - 4, cy - 4, cx + 5, cy + 5, RoomRole::TownHall, false));
+        // Core + 4 wide cardinal diamond wedges covering full interior + 4 corner flank rooms
+        planned.push((cx - 5, cy - 5, cx + 6, cy + 6, RoomRole::TownHall, false));
         planned.push((
-            cx - 4,
-            cy - r_outer + 2,
-            cx + 5,
-            cy - r_inner - 1,
+            cx - r_outer + 2,
+            cy - r_outer + 1,
+            cx + r_outer - 1,
+            cy - r_inner,
             RoomRole::Killbox,
             false,
         ));
         planned.push((
-            cx - 4,
-            cy + r_inner + 2,
-            cx + 5,
-            cy + r_outer - 1,
+            cx - r_outer + 2,
+            cy + r_inner + 1,
+            cx + r_outer - 1,
+            cy + r_outer,
             RoomRole::CentralCc,
             false,
         ));
         planned.push((
-            cx - r_outer + 2,
-            cy - 4,
-            cx - r_inner - 1,
-            cy + 5,
+            cx - r_outer + 1,
+            cy - r_inner,
+            cx - r_inner,
+            cy + r_inner + 1,
             RoomRole::HeavyFlank,
             false,
         ));
         planned.push((
-            cx + r_inner + 2,
-            cy - 4,
-            cx + r_outer - 1,
-            cy + 5,
+            cx + r_inner + 1,
+            cy - r_inner,
+            cx + r_outer,
+            cy + r_inner + 1,
             RoomRole::OuterWing,
             open_edge.is_some(),
         ));

@@ -508,7 +508,7 @@ pub fn evaluate_payoff_matrix(
             mean_stars
         };
         let defense_score =
-            (100.0 - 22.0 * mean_stars - 12.0 * worst_stars - 0.14 * mean_destruction)
+            (100.0 - 16.0 * mean_stars - 9.0 * worst_stars - 0.25 * mean_destruction)
                 .clamp(0.0, 100.0);
 
         base_summaries.push(BaseMatrixSummary {

@@ -444,9 +444,39 @@ impl ArmyGenome {
             budget -= n as i64 * cost;
         }
 
-        // Brewed spells up to 11 housing space.
+        // Brewed spells up to 11 housing space with occasional coherent opener packages
+        // (Invis RC-charge, Clone-Blimp, Totem push, Overgrowth/Recall, or free uniform mix).
         let mut spells = Vec::new();
         let mut s_budget = TH17_SPELL_CAP;
+        let pkg_roll = rng.next_f64();
+        let mut preferred_siege: Option<&str> = None;
+        if pkg_roll < 0.22 {
+            // RC-Invis charge package (6-8 Invis + Recall + support)
+            let inv_n = 6 + rng.next_usize(3) as i64;
+            spells.push(("Invisibility Spell".to_owned(), inv_n));
+            s_budget -= inv_n;
+            if s_budget >= 2 && rng.chance(0.75) {
+                spells.push(("Recall Spell".to_owned(), 1));
+                s_budget -= 2;
+            }
+        } else if pkg_roll < 0.37 && is_air {
+            // Clone-Blimp package
+            let clone_n = 2;
+            spells.push(("Clone Spell".to_owned(), clone_n));
+            s_budget -= clone_n * 3;
+            preferred_siege = Some("Battle Blimp");
+        } else if pkg_roll < 0.52 && is_available_at_th(stats, "Totem Spell", 17) {
+            // Totem spam / mixed control package
+            let tot_n = 4 + rng.next_usize(4) as i64;
+            spells.push(("Totem Spell".to_owned(), tot_n));
+            s_budget -= tot_n;
+        } else if pkg_roll < 0.65 {
+            // Overgrowth + Rage/Freeze funneling package
+            spells.push(("Overgrowth Spell".to_owned(), 1));
+            s_budget -= 2;
+            spells.push(("Rage Spell".to_owned(), 2));
+            s_budget -= 4;
+        }
         for _ in 0..8 {
             if s_budget <= 0 || spell_pool.is_empty() {
                 break;
@@ -462,7 +492,10 @@ impl ArmyGenome {
             s_budget -= n as i64 * cost;
         }
 
-        let siege = (*rng.pick(&siege_pool)).to_owned();
+        let siege = preferred_siege
+            .filter(|&s| siege_pool.contains(&s))
+            .unwrap_or_else(|| *rng.pick(&siege_pool))
+            .to_owned();
         let mut cc_troops = Vec::new();
         let mut cc_budget = TH17_CC_TROOP_CAP;
         for _ in 0..3 {
@@ -943,14 +976,23 @@ impl ArmyGenome {
             .filter(|(n, _)| n == "Clone Spell")
             .map(|(_, c)| *c)
             .sum();
+        let totem_n: i64 = self
+            .spells
+            .iter()
+            .chain(self.cc_spells.iter())
+            .filter(|(n, _)| n == "Totem Spell")
+            .map(|(_, c)| *c)
+            .sum();
         let opener_style = if let Some(pref) = &self.preferred_opener {
             pref.clone()
-        } else if has_eq("Fireball") {
-            "fireball".to_owned()
-        } else if self.siege == "Battle Blimp" && clone_n >= 1 {
-            "clone-blimp".to_owned()
         } else if has_eq("Electro Boots") && invis >= 4 {
             "rc-charge".to_owned()
+        } else if self.siege == "Battle Blimp" && clone_n >= 1 {
+            "clone-blimp".to_owned()
+        } else if has_eq("Fireball") {
+            "fireball".to_owned()
+        } else if totem_n >= 4 {
+            "totem-push".to_owned()
         } else if has_eq("Giant Arrow") {
             "giant-arrow".to_owned()
         } else if self.siege == "Flame Flinger" {

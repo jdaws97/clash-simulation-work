@@ -216,7 +216,7 @@ def compute_nash_defense_scores(matrix_report: dict[str, Any]) -> tuple[list[flo
     for b in range(n_b):
         nash_stars = sum(w_a[a] * float(cells[b][a]["stars"]) for a in range(n_a))
         nash_dest = sum(w_a[a] * float(cells[b][a]["destruction"]) for a in range(n_a))
-        nash_def = max(0.0, min(100.0, 100.0 - 25.0 * nash_stars - 0.15 * nash_dest))
+        nash_def = max(0.0, min(100.0, 100.0 - 22.0 * nash_stars - 0.34 * nash_dest))
         raw_def = float(bases[b]["defense_score"])
         base_scores.append(round(0.55 * raw_def + 0.45 * nash_def, 3))
 

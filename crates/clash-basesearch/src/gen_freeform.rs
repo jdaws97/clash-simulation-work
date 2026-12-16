@@ -49,6 +49,10 @@ fn set_wall(skel: &mut WallSkeleton, x: i32, y: i32, val: bool) {
     }
     let ux = x as usize;
     let uy = y as usize;
+    if val && !skel.grid[uy][ux] && (skel.would_make_2x2(x, y) || skel.would_make_1tile_alley(x, y))
+    {
+        return;
+    }
     if skel.grid[uy][ux] != val {
         skel.grid[uy][ux] = val;
         if val {
@@ -270,9 +274,9 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
 
     match mode {
         0 => {
-            // Offset Town Hall island (can be central OR pushed deep toward an edge/corner)
-            let cx = 22 + rng.range_i32(-5, 5);
-            let cy = 22 + rng.range_i32(-5, 5);
+            // Offset/Central Town Hall island + 2-tile moat + shared-wall asymmetric wings
+            let cx = 21 + rng.range_i32(-4, 4);
+            let cy = 21 + rng.range_i32(-4, 4);
             let hw = 5;
             let hh = 5;
             draw_enclosure(
@@ -294,38 +298,26 @@ pub fn build_freeform_skeleton(rng: &mut Rng64) -> WallSkeleton {
                 false,
             ));
 
-            // 2-tile open moat around the island (zero spawn holes by geometry!)
-            let moat = 2;
-            let outer_x0 = (cx - hw - moat - 5).max(8);
-            let outer_x1 = (cx + hw + moat + 5).min(VILLAGE - 9);
-            let outer_y0 = (cy - hh - moat - 5).max(8);
-            let outer_y1 = (cy + hh + moat + 5).min(VILLAGE - 9);
+            // 2-tile open moat around the island with outer ring sharing wing outer walls (0 double-walls!)
+            let outer_x0 = 6;
+            let outer_x1 = 37;
+            let outer_y0 = 6;
+            let outer_y1 = 37;
             let open_side = Some(rng.next_usize(4));
             draw_enclosure(
                 &mut skel, outer_x0, outer_y0, outer_x1, outer_y1, open_side, 1, budget,
             );
 
-            // Place 3 asymmetric flanking bastions strictly outside the TH island + moat
+            // Attach 3 flanking bastions directly to outer_x0/outer_y0/outer_x1/outer_y1 so they
+            // share the outer wall cleanly instead of forming parallel double-wall 2x2 blobs!
             let wings = [
+                (outer_x0, outer_y0, cx - hw - 2, cy - 1, RoomRole::Killbox),
+                (cx + hw + 2, outer_y0, outer_x1, cy + 2, RoomRole::CentralCc),
                 (
-                    outer_x0 + 1,
-                    outer_y0 + 1,
-                    cx - hw - 2,
-                    cy - 1,
-                    RoomRole::Killbox,
-                ),
-                (
-                    cx + hw + 2,
-                    outer_y0 + 1,
-                    outer_x1 - 1,
-                    cy + 2,
-                    RoomRole::CentralCc,
-                ),
-                (
-                    outer_x0 + 1,
+                    outer_x0,
                     cy + hh + 2,
-                    outer_x1 - 1,
-                    outer_y1 - 1,
+                    outer_x1,
+                    outer_y1,
                     RoomRole::HeavyFlank,
                 ),
             ];
