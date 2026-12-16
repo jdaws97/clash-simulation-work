@@ -1410,6 +1410,73 @@ pub fn propose_surgical_neighbor(
     None
 }
 
+/// Generate one admitted surgical neighbor directly from a `Layout` + optional 44×44
+/// failure heatmap (works uniformly across Procedural, Freeform, Diagonal, and Anchor bases).
+#[allow(clippy::too_many_arguments)]
+pub fn propose_lab_surgical_neighbor(
+    base: &Layout,
+    failure_heat: Option<&[f32]>,
+    air_crisis: bool,
+    ground_crisis: bool,
+    require_hygiene: bool,
+    rules: &BaseRules,
+    catalog: Arc<Catalog>,
+    allow_eq_tower: bool,
+    rng: &mut Rng64,
+) -> Option<(Layout, ProHygieneReport, String)> {
+    let grid_len = crate::redteam::GRID_LEN;
+    let heat: Vec<f32> = match failure_heat {
+        Some(h) if h.len() == grid_len => h.to_vec(),
+        _ => vec![0.25_f32; grid_len],
+    };
+    let ev = WarCwlEval {
+        ground_heat: heat.clone(),
+        air_heat: heat.clone(),
+        totem_air_heat: heat.clone(),
+        failure_heat: heat.clone(),
+        tome_expiry_heat: heat.clone(),
+        rc_charge_heat: heat.clone(),
+        healer_heat: heat,
+        ..WarCwlEval::default()
+    };
+    let policy = strict_th17_policy();
+    for _attempt in 0..40 {
+        let mut cand = base.clone();
+        let n_ops = if rng.chance(0.40) {
+            1
+        } else if rng.chance(0.67) {
+            2
+        } else {
+            3
+        };
+        let mut tags = Vec::new();
+        for _ in 0..n_ops {
+            if let Some(tag) = apply_one_surgical_op(
+                &mut cand,
+                &ev,
+                allow_eq_tower,
+                air_crisis,
+                ground_crisis,
+                rng,
+            ) {
+                tags.push(tag);
+            }
+        }
+        if tags.is_empty() {
+            continue;
+        }
+        if admit(cand.clone(), rules, Arc::clone(&catalog), &policy).is_err() {
+            continue;
+        }
+        let rep = audit_layout(&cand, &catalog);
+        if require_hygiene && !rep.passed {
+            continue;
+        }
+        return Some((cand, rep, tags.join(" + ")));
+    }
+    None
+}
+
 /// Break a visible Arrow + Backpack line by exchanging an exposed defense
 /// with a same-size structure. Re-scout after every swap because a storage
 /// site can still intersect the original line after a defense moves there.

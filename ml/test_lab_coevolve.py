@@ -9,6 +9,7 @@ from pathlib import Path
 from lab_coevolve import (
     compute_nash_defense_scores,
     load_checkpoint,
+    regularize_nash_weights,
     save_checkpoint,
     select_active_armies,
     select_active_bases,
@@ -43,6 +44,13 @@ class LabCoevolveTests(unittest.TestCase):
         wb, wa = solve_zero_sum_nash(payoff)
         self.assertGreater(wb[0], 0.90)
         self.assertGreater(wa[1], 0.90)
+
+    def test_regularize_nash_weights_prevents_single_army_collapse(self):
+        collapsed = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        reg = regularize_nash_weights(collapsed, max_share=0.35, floor_mix=0.20)
+        self.assertAlmostEqual(sum(reg), 1.0, places=6)
+        self.assertLessEqual(max(reg), 0.35 + 1e-6)
+        self.assertTrue(all(x > 0.05 for x in reg))
 
     def test_map_elites_and_diverse_armies_replace_only_on_improvement(self):
         matrix_r0 = {

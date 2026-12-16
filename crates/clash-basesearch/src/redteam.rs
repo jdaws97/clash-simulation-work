@@ -209,7 +209,7 @@ pub struct ArmyEvalRow {
     pub traces: Vec<Json>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct WarCwlEval {
     pub ranked: bool,
     pub defender_trophies: f64,

@@ -196,8 +196,47 @@ def solve_zero_sum_nash(
     return ([x * inv for x in avg_b], [x * inv for x in avg_a])
 
 
+def regularize_nash_weights(weights: list[float], max_share: float = 0.40, floor_mix: float = 0.18) -> list[float]:
+    """Prevent single-strategy Nash collapse when one anchor dominates all bases.
+
+    Blends in a small uniform floor and iteratively caps any single strategy weight
+    at `max_share` (when `len(weights) >= 4`) so the top 3-5 hard counters always
+    exert simultaneous evolutionary pressure.
+    """
+    n = len(weights)
+    if n == 0:
+        return []
+    if n < 4:
+        s = sum(weights) or 1.0
+        return [w / s for w in weights]
+    u = 1.0 / n
+    w = [(1.0 - floor_mix) * x + floor_mix * u for x in weights]
+    cap = max(max_share, u)
+    for _ in range(8):
+        excess = 0.0
+        uncapped = []
+        for i, val in enumerate(w):
+            if val > cap:
+                excess += val - cap
+                w[i] = cap
+            else:
+                uncapped.append(i)
+        if excess <= 1e-9 or not uncapped:
+            break
+        u_sum = sum(w[i] for i in uncapped)
+        if u_sum <= 1e-12:
+            share = excess / len(uncapped)
+            for i in uncapped:
+                w[i] += share
+        else:
+            for i in uncapped:
+                w[i] += excess * (w[i] / u_sum)
+    total = sum(w) or 1.0
+    return [x / total for x in w]
+
+
 def compute_nash_defense_scores(matrix_report: dict[str, Any]) -> tuple[list[float], list[float], list[float], list[float]]:
-    """Compute Nash-weighted defense & offense scores from a Rust PayoffMatrixReport."""
+    """Compute regularized Nash-weighted defense & offense scores from a Rust PayoffMatrixReport."""
     cells = matrix_report.get("cells", [])
     bases = matrix_report.get("bases", [])
     armies = matrix_report.get("armies", [])
@@ -209,7 +248,9 @@ def compute_nash_defense_scores(matrix_report: dict[str, Any]) -> tuple[list[flo
         [float(cells[b][a]["stars"]) + 0.01 * float(cells[b][a]["destruction"]) for a in range(n_a)]
         for b in range(n_b)
     ]
-    w_b, w_a = solve_zero_sum_nash(payoff)
+    raw_wb, raw_wa = solve_zero_sum_nash(payoff)
+    w_b = regularize_nash_weights(raw_wb, max_share=0.40, floor_mix=0.15)
+    w_a = regularize_nash_weights(raw_wa, max_share=0.35, floor_mix=0.20)
 
     # Blend raw defense_score with Nash-weighted expected hold so PSRO prioritizes unbreakable bases.
     base_scores: list[float] = []
@@ -492,6 +533,8 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         )
 
     anchor_base = load_anchor_base_record(Path("data/generated/target17.json"))
+    prev_air_crisis = True
+    prev_ground_crisis = False
 
     for r in range(start_round, rounds):
         t0 = time.perf_counter()
@@ -499,9 +542,48 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         rdir.mkdir(parents=True, exist_ok=True)
         rseed = base_seed + r * 1009
 
-        # 1. Generate candidate bases across all 3 families (Procedural, Freeform, Diagonal).
-        gen_count = preset.bases_per_round * (2 if args.oversample else 1)
+        # 1. Generate + surgically mutate candidate bases across all 3 families.
+        # Round 0: 100% fresh exploration + pinned anchor-target17.
+        # Rounds >= 1: 60% surgical mutations of top MAP-Elites parents + 40% fresh exploration!
         cand_bases_dir = rdir / "cand_bases"
+        fresh_bases: list[dict[str, Any]] = []
+        if r > 0 and base_archive:
+            mut_count = max(int(round(preset.bases_per_round * 0.60)), 2)
+            gen_count = max(preset.bases_per_round - mut_count, 2) * (2 if args.oversample else 1)
+            parents_bases_path = rdir / "parent_bases.jsonl"
+            top_base_parents = sorted(
+                base_archive.values(),
+                key=lambda x: float(x.get("psro_score", 0.0)),
+                reverse=True,
+            )[: max(preset.active_base_cap // 2, 6)]
+            write_jsonl(parents_bases_path, top_base_parents)
+            mut_dir = rdir / "mut_bases"
+            mut_cmd = [
+                str(clash),
+                "lab",
+                "mutate-bases",
+                "--parents",
+                str(parents_bases_path),
+                "--count",
+                str(mut_count),
+                "--gate",
+                preset.gate,
+                "--seed",
+                str(rseed + 13),
+                "--out",
+                str(mut_dir),
+                "--threads",
+                str(args.threads),
+            ]
+            if prev_air_crisis:
+                mut_cmd.append("--air-crisis")
+            if prev_ground_crisis:
+                mut_cmd.append("--ground-crisis")
+            run_cmd(mut_cmd)
+            fresh_bases.extend(read_jsonl(mut_dir / "bases.jsonl"))
+        else:
+            gen_count = preset.bases_per_round * (2 if args.oversample else 1)
+
         run_cmd(
             [
                 str(clash),
@@ -521,7 +603,7 @@ def run_coevolution(args: argparse.Namespace) -> Path:
                 str(args.threads),
             ]
         )
-        fresh_bases = read_jsonl(cand_bases_dir / "bases.jsonl")
+        fresh_bases.extend(read_jsonl(cand_bases_dir / "bases.jsonl"))
         if r == 0 and anchor_base is not None:
             # Keep anchor-target17 pinned outside prescreen truncation so it is always benchmarked.
             fresh_bases = [anchor_base] + prescreen_candidates(
@@ -533,6 +615,8 @@ def run_coevolution(args: argparse.Namespace) -> Path:
             )
 
         # 2. Sample or evolve universal ArmyGenomes (+ frozen anchors on round 0).
+        # On rounds >= 1, seed parents with top evolved elites PLUS top meta anchors so
+        # crossover/mutation can push past meta archetypes instead of reinventing basics.
         cand_armies_path = rdir / "cand_armies.jsonl"
         evo_cmd = [
             str(clash),
@@ -549,15 +633,22 @@ def run_coevolution(args: argparse.Namespace) -> Path:
             evo_cmd.extend(["--anchors", "--max-anchors", str(preset.max_anchors)])
             if preset.th19_dips:
                 evo_cmd.append("--th19-dips")
-        if army_archive:
+        if army_archive or anchors:
             parents_path = rdir / "parent_armies.jsonl"
-            top_parents = sorted(
+            top_evo_parents = sorted(
                 army_archive.values(),
                 key=lambda x: float(x.get("psro_score", 0.0)),
                 reverse=True,
             )[: max(preset.armies_per_round, 6)]
-            write_jsonl(parents_path, top_parents)
-            evo_cmd.extend(["--parents", str(parents_path)])
+            top_anchor_parents = sorted(
+                [a for a in anchors if int(a.get("genome", {}).get("th", 17)) == 17],
+                key=lambda x: float(x.get("psro_score", 0.0)),
+                reverse=True,
+            )[:3]
+            combined_parents = top_evo_parents + top_anchor_parents
+            if combined_parents:
+                write_jsonl(parents_path, combined_parents)
+                evo_cmd.extend(["--parents", str(parents_path)])
         run_cmd(evo_cmd)
         cand_armies = read_jsonl(cand_armies_path)
         if not anchors:
@@ -626,6 +717,19 @@ def run_coevolution(args: argparse.Namespace) -> Path:
         army_imps = update_diverse_armies(
             army_archive, active_armies, matrix_report, nash_a, r, anchors=anchors
         )
+        # Update next-round surgical crisis flags from the strongest active air vs ground armies.
+        air_stars = [
+            float(a["mean_stars"])
+            for a in matrix_report.get("armies", [])
+            if str(a.get("niche_key", "")).startswith("air|")
+        ]
+        ground_stars = [
+            float(a["mean_stars"])
+            for a in matrix_report.get("armies", [])
+            if str(a.get("niche_key", "")).startswith("ground|")
+        ]
+        prev_air_crisis = bool(air_stars) and max(air_stars) >= 2.25
+        prev_ground_crisis = bool(ground_stars) and max(ground_stars) >= 2.15
 
         fam_counts: dict[str, int] = {}
         for entry in base_archive.values():
@@ -674,10 +778,11 @@ def run_coevolution(args: argparse.Namespace) -> Path:
             f"{round_stat['best_base_mean_stars']:.2f}*) | "
             f"top breaker=+{round_stat['best_anchor_breaker']:.2f}"
         )
+        viewer_script = Path("scripts/lab_viewer.py")
+        if not args.no_viewer and viewer_script.is_file():
+            run_cmd([sys.executable, str(viewer_script), str(out_dir)])
 
-    viewer_script = Path("scripts/lab_viewer.py")
-    if not args.no_viewer and viewer_script.is_file():
-        run_cmd([sys.executable, str(viewer_script), str(out_dir)])
+    if not args.no_viewer and (out_dir / "lab.html").is_file():
         print(f"Lab Viewer ready -> {out_dir / 'lab.html'}")
 
     return out_dir

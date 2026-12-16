@@ -18,6 +18,8 @@ use clash_basesearch::generator::{BaseDescriptor, GeneratorFamily};
 use clash_basesearch::matrix::{
     army_niche_key, evaluate_payoff_matrix, ArmyEntry, BaseEntry, MatrixConfig,
 };
+use clash_basesearch::redteam::GRID_LEN;
+use clash_basesearch::surgery::propose_lab_surgical_neighbor;
 use clash_basesearch::tensor::encode_layout_tensors;
 use clash_basesearch::Rng64;
 use clash_data::catalog::Catalog;
@@ -36,11 +38,45 @@ pub enum LabCmd {
     /// Generate legal 325-wall bases across Procedural, Freeform, and Diagonal families
     #[command(name = "generate-bases")]
     GenerateBases(GenerateBasesArgs),
+    /// Surgically mutate parent bases (any family) guided by optional failure heatmaps
+    #[command(name = "mutate-bases")]
+    MutateBases(MutateBasesArgs),
     /// Sample, mutate, or cross legal ArmyGenomes (plus optional meta anchors)
     #[command(name = "evolve-armies")]
     EvolveArmies(EvolveArmiesArgs),
     /// Evaluate a Bases × Armies payoff matrix via rayon and export champion replays
     Matrix(MatrixArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct MutateBasesArgs {
+    /// Parent bases JSONL (Procedural, Freeform, Diagonal, or Anchor)
+    #[arg(long)]
+    pub parents: PathBuf,
+    /// Number of mutated child bases to generate
+    #[arg(long, default_value_t = 18)]
+    pub count: usize,
+    /// Acceptance gate: legal | hygiene
+    #[arg(long, default_value = "legal")]
+    pub gate: String,
+    /// Optional binary f32 heatmaps file aligned with parents (N_parents * 44 * 44)
+    #[arg(long)]
+    pub heatmaps: Option<PathBuf>,
+    /// Bias surgical ops toward anti-air / anti-Totem dragon defenses
+    #[arg(long = "air-crisis")]
+    pub air_crisis: bool,
+    /// Bias surgical ops toward anti-ground / anti-Meteor-Golem defenses
+    #[arg(long = "ground-crisis")]
+    pub ground_crisis: bool,
+    /// Deterministic RNG seed
+    #[arg(long, default_value_t = 2026_1216)]
+    pub seed: u64,
+    /// Output directory for bases.jsonl, tensors.f32, scalars.f32
+    #[arg(long, default_value = "local/lab-mutated")]
+    pub out: PathBuf,
+    /// Worker thread count
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
 }
 
 #[derive(Args, Debug)]
@@ -155,6 +191,7 @@ pub struct ArmyRecord {
 pub fn run_cmd(cmd: LabCmd) -> Result<(), String> {
     match cmd {
         LabCmd::GenerateBases(args) => cmd_generate_bases(args),
+        LabCmd::MutateBases(args) => cmd_mutate_bases(args),
         LabCmd::EvolveArmies(args) => cmd_evolve_armies(args),
         LabCmd::Matrix(args) => cmd_matrix(args),
     }
@@ -313,6 +350,138 @@ fn cmd_generate_bases(args: GenerateBasesArgs) -> Result<(), String> {
         "Generated {} bases ({} MAP-Elites cells, {} attempts, {:.2}s) -> {}",
         records.len(),
         unique_cells.len(),
+        attempt,
+        t0.elapsed().as_secs_f64(),
+        args.out.display()
+    );
+    Ok(())
+}
+
+fn read_f32_bin(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err(format!("{} byte length not multiple of 4", path.display()));
+    }
+    Ok(chunks.iter().map(|&c| f32::from_le_bytes(c)).collect())
+}
+
+fn cmd_mutate_bases(args: MutateBasesArgs) -> Result<(), String> {
+    let t0 = Instant::now();
+    let require_hygiene = match args.gate.to_ascii_lowercase().as_str() {
+        "legal" => false,
+        "hygiene" => true,
+        other => return Err(format!("unknown --gate '{other}' (expected legal|hygiene)")),
+    };
+    let (catalog, rules) = load_catalog_and_rules()?;
+    let parents = load_base_entries(&args.parents, catalog.as_ref())?;
+    if parents.is_empty() {
+        return Err("mutate-bases requires at least 1 parent base".to_owned());
+    }
+    let heatmaps_flat = match &args.heatmaps {
+        Some(p) if p.is_file() => Some(read_f32_bin(p)?),
+        _ => None,
+    };
+    let threads = args.threads.max(1);
+
+    let mut seen_hashes: BTreeSet<String> = parents
+        .iter()
+        .filter_map(|p| serde_json::to_string(&p.layout.to_json()).ok())
+        .map(|s| fnv1a_hex(&s))
+        .collect();
+    let mut records: Vec<BaseRecord> = Vec::with_capacity(args.count);
+    let mut all_tensors: Vec<f32> = Vec::new();
+    let mut all_scalars: Vec<f32> = Vec::new();
+
+    let max_attempts = (args.count * 12).max(48);
+    let mut attempt = 0usize;
+
+    while records.len() < args.count && attempt < max_attempts {
+        let remaining = args.count - records.len();
+        let batch_n = (remaining * 2).max(threads * 2).min(max_attempts - attempt);
+        let jobs: Vec<(usize, usize, u64)> = (0..batch_n)
+            .map(|k| {
+                let idx = attempt + k;
+                let pi = idx % parents.len();
+                let seed = args.seed.wrapping_add((idx as u64 + 1) * 11_317);
+                (idx, pi, seed)
+            })
+            .collect();
+        attempt += batch_n;
+
+        let mut results: Vec<(usize, BaseRecord, Vec<f32>, Vec<f32>)> = with_pool(threads, || {
+            jobs.par_iter()
+                .filter_map(|&(idx, pi, seed)| {
+                    let parent = &parents[pi];
+                    let heat_slice = heatmaps_flat.as_ref().and_then(|flat| {
+                        let start = pi * GRID_LEN;
+                        flat.get(start..start + GRID_LEN)
+                    });
+                    let mut rng = Rng64::new(seed);
+                    let (mutated, rep, _tags) = propose_lab_surgical_neighbor(
+                        &parent.layout,
+                        heat_slice,
+                        args.air_crisis,
+                        args.ground_crisis,
+                        require_hygiene,
+                        &rules,
+                        Arc::clone(&catalog),
+                        true,
+                        &mut rng,
+                    )?;
+                    let layout_str = serde_json::to_string(&mutated.to_json()).ok()?;
+                    let lhash = fnv1a_hex(&layout_str);
+                    let layout_val: serde_json::Value = serde_json::from_str(&layout_str).ok()?;
+                    let desc = BaseDescriptor::compute(&mutated, &rep, mutated.walls.len());
+                    let (sp, sc) = encode_layout_tensors(&mutated, catalog.as_ref(), Some(&rep));
+                    let fam = if parent.family == "anchor" {
+                        "procedural".to_owned()
+                    } else {
+                        parent.family.clone()
+                    };
+                    let rec = BaseRecord {
+                        id: format!("{}-{}-m{:03}", fam, &lhash[..6], idx),
+                        family: fam,
+                        layout_hash: lhash,
+                        descriptor: desc,
+                        audit: rep,
+                        layout: layout_val,
+                    };
+                    Some((idx, rec, sp, sc))
+                })
+                .collect()
+        })?;
+        results.sort_by_key(|(idx, _, _, _)| *idx);
+
+        for (_, rec, sp, sc) in results {
+            if records.len() >= args.count {
+                break;
+            }
+            if seen_hashes.insert(rec.layout_hash.clone()) {
+                records.push(rec);
+                all_tensors.extend_from_slice(&sp);
+                all_scalars.extend_from_slice(&sc);
+            }
+        }
+    }
+
+    fs::create_dir_all(&args.out).map_err(|e| format!("mkdir {}: {e}", args.out.display()))?;
+    let jsonl_path = args.out.join("bases.jsonl");
+    let mut f = BufWriter::new(
+        File::create(&jsonl_path).map_err(|e| format!("create {}: {e}", jsonl_path.display()))?,
+    );
+    for rec in &records {
+        let line = serde_json::to_string(rec).map_err(|e| format!("serialize base: {e}"))?;
+        writeln!(f, "{line}").map_err(|e| format!("write base: {e}"))?;
+    }
+    f.flush().map_err(|e| format!("flush bases.jsonl: {e}"))?;
+    write_f32_bin(&args.out.join("tensors.f32"), &all_tensors)?;
+    write_f32_bin(&args.out.join("scalars.f32"), &all_scalars)?;
+
+    println!(
+        "Mutated {} bases from {} parents ({} attempts, {:.2}s) -> {}",
+        records.len(),
+        parents.len(),
         attempt,
         t0.elapsed().as_secs_f64(),
         args.out.display()

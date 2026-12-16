@@ -526,15 +526,24 @@ pub fn evaluate_payoff_matrix(
         });
     }
 
-    // Best anchor performance on each base (for anchor-breaker novelty bonus).
-    let best_anchor_per_base: Vec<f64> = (0..n_bases)
+    // Blended meta-anchor benchmark on each base (50% mean anchor + 50% top-2 mean anchor)
+    // so a single 3*/100% dominant anchor does not zero out anchor-breaker signal for strong evolved armies.
+    let anchor_ref_per_base: Vec<f64> = (0..n_bases)
         .map(|bi| {
-            armies
+            let mut perfs: Vec<f64> = armies
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| a.is_anchor)
                 .map(|(ai, _)| cells[bi][ai].stars + 0.01 * cells[bi][ai].destruction)
-                .fold(0.0_f64, f64::max)
+                .collect();
+            if perfs.is_empty() {
+                return 0.0;
+            }
+            perfs.sort_by(|a, b| b.total_cmp(a));
+            let mean = perfs.iter().sum::<f64>() / perfs.len() as f64;
+            let k = perfs.len().min(2);
+            let topk = perfs[..k].iter().sum::<f64>() / k as f64;
+            0.5 * mean + 0.5 * topk
         })
         .collect();
     let has_anchors = armies.iter().any(|a| a.is_anchor);
@@ -552,7 +561,7 @@ pub fn evaluate_payoff_matrix(
             p3_sum += c.three_star_rate;
             if has_anchors && !army.is_anchor {
                 let perf = c.stars + 0.01 * c.destruction;
-                breaker_sum += (perf - best_anchor_per_base[bi]).max(0.0);
+                breaker_sum += (perf - anchor_ref_per_base[bi]).max(0.0);
             }
         }
         let inv = 1.0 / n_bases as f64;
@@ -638,9 +647,9 @@ pub fn evaluate_payoff_matrix(
                 .filter(|&(_, ai)| !armies[ai].is_anchor)
                 .max_by(|&(b1, a1), &(b2, a2)| {
                     let u1 = (cells[b1][a1].stars + 0.01 * cells[b1][a1].destruction)
-                        - best_anchor_per_base[b1];
+                        - anchor_ref_per_base[b1];
                     let u2 = (cells[b2][a2].stars + 0.01 * cells[b2][a2].destruction)
-                        - best_anchor_per_base[b2];
+                        - anchor_ref_per_base[b2];
                     u1.total_cmp(&u2)
                 })
             {
