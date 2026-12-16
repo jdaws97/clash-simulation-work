@@ -1440,11 +1440,14 @@ pub fn propose_lab_surgical_neighbor(
         ..WarCwlEval::default()
     };
     let parent_st_ok = crate::audit::spell_towers_have_good_coverage(base, &catalog);
-    let parent_st_total: usize = base
+    let parent_st_score: i32 = base
         .buildings
         .iter()
         .filter(|b| b.key == "st")
-        .map(|st| crate::audit::spell_tower_covered_count(base, st, &catalog).0)
+        .map(|st| {
+            let (cnt, inner, stor, _) = crate::audit::spell_tower_aura_stats(base, st, &catalog);
+            (cnt as i32) * 3 + (inner as i32) * 2 - (stor as i32) * 8
+        })
         .sum();
     let policy = strict_th17_policy();
     for _attempt in 0..48 {
@@ -1477,14 +1480,19 @@ pub fn propose_lab_surgical_neighbor(
         }
         let cand_st_ok = crate::audit::spell_towers_have_good_coverage(&cand, &catalog);
         if !cand_st_ok {
-            let cand_st_total: usize = cand
+            let cand_st_score: i32 = cand
                 .buildings
                 .iter()
                 .filter(|b| b.key == "st")
-                .map(|st| crate::audit::spell_tower_covered_count(&cand, st, &catalog).0)
+                .map(|st| {
+                    let (cnt, inner, stor, _) =
+                        crate::audit::spell_tower_aura_stats(&cand, st, &catalog);
+                    (cnt as i32) * 3 + (inner as i32) * 2 - (stor as i32) * 8
+                })
                 .sum();
-            // Never degrade Spell Tower coverage; if parent was weak, only accept strict improvement!
-            if parent_st_ok || cand_st_total <= parent_st_total {
+            // Never degrade Spell Tower coverage or swap storages into ST rings;
+            // if parent was weak, only accept strict improvement!
+            if parent_st_ok || cand_st_score <= parent_st_score {
                 continue;
             }
         }

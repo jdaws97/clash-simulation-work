@@ -382,6 +382,9 @@ where
                 let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
                 let rim_pen = if is_key_def && edge < 6 { -400.0 } else { 0.0 };
                 let s = score_fn(pack, skel, rid, x, y) + rim_pen + rng.next_f64() * 0.15;
+                if !s.is_finite() {
+                    continue;
+                }
                 if best.is_none_or(|(bs, _, _)| s > bs) {
                     best = Some((s, x, y));
                 }
@@ -406,6 +409,9 @@ where
                     let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
                     let rim_pen = if is_key_def && edge < 6 { -400.0 } else { 0.0 };
                     let s = score_fn(pack, skel, rid, x, y) + rim_pen + rng.next_f64() * 0.15;
+                    if !s.is_finite() {
+                        continue;
+                    }
                     if best.is_none_or(|(bs, _, _)| s > bs) {
                         best = Some((s, x, y));
                     }
@@ -1469,78 +1475,16 @@ pub fn pack_th17_buildings(
     }
 
     // -------------------------------------------------------------------------
-    // STAGE 4: Interior Tanking Storages (3-5 INSIDE WALLS — BEFORE remaining filler!)
-    // THIS IS WHAT MAKES BASES PLAY LIKE REAL PRO BASES (`real-l3x`, `rb02`):
-    // High-HP storages placed directly inside compartments tanking for Infernos/Scatters/X-Bows/Mono!
-    // -------------------------------------------------------------------------
-    let interior_storage_keys: [&'static str; 9] =
-        ["ds", "gs", "es", "gs", "es", "gs", "es", "gs", "es"];
-    let target_int_stor = genome.interior_storages.clamp(4, 9);
-    let mut placed_int_stor = 0usize;
-    let mut exterior_storages: Vec<&'static str> = Vec::new();
-    for &skey in &interior_storage_keys {
-        if placed_int_stor < target_int_stor {
-            let placed = place_in_rooms(
-                &mut pack,
-                skel,
-                &all_non_dead,
-                skey,
-                3,
-                None,
-                false,
-                rng,
-                |p, _, rid, x, y| {
-                    let cx = x as f64 + 1.5;
-                    let cy = y as f64 + 1.5;
-                    // Best tanking spot: inside a room that has a high-DPS defense,
-                    // slightly toward the outer side of that room (ed = 1.5..=4.5) so attackers
-                    // get stuck chewing through 4,050-4,500 HP while core defenses shred them!
-                    let ed = p.footprint_ext_dist(x, y, 3);
-                    let shield_dps: f64 = p
-                        .buildings
-                        .iter()
-                        .filter(|b| {
-                            matches!(
-                                b.key,
-                                "th" | "mono" | "scatter" | "inferno" | "xbow" | "firespitter"
-                            )
-                        })
-                        .map(|b| {
-                            let d = b.dist(cx, cy);
-                            if (3.0..=6.5).contains(&d) {
-                                6.0
-                            } else {
-                                0.0
-                            }
-                        })
-                        .sum();
-                    let same_room_stor = p
-                        .buildings
-                        .iter()
-                        .filter(|b| matches!(b.key, "gs" | "es" | "ds") && b.room_id == Some(rid))
-                        .count();
-                    let gap = p.min_bldg_gap(x, y, 3, false);
-                    let ed_score = if (1.0..=5.0).contains(&ed) { 10.0 } else { 4.0 };
-                    ed_score + shield_dps - (same_room_stor as f64) * 14.0
-                        + if gap >= 1 { 4.0 } else { -4.0 }
-                },
-            );
-            if placed.is_some() {
-                placed_int_stor += 1;
-                continue;
-            }
-        }
-        exterior_storages.push(skey);
-    }
-
-    // -------------------------------------------------------------------------
-    // STAGE 5: Heavy Merged Defenses (Ricochet x3, MAT x3) + Hero Banners x4 + Builder Huts x5
+    // STAGE 4A: Heavy Merged Defenses (Ricochet x3, MAT x3) BEFORE Spell Towers & Storages
+    // Placing Ricochet & MAT first forms rich 4-6 defense killzones for Rage/Invis Spell Towers
+    // and ensures Elixir/Gold Storages NEVER steal prime interior tiles inside Spell Tower rings!
     // -------------------------------------------------------------------------
     for key in ["ric", "mat", "ric", "mat", "ric", "mat"] {
         let mut pref = outer_rooms.clone();
         pref.extend_from_slice(&flank_rooms);
         pref.extend_from_slice(&kb_rooms);
         pref.extend_from_slice(&cc_rooms);
+        pref.extend_from_slice(&th_rooms);
         let placed = place_in_rooms(
             &mut pack,
             skel,
@@ -1577,7 +1521,9 @@ pub fn pack_th17_buildings(
     }
 
     // -------------------------------------------------------------------------
+    // STAGE 4B: Spell Towers x2 (placed BEFORE interior storages!)
     // Recompute the available DPS once per layout, outside the slot loop.
+    // -------------------------------------------------------------------------
     let coverage: Vec<_> = pack
         .buildings
         .iter()
@@ -1590,7 +1536,7 @@ pub fn pack_th17_buildings(
         .enumerate()
         .skip(pack.buildings.iter().filter(|b| b.key == "st").count())
     {
-        let st_cands = if (matches!(
+        let st_pref_rooms = if (matches!(
             genome.style,
             crate::genome::ArchStyle::AntiDipFortress | crate::genome::ArchStyle::DiamondMoat
         ) && (i == 0 || is_double_invis))
@@ -1608,7 +1554,7 @@ pub fn pack_th17_buildings(
         } else {
             &all_non_dead
         };
-        let score_st = |p: &PackGrid, x: i32, y: i32| -> f64 {
+        let score_st = |p: &PackGrid, rid: Option<usize>, x: i32, y: i32| -> f64 {
             let cx = x as f64 + 1.0;
             let cy = y as f64 + 1.0;
             let ed = p.footprint_ext_dist(x, y, 2);
@@ -1619,6 +1565,11 @@ pub fn pack_th17_buildings(
                 -(11 - map_edge) as f64 * 35.0
             } else {
                 18.0
+            };
+            let pref_room_bonus = if rid.is_some_and(|r| st_pref_rooms.contains(&r)) {
+                35.0
+            } else {
+                0.0
             };
             let other_st_pen: f64 = p
                 .buildings
@@ -1645,12 +1596,27 @@ pub fn pack_th17_buildings(
                 .sum();
             let arrow_mult = if st_mode == Mode::Invis { 2.5 } else { 1.8 };
             let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * arrow_mult;
+            let stor_pen: f64 = p
+                .buildings
+                .iter()
+                .filter(|b| matches!(b.key, "gs" | "es" | "ds"))
+                .map(|b| {
+                    let d = b.dist(cx, cy);
+                    match st_mode {
+                        Mode::Rage if d <= 5.2 => -1_000.0,
+                        Mode::Invis if d <= 4.6 => -1_000.0,
+                        _ if d <= 3.5 => -200.0,
+                        _ => 0.0,
+                    }
+                })
+                .sum();
 
             match st_mode {
                 Mode::Rage | Mode::Invis => {
                     let mut value = 0.0;
                     let mut count = 0usize;
-                    let mut covers_th = false;
+                    let mut inner_count = 0usize;
+                    let mut heavy_count = 0usize;
                     for (b, &(half, dps)) in p.buildings.iter().zip(&coverage) {
                         let audit_eligible = if st_mode == Mode::Invis {
                             matches!(
@@ -1691,8 +1657,12 @@ pub fn pack_th17_buildings(
                             continue;
                         }
                         count += 1;
-                        if b.key == "th" {
-                            covers_th = true;
+                        let center_d = b.dist(cx, cy);
+                        if center_d <= 5.0 {
+                            inner_count += 1;
+                        }
+                        if !matches!(b.key, "bt" | "wt" | "at") {
+                            heavy_count += 1;
                         }
                         let shared = p.buildings.iter().any(|prev| {
                             prev.key == "st"
@@ -1712,27 +1682,41 @@ pub fn pack_th17_buildings(
                         };
                         value += effect * if shared { 0.25 } else { 1.0 };
                         if st_mode == Mode::Invis && b.key == "th" && !shared {
-                            value += 800.0;
+                            value += 650.0;
                         }
                     }
                     let sparse_pen = if st_mode == Mode::Rage {
-                        if count < 3 {
-                            1_200.0 + (3 - count) as f64 * 400.0
-                        } else if count == 3 {
-                            120.0
+                        let edge_pen = if count < 4 {
+                            1_400.0 + (4 - count) as f64 * 500.0
                         } else {
                             0.0
-                        }
-                    } else if count < 2 {
-                        1_400.0
-                    } else if count == 2 && !covers_th {
-                        650.0
+                        };
+                        let inner_pen = if inner_count < 3 {
+                            (3 - inner_count) as f64 * 320.0
+                        } else {
+                            0.0
+                        };
+                        let heavy_pen = if heavy_count < 3 {
+                            (3 - heavy_count) as f64 * 260.0
+                        } else {
+                            0.0
+                        };
+                        edge_pen + inner_pen + heavy_pen
+                    } else if count < 3 {
+                        1_800.0 + (3 - count) as f64 * 600.0
+                    } else if count == 3 {
+                        220.0
                     } else {
                         0.0
                     };
-                    let count_bonus =
-                        count as f64 * if st_mode == Mode::Invis { 65.0 } else { 55.0 };
-                    ed * 4.0 + bait_pen + count_bonus + value / 3.5 - sparse_pen + other_st_pen
+                    let count_bonus = if st_mode == Mode::Invis {
+                        count as f64 * 95.0
+                    } else {
+                        count as f64 * 60.0 + inner_count as f64 * 55.0
+                    };
+                    ed * 4.0 + bait_pen + pref_room_bonus + count_bonus + value / 3.2 - sparse_pen
+                        + other_st_pen
+                        + stor_pen
                         - arrow_pen
                 }
                 _ => {
@@ -1764,7 +1748,9 @@ pub fn pack_th17_buildings(
                         }
                     }
                     let sparse_pen = if count < 3 {
-                        900.0 + (3 - count) as f64 * 300.0
+                        1_200.0 + (3 - count) as f64 * 400.0
+                    } else if count == 3 {
+                        120.0
                     } else {
                         0.0
                     };
@@ -1777,10 +1763,12 @@ pub fn pack_th17_buildings(
                         -3.5 * (d_anc - 4.2).abs()
                     };
                     let cc_bonus = if d_cc <= 7.0 { 8.0 } else { 0.0 };
-                    ed * 6.0 + bait_pen + (count as f64) * 42.0 + value / 6.0 - sparse_pen
+                    ed * 6.0 + bait_pen + pref_room_bonus + (count as f64) * 48.0 + value / 6.0
+                        - sparse_pen
                         + range_score
                         + cc_bonus
                         + other_st_pen
+                        + stor_pen
                         - arrow_pen
                 }
             }
@@ -1788,27 +1776,14 @@ pub fn pack_th17_buildings(
         let _ = place_in_rooms(
             &mut pack,
             skel,
-            st_cands,
+            &all_non_dead,
             "st",
             2,
             Some(st_mode),
             true,
             rng,
-            |p, _, _, x, y| score_st(p, x, y),
+            |p, _, rid, x, y| score_st(p, Some(rid), x, y),
         )
-        .or_else(|| {
-            place_in_rooms(
-                &mut pack,
-                skel,
-                &all_non_dead,
-                "st",
-                2,
-                Some(st_mode),
-                true,
-                rng,
-                |p, _, _, x, y| score_st(p, x, y),
-            )
-        })
         .or_else(|| {
             place_interior_fallback(
                 &mut pack,
@@ -1818,9 +1793,97 @@ pub fn pack_th17_buildings(
                 Some(st_mode),
                 true,
                 rng,
-                |p, _, x, y| score_st(p, x, y),
+                |p, _, x, y| score_st(p, None, x, y),
             )
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 5: Interior Tanking Storages (3-5 INSIDE WALLS — AFTER Spell Towers!)
+    // High-HP storages placed directly inside compartments tanking for core defenses,
+    // STRICTLY OUTSIDE Rage (<= 5.2t) and Invis (<= 4.6t) Spell Tower auras!
+    // -------------------------------------------------------------------------
+    let interior_storage_keys: [&'static str; 9] =
+        ["ds", "gs", "es", "gs", "es", "gs", "es", "gs", "es"];
+    let target_int_stor = genome.interior_storages.clamp(4, 9);
+    let mut placed_int_stor = 0usize;
+    let mut exterior_storages: Vec<&'static str> = Vec::new();
+    for &skey in &interior_storage_keys {
+        if placed_int_stor < target_int_stor {
+            let placed = place_in_rooms(
+                &mut pack,
+                skel,
+                &all_non_dead,
+                skey,
+                3,
+                None,
+                false,
+                rng,
+                |p, _, rid, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    // NEVER place a Gold/Elixir/DE Storage inside a Rage or Invis Spell Tower aura!
+                    let in_st_aura = p.buildings.iter().any(|b| {
+                        if b.key != "st" {
+                            return false;
+                        }
+                        let d = b.dist(cx, cy);
+                        match b.mode.unwrap_or(Mode::Rage) {
+                            Mode::Rage => d <= 5.2,
+                            Mode::Invis => d <= 4.6,
+                            _ => false,
+                        }
+                    });
+                    if in_st_aura {
+                        return f64::NEG_INFINITY;
+                    }
+                    let poison_hug_pen: f64 = p
+                        .buildings
+                        .iter()
+                        .filter(|b| {
+                            b.key == "st" && !matches!(b.mode, Some(Mode::Rage | Mode::Invis))
+                        })
+                        .map(|b| if b.dist(cx, cy) <= 3.5 { -30.0 } else { 0.0 })
+                        .sum();
+                    // Best tanking spot: inside a room that has a high-DPS defense,
+                    // slightly toward the outer side of that room (ed = 1.5..=4.5) so attackers
+                    // get stuck chewing through 4,050-4,500 HP while core defenses shred them!
+                    let ed = p.footprint_ext_dist(x, y, 3);
+                    let shield_dps: f64 = p
+                        .buildings
+                        .iter()
+                        .filter(|b| {
+                            matches!(
+                                b.key,
+                                "th" | "mono" | "scatter" | "inferno" | "xbow" | "firespitter"
+                            )
+                        })
+                        .map(|b| {
+                            let d = b.dist(cx, cy);
+                            if (3.0..=6.5).contains(&d) {
+                                6.0
+                            } else {
+                                0.0
+                            }
+                        })
+                        .sum();
+                    let same_room_stor = p
+                        .buildings
+                        .iter()
+                        .filter(|b| matches!(b.key, "gs" | "es" | "ds") && b.room_id == Some(rid))
+                        .count();
+                    let gap = p.min_bldg_gap(x, y, 3, false);
+                    let ed_score = if (1.0..=5.0).contains(&ed) { 10.0 } else { 4.0 };
+                    ed_score + shield_dps + poison_hug_pen - (same_room_stor as f64) * 14.0
+                        + if gap >= 1 { 4.0 } else { -4.0 }
+                },
+            );
+            if placed.is_some() {
+                placed_int_stor += 1;
+                continue;
+            }
+        }
+        exterior_storages.push(skey);
     }
 
     // Hero Banners x4 (2x2) — inside walled compartments patrolling core/flank entries
@@ -2032,18 +2095,31 @@ pub fn pack_th17_buildings(
     // stranded, then high-HP remaining Storages as outer meat-shields, then 3x3 & 2x2 trash!
     // -------------------------------------------------------------------------
 
-    // 7A. Remaining Storages (3x3) — tightly hugging walls on exposed approaches!
+    // 7A. Remaining Storages (3x3) — tightly hugging walls on exposed approaches (staying outside ST rings)!
     for &skey in &exterior_storages {
         let _ = place_exterior_contour(&mut pack, skel, skey, 3, None, rng, |p, x, y| {
             let cx = x as f64 + 1.5;
             let cy = y as f64 + 1.5;
+            let st_pen: f64 = p
+                .buildings
+                .iter()
+                .filter(|b| b.key == "st")
+                .map(|b| {
+                    let d = b.dist(cx, cy);
+                    match b.mode.unwrap_or(Mode::Rage) {
+                        Mode::Rage if d <= 5.2 => -400.0,
+                        Mode::Invis if d <= 4.6 => -400.0,
+                        _ => 0.0,
+                    }
+                })
+                .sum();
             let min_s = p
                 .buildings
                 .iter()
                 .filter(|b| matches!(b.key, "gs" | "es" | "ds"))
                 .map(|b| b.dist(cx, cy))
                 .fold(12.0_f64, f64::min);
-            min_s.min(10.0) * 0.9
+            min_s.min(10.0) * 0.9 + st_pen
         });
     }
 

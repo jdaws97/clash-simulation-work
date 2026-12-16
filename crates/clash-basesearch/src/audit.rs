@@ -123,23 +123,45 @@ pub(crate) fn protected_core(key: &str) -> bool {
     )
 }
 
-/// Count how many key defenses/core structures fall inside a Spell Tower's effective aura
-/// using exact simulator geometry (Rage: 5.0t hitbox edge; Invis: 4.5t center; Poison/EQ: 6.5t core zone).
-/// Returns `(covered_count, covers_town_hall)`.
-pub fn spell_tower_covered_count(
+/// Detailed Spell Tower aura audit:
+/// - `covered`: defenses/core buildings reached by the Spell Tower's exact simulator aura
+/// - `inner_covered`: defenses/core buildings whose centers sit cleanly inside the visual ring
+///   (`<= 5.0t` for Rage, `<= 4.5t` for Invis, `<= 6.5t` for Poison/EQ)
+/// - `storage_intrusions`: non-defensive Storages (`gs`/`es`/`ds`) wasting tiles inside a
+///   Rage (`<= 5.0t` center) or Invis (`<= 4.5t` center) Spell Tower ring.
+pub fn spell_tower_aura_stats(
     layout: &Layout,
     st: &clash_layout::model::BuildingPlacement,
     catalog: &Catalog,
-) -> (usize, bool) {
+) -> (usize, usize, usize, bool) {
     let sx = st.position.0 as f64 + 1.0;
     let sy = st.position.1 as f64 + 1.0;
     let mode = st.mode.unwrap_or(clash_layout::model::Mode::Rage);
     let mut count = 0usize;
+    let mut inner_count = 0usize;
+    let mut storage_intrusions = 0usize;
     let mut covers_th = false;
     for b in &layout.buildings {
         if b.id == st.id {
             continue;
         }
+        let s = building_size(&b.key) as f64;
+        let bx = b.position.0 as f64 + s * 0.5;
+        let by = b.position.1 as f64 + s * 0.5;
+        let center_d = (bx - sx).hypot(by - sy);
+
+        if matches!(b.key.as_str(), "gs" | "es" | "ds") {
+            let intrudes = match mode {
+                clash_layout::model::Mode::Rage => center_d <= 5.0,
+                clash_layout::model::Mode::Invis => center_d <= 4.5,
+                _ => false,
+            };
+            if intrudes {
+                storage_intrusions += 1;
+            }
+            continue;
+        }
+
         let eligible = match mode {
             clash_layout::model::Mode::Invis => matches!(
                 b.key.as_str(),
@@ -175,9 +197,6 @@ pub fn spell_tower_covered_count(
         if !eligible {
             continue;
         }
-        let s = building_size(&b.key) as f64;
-        let bx = b.position.0 as f64 + s * 0.5;
-        let by = b.position.1 as f64 + s * 0.5;
         let reached = match mode {
             clash_layout::model::Mode::Rage | clash_layout::model::Mode::Invis => {
                 crate::packer::tower_reaches(
@@ -187,27 +206,49 @@ pub fn spell_tower_covered_count(
                     crate::packer::half_hit(catalog, &b.key, s as i32),
                 )
             }
-            _ => (bx - sx).hypot(by - sy) <= 6.5,
+            _ => center_d <= 6.5,
         };
         if reached {
             count += 1;
+            let inner_r = match mode {
+                clash_layout::model::Mode::Invis => 4.5,
+                clash_layout::model::Mode::Rage => 5.0,
+                _ => 6.5,
+            };
+            if center_d <= inner_r {
+                inner_count += 1;
+            }
             if b.key == "th" {
                 covers_th = true;
             }
         }
     }
+    (count, inner_count, storage_intrusions, covers_th)
+}
+
+/// Count how many key defenses/core structures fall inside a Spell Tower's effective aura
+/// using exact simulator geometry (Rage: 5.0t hitbox edge; Invis: 4.5t center; Poison/EQ: 6.5t core zone).
+/// Returns `(covered_count, covers_town_hall)`.
+pub fn spell_tower_covered_count(
+    layout: &Layout,
+    st: &clash_layout::model::BuildingPlacement,
+    catalog: &Catalog,
+) -> (usize, bool) {
+    let (count, _, _, covers_th) = spell_tower_aura_stats(layout, st, catalog);
     (count, covers_th)
 }
 
-/// True when every Spell Tower on the layout covers a strong multi-defense cluster:
-/// - Rage: >= 3 defenses within 5.0t hitbox edge
-/// - Invis: >= 3 core buildings within 4.5t center (or >= 2 including Town Hall)
+/// True when every Spell Tower on the layout covers a strong multi-defense cluster
+/// with ZERO Elixir/Gold/DE Storages wasting tiles inside a Rage or Invis aura:
+/// - Rage: >= 4 defenses within 5.0t hitbox edge, >= 2 defense centers inside 5.0t, 0 storages inside 5.0t
+/// - Invis: >= 3 core buildings within 4.5t center, 0 storages inside 4.5t
 /// - Poison / EQ: >= 3 defenses within 6.5t core engagement zone
 pub fn spell_towers_have_good_coverage(layout: &Layout, catalog: &Catalog) -> bool {
     layout.buildings.iter().filter(|b| b.key == "st").all(|st| {
-        let (cnt, has_th) = spell_tower_covered_count(layout, st, catalog);
+        let (cnt, inner, storages, _has_th) = spell_tower_aura_stats(layout, st, catalog);
         match st.mode.unwrap_or(clash_layout::model::Mode::Rage) {
-            clash_layout::model::Mode::Invis => cnt >= 3 || (cnt >= 2 && has_th),
+            clash_layout::model::Mode::Rage => cnt >= 4 && inner >= 2 && storages == 0,
+            clash_layout::model::Mode::Invis => cnt >= 3 && storages == 0,
             _ => cnt >= 3,
         }
     })
@@ -640,19 +681,30 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         } else if st_edge < 11 {
             shallow_spell_towers += 1;
         }
-        let (covered, covers_th) = spell_tower_covered_count(layout, st, catalog);
+        let (covered, inner_covered, storage_intrusions, _covers_th) =
+            spell_tower_aura_stats(layout, st, catalog);
         match st.mode.unwrap_or(clash_layout::model::Mode::Rage) {
             clash_layout::model::Mode::Rage => {
-                if covered < 3 {
+                if covered < 4 || inner_covered < 2 {
                     failures.push(format!(
-                        "Rage Spell Tower covers only {covered} defense(s) within 5.0t (need >= 3)"
+                        "Rage Spell Tower covers only {covered} defense(s) ({inner_covered} centered <=5t, need >=4 / >=2)"
+                    ));
+                }
+                if storage_intrusions > 0 {
+                    failures.push(format!(
+                        "Rage Spell Tower has {storage_intrusions} storage(s) inside its 5.0t aura (need 0)"
                     ));
                 }
             }
             clash_layout::model::Mode::Invis => {
-                if covered < 3 && !(covered >= 2 && covers_th) {
+                if covered < 3 {
                     failures.push(format!(
-                        "Invis Spell Tower cloaks only {covered} core/def building(s) within 4.5t (need >= 3 or >= 2 w/ TH)"
+                        "Invis Spell Tower cloaks only {covered} core/def building(s) within 4.5t (need >= 3)"
+                    ));
+                }
+                if storage_intrusions > 0 {
+                    failures.push(format!(
+                        "Invis Spell Tower has {storage_intrusions} storage(s) inside its 4.5t aura (need 0)"
                     ));
                 }
             }
@@ -822,5 +874,56 @@ mod tests {
         let reachable = exterior_ground(&walls);
         assert!(reachable[20][20]);
         assert!(!reachable[10][17]);
+    }
+
+    #[test]
+    fn spell_towers_cover_dense_defenses_with_zero_storages_inside() {
+        let (rules, cat) = crate::tests::load_data();
+        assert!((crate::packer::half_hit(&cat, "th", 4) - 1.5).abs() < 1e-6);
+        assert!((crate::packer::half_hit(&cat, "mono", 3) - 1.0).abs() < 1e-6);
+        assert!((crate::packer::half_hit(&cat, "inferno", 2) - 0.5).abs() < 1e-6);
+
+        let mut rng = crate::Rng64::new(7777);
+        for family in crate::generator::GeneratorFamily::ALL {
+            let need_full_hygiene = family == crate::generator::GeneratorFamily::Procedural;
+            for _ in 0..3 {
+                let mut produced = None;
+                for _ in 0..24 {
+                    if let Ok(b) = family.sample(&rules, cat.clone(), &mut rng, None, false) {
+                        let st_ok = spell_towers_have_good_coverage(b.admitted.layout(), &cat);
+                        if st_ok && (!need_full_hygiene || b.audit.passed) {
+                            produced = Some(b);
+                            break;
+                        }
+                    }
+                }
+                let built = produced.unwrap_or_else(|| {
+                    panic!(
+                        "family {:?} failed to produce base with clean Spell Tower coverage",
+                        family
+                    )
+                });
+                let layout = built.admitted.layout();
+                assert!(
+                    spell_towers_have_good_coverage(layout, &cat),
+                    "family {:?} failed spell tower coverage",
+                    family
+                );
+                for st in layout.buildings.iter().filter(|b| b.key == "st") {
+                    let (cnt, inner, storages, _) = spell_tower_aura_stats(layout, st, &cat);
+                    match st.mode.unwrap_or(clash_layout::model::Mode::Rage) {
+                        clash_layout::model::Mode::Rage => {
+                            assert!(cnt >= 4 && inner >= 2, "Rage sparse: {cnt}/{inner}");
+                            assert_eq!(storages, 0, "Storage inside Rage ST ring!");
+                        }
+                        clash_layout::model::Mode::Invis => {
+                            assert!(cnt >= 3, "Invis sparse: {cnt}");
+                            assert_eq!(storages, 0, "Storage inside Invis ST ring!");
+                        }
+                        _ => assert!(cnt >= 3, "Poison/EQ sparse: {cnt}"),
+                    }
+                }
+            }
+        }
     }
 }

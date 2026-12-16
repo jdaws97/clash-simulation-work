@@ -297,6 +297,9 @@ fn cmd_generate_bases(args: GenerateBasesArgs) -> Result<(), String> {
                         return None;
                     }
                     let layout = built.admitted.layout();
+                    if !clash_basesearch::audit::spell_towers_have_good_coverage(layout, &catalog) {
+                        return None;
+                    }
                     let layout_str = serde_json::to_string(&layout.to_json()).ok()?;
                     let lhash = fnv1a_hex(&layout_str);
                     let layout_val: serde_json::Value = serde_json::from_str(&layout_str).ok()?;

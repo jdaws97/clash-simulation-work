@@ -248,8 +248,8 @@ $("topStats").innerHTML = statItems.map(([k, v]) => `<div class="stat"><span>${e
 
 // ---- Tab 1: MAP-Elites Base Grid + 44x44 Village Canvas ----
 const B_SIZE = {th:4,camp:4,workshop:4,herohall:4,inferno:2,st:2,sweeper:2,bh:2,banner:2,tesla:2,bob:2};
-const B_LABEL = {th:"TH",cc:"CC",mono:"MO",scatter:"SC",inferno:"IT",firespitter:"FS",st:"ST",ad:"AD",xbow:"XB",mat:"MA",mgt:"MG",eagle:"EA",sweeper:"AS",tesla:"TS",wt:"WT",at:"AT",bt:"BT",mortar:"MT",gs:"GS",es:"ES",ds:"DS",banner:"HR"};
-const B_COLOR = {th:"#facc15",cc:"#38bdf8",mono:"#a855f7",scatter:"#f97316",inferno:"#ef4444",firespitter:"#fb7185",st:"#2dd4bf",ad:"#f43f5e",xbow:"#fb923c",mat:"#ec4899",mgt:"#eab308",sweeper:"#60a5fa",tesla:"#22d3ee",gs:"#84cc16",es:"#c084fc",ds:"#64748b",banner:"#fde047"};
+const B_LABEL = {th:"TH",cc:"CC",mono:"MO",scatter:"SC",inferno:"IT",firespitter:"FS",st:"ST",ad:"AD",xbow:"XB",ric:"RC",mat:"MA",mgt:"MG",crafting:"CR",eagle:"EA",sweeper:"AS",tesla:"TS",wt:"WT",at:"AT",bt:"BT",mortar:"MT",bh:"BH",gs:"GS",es:"ES",ds:"DS",banner:"HR"};
+const B_COLOR = {th:"#facc15",cc:"#38bdf8",mono:"#a855f7",scatter:"#f97316",inferno:"#ef4444",firespitter:"#fb7185",st:"#2dd4bf",ad:"#f43f5e",xbow:"#fb923c",ric:"#f59e0b",mat:"#ec4899",mgt:"#eab308",crafting:"#e879f9",sweeper:"#60a5fa",tesla:"#22d3ee",wt:"#818cf8",at:"#94a3b8",bt:"#fb7185",mortar:"#64748b",bh:"#94a3b8",gs:"#84cc16",es:"#c084fc",ds:"#475569",banner:"#fde047"};
 let activeFam = "all", selBaseIdx = 0, showHidden = true;
 
 function drawBaseLayout(canvas, layout, includeHidden) {
@@ -363,7 +363,7 @@ function renderSelectedBase() {
   const stSummary = bldgs.filter(x => x.key === "st").map(st => {
     const mode = st.mode || "rage";
     const sx = st.x + 1.0, sy = st.y + 1.0;
-    const cnt = bldgs.filter(o => {
+    const hit = bldgs.filter(o => {
       if (o === st || !DEF_KEYS.has(o.key)) return false;
       if (mode === "invis" && (o.key === "bt" || o.key === "wt" || o.key === "at")) return false;
       if (mode !== "invis" && o.key === "cc") return false;
@@ -374,8 +374,9 @@ function renderSelectedBase() {
       }
       if (mode === "invis") return Math.hypot(bx - sx, by - sy) <= 4.5;
       return Math.hypot(bx - sx, by - sy) <= 6.5;
-    }).length;
-    return `${mode.toUpperCase()}@${st.x},${st.y} (${cnt} defs)`;
+    });
+    const tags = hit.map(o => B_LABEL[o.key] || o.key.toUpperCase()).join(",");
+    return `${mode.toUpperCase()}@${st.x},${st.y} (${hit.length}: ${tags || "none"})`;
   }).join(" · ") || "-";
   $("baseDetails").innerHTML = `
     <div class="kv"><span>MAP-Elites Cell</span><b>${escHtml(d.cell_label || m.cell_label || "-")}</b></div>
