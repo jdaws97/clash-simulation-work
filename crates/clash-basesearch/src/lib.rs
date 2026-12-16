@@ -7,6 +7,7 @@ pub mod gen_diagonal;
 pub mod gen_freeform;
 pub mod generator;
 pub mod genome;
+pub mod matrix;
 pub mod mutate;
 pub mod packer;
 pub mod redteam;

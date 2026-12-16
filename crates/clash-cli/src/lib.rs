@@ -16,6 +16,7 @@ pub use clash_plans::{armies, compile};
 pub use clash_scoring::{scoring, scouting};
 
 pub mod jobs;
+pub mod lab_cli;
 pub mod layout_cli;
 pub mod layout_rules;
 pub mod th17_cli;
@@ -36,6 +37,11 @@ enum Command {
     Th17 {
         #[command(subcommand)]
         cmd: th17_cli::Th17Cmd,
+    },
+    /// Co-evolution & Quality-Diversity Lab (generate-bases, evolve-armies, matrix)
+    Lab {
+        #[command(subcommand)]
+        cmd: lab_cli::LabCmd,
     },
     /// Validate and inspect base layouts (import-rules|check|roundtrip)
     Layout {
@@ -100,6 +106,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<(), String> {
     };
     match cli.command {
         Command::Th17 { cmd } => th17_cli::run_cmd(cmd),
+        Command::Lab { cmd } => lab_cli::run_cmd(cmd),
         Command::Layout { args } => {
             let (catalog, catalog_path) = load_default_catalog()?;
             layout_cli::command(&args, catalog, &catalog_path)
