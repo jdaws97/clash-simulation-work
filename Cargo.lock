@@ -113,6 +113,8 @@ version = "0.1.0"
 dependencies = [
  "clash-data",
  "clash-engine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
