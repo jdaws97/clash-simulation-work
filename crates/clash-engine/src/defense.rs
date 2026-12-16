@@ -906,7 +906,9 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         let distance = dist(unit.x, unit.y, bx, by);
         if !unit.alive || !unit.targetable(battle) || distance > range || distance < min_range {
             target = None;
-            weapon_mut(battle, owner).lock_time = 0.0;
+            let w_mut = weapon_mut(battle, owner);
+            w_mut.target = None;
+            w_mut.lock_time = 0.0;
         }
     }
     if target.is_none() {
