@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod gen_diagonal;
+pub mod gen_freeform;
 pub mod generator;
 pub mod genome;
 pub mod mutate;
@@ -23,7 +25,7 @@ use clash_layout::rules::BaseRules;
 use crate::audit::{audit_layout, ProHygieneReport};
 use crate::genome::{ArchStyle, BaseGenome, VILLAGE};
 use crate::packer::{assemble_layout, find_interior_spawn_holes, pack_th17_buildings};
-use crate::skeleton::{build_skeleton, finish_exact_walls};
+use crate::skeleton::{build_skeleton, finish_exact_walls, WallSkeleton};
 use crate::traps::{place_th17_teslas_and_traps, TrapTrafficHint};
 
 /// Deterministic SplitMix64 PRNG (zero external crates, bit-exact across platforms).
@@ -108,7 +110,20 @@ pub fn build_th17_base(
     catalog: Arc<Catalog>,
     traffic_hint: Option<&TrapTrafficHint>,
 ) -> Result<BuiltTh17Base, String> {
-    let mut skel = build_skeleton(genome);
+    let skel = build_skeleton(genome);
+    build_th17_from_skeleton(skel, genome, rules, catalog, traffic_hint, None)
+}
+
+/// Construct a legally admitted TH17 base from ANY custom `WallSkeleton`
+/// (procedural compartments, freeform open-channels, or 45-degree diagonal diamonds).
+pub fn build_th17_from_skeleton(
+    mut skel: WallSkeleton,
+    genome: &BaseGenome,
+    rules: &BaseRules,
+    catalog: Arc<Catalog>,
+    traffic_hint: Option<&TrapTrafficHint>,
+    family_tag: Option<&str>,
+) -> Result<BuiltTh17Base, String> {
     let structural_walls = skel.wall_count;
 
     let mut slot_rng = Rng64::new(genome.slot_seed);
@@ -148,6 +163,17 @@ pub fn build_th17_base(
                 b.room_id.is_none()
                     && !b.is_core
                     && matches!(b.key, "gs" | "es" | "ds" | "wt" | "at" | "bt")
+            })
+            .or_else(|| {
+                if family_tag.is_some() {
+                    pack.buildings
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, b)| b.room_id.is_none() && !b.is_core)
+                } else {
+                    None
+                }
             })
             .map(|(i, _)| i);
         let Some(bi) = cand_idx else {
@@ -220,10 +246,11 @@ pub fn build_th17_base(
     let mut trap_rng = Rng64::new(genome.trap_seed);
     let traps = place_th17_teslas_and_traps(&skel, &mut pack, genome, traffic_hint, &mut trap_rng);
 
-    let name = format!("v3-th17-{}", genome.style.slug());
+    let tag = family_tag.unwrap_or_else(|| genome.style.slug());
+    let name = format!("v3-th17-{tag}");
     let notes = format!(
-        "Clash-Lab v3 TH17 {} (struct_walls={}, cc={}, traps={:?})",
-        genome.style.display_name(),
+        "Clash-Lab TH17 {} (struct_walls={}, cc={}, traps={:?})",
+        tag,
         structural_walls,
         genome.cc.name(),
         genome.trap_strategy

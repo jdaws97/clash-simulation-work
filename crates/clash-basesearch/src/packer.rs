@@ -424,6 +424,22 @@ where
     if let Some((_, x, y)) = best {
         return Some(pack.place(skel, key, size, x, y, mode, is_core));
     }
+    // Relaxed legality-only fallback for open-channel / teaser / diamond topologies
+    // where exterior distance <= 5.0 is intentional.
+    for y in 2..(VILLAGE - size - 1) {
+        for x in 2..(VILLAGE - size - 1) {
+            if !pack.fits_interior_any(skel, x, y, size) {
+                continue;
+            }
+            let s = score_fn(pack, skel, x, y) + rng.next_f64() * 0.15;
+            if best.is_none_or(|(bs, _, _)| s > bs) {
+                best = Some((s, x, y));
+            }
+        }
+    }
+    if let Some((_, x, y)) = best {
+        return Some(pack.place(skel, key, size, x, y, mode, is_core));
+    }
     None
 }
 

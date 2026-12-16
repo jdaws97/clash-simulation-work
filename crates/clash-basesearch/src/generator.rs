@@ -1,5 +1,8 @@
-//! Pluggable base-generation and behavioral-descriptor interface for
-//! Quality-Diversity (MAP-Elites) and co-evolutionary base discovery.
+//! Pluggable base-generation and MAP-Elites behavioral-descriptor interface
+//! uniting 3 competing geometry families on the same evaluator:
+//! 1. `ProceduralGenerator` (compartment packer)
+//! 2. `FreeformChannelGenerator` (open-channel / dead-zone / island cores)
+//! 3. `DiagonalDiamondGenerator` (45-degree Manhattan-diamond wall lattices)
 
 use std::sync::Arc;
 
@@ -8,14 +11,60 @@ use clash_layout::model::Layout;
 use clash_layout::rules::BaseRules;
 
 use crate::audit::ProHygieneReport;
+use crate::gen_diagonal::DiagonalDiamondGenerator;
+use crate::gen_freeform::FreeformChannelGenerator;
 use crate::genome::{ArchStyle, BaseGenome, VILLAGE};
 use crate::traps::TrapTrafficHint;
 use crate::{build_th17_base, BuiltTh17Base, Rng64};
 
+/// Competing base geometry families in the MAP-Elites archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GeneratorFamily {
+    Procedural,
+    Freeform,
+    Diagonal,
+}
+
+impl GeneratorFamily {
+    pub const ALL: [Self; 3] = [Self::Procedural, Self::Freeform, Self::Diagonal];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Procedural => "procedural",
+            Self::Freeform => "freeform",
+            Self::Diagonal => "diagonal",
+        }
+    }
+
+    pub fn sample(
+        self,
+        rules: &BaseRules,
+        catalog: Arc<Catalog>,
+        rng: &mut Rng64,
+        hint: Option<&TrapTrafficHint>,
+        allow_eq_tower: bool,
+    ) -> Result<BuiltTh17Base, String> {
+        match self {
+            Self::Procedural => ProceduralGenerator {
+                allow_eq_tower,
+                ..ProceduralGenerator::default()
+            }
+            .sample(rules, catalog, rng, hint),
+            Self::Freeform => {
+                FreeformChannelGenerator { allow_eq_tower }.sample(rules, catalog, rng, hint)
+            }
+            Self::Diagonal => {
+                DiagonalDiamondGenerator { allow_eq_tower }.sample(rules, catalog, rng, hint)
+            }
+        }
+    }
+}
+
 /// Low-dimensional geometric behavior descriptor for MAP-Elites / diversity archives.
 /// Separates *what a base looks like* from *how well it defends*, enabling search
 /// across radically different topologies rather than converging on one template.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BaseDescriptor {
     /// Distance of the Town Hall center from the village center (0 = centralized, ~14 = corner).
     pub th_centrality: f64,
@@ -25,6 +74,8 @@ pub struct BaseDescriptor {
     pub core_spread: f64,
     /// Fraction of walls used in structural enclosures vs. exterior/dead-zone features.
     pub structural_wall_ratio: f64,
+    /// Discrete MAP-Elites cell label (`<th_bin>|<comp_bin>|<spread_bin>`).
+    pub cell_label: String,
 }
 
 impl BaseDescriptor {
@@ -44,7 +95,7 @@ impl BaseDescriptor {
             let cx = f64::from(b.position.0) + 1.5;
             let cy = f64::from(b.position.1) + 1.5;
             if b.key == "th" {
-                th_centrality = ((cx - mid).hypot(cy - mid)).clamp(0.0, 25.0);
+                th_centrality = (cx - mid).hypot(cy - mid).clamp(0.0, 25.0);
             }
             if matches!(
                 b.key.as_str(),
@@ -64,17 +115,65 @@ impl BaseDescriptor {
                 .sum::<f64>()
                 / cores.len() as f64
         };
+        let th_tag = if th_centrality < 3.5 {
+            "center"
+        } else if th_centrality < 7.5 {
+            "offset"
+        } else {
+            "edge"
+        };
+        let comp_tag = if audit.closed_compartments <= 4 {
+            "open"
+        } else if audit.closed_compartments <= 8 {
+            "mid"
+        } else {
+            "dense"
+        };
+        let spread_tag = if core_spread < 7.5 {
+            "compact"
+        } else if core_spread < 10.0 {
+            "balanced"
+        } else {
+            "spread"
+        };
         Self {
             th_centrality,
             closed_compartments: audit.closed_compartments,
             core_spread,
             structural_wall_ratio: structural_walls as f64 / 325.0,
+            cell_label: format!("{th_tag}|{comp_tag}|{spread_tag}"),
         }
+    }
+
+    pub fn cell_key(&self) -> (usize, usize, usize) {
+        let a = if self.th_centrality < 3.5 {
+            0
+        } else if self.th_centrality < 7.5 {
+            1
+        } else {
+            2
+        };
+        let b = if self.closed_compartments <= 4 {
+            0
+        } else if self.closed_compartments <= 8 {
+            1
+        } else {
+            2
+        };
+        let c = if self.core_spread < 7.5 {
+            0
+        } else if self.core_spread < 10.0 {
+            1
+        } else {
+            2
+        };
+        (a, b, c)
     }
 }
 
 /// Pluggable base generator contract so different representations (compartment
-/// packer, freeform wall search, Voronoi, neural) can compete on the same evaluator.
+/// packer, freeform open-channel, 45-degree diagonal diamond, neural) compete
+/// on the exact same evaluator.
 pub trait BaseGenerator: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -129,50 +228,54 @@ impl BaseGenerator for ProceduralGenerator {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
     use super::*;
 
     #[test]
-    fn descriptor_computes_finite_metrics() {
-        let layout =
-            Layout::parse(r#"{"name":"t","town_hall":17,"buildings":[],"walls":[],"traps":[]}"#)
-                .unwrap();
-        let report = ProHygieneReport {
-            wall_count: 325,
-            hole_tiles: 0,
-            wall_2x2_blobs: 0,
-            wall_1tile_alleys: 0,
-            wall_interior_stubs: 0,
-            border_wall_dots: 0,
-            closed_compartments: 9,
-            interior_storages: 4,
-            interior_builder_huts: 5,
-            interior_minor_defs: 5,
-            interior_core_defs: 8,
-            interior_trash_bldgs: 0,
-            rim_key_defs: 0,
-            edge_border_buildings: 0,
-            queen_snipeable_core_defs: 0,
-            total_core_defs: 10,
-            max_gb_cluster_r4: 1,
-            max_spring_cluster_r4: 1,
-            max_ab_cluster_r4: 2,
-            max_sam_cluster_r4: 2,
-            airbombs_near_ad: 0,
-            decoy_2x2_gaps: 4,
-            max_fireball_0invis_value: 7.0,
-            max_arrow_ad_hits: 1,
-            max_backpack_ad_hits: 1,
-            max_arrow_air_hits: 2,
-            cc_deploy_dist: 15.0,
-            cc_lureable: false,
-            max_flame_flinger_value: 6.0,
-            ability_dilemma_ratio: 0.7,
-            passed: true,
-            failures: Vec::new(),
-            hygiene_score: 90.0,
-        };
-        let d = BaseDescriptor::compute(&layout, &report, 260);
-        assert_eq!(d.closed_compartments, 9);
-        assert!((d.structural_wall_ratio - 0.8).abs() < 1e-6);
+    fn all_three_generator_families_produce_legal_325_wall_bases_across_diverse_cells() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut catalog = Catalog::load(&root.join("data/generated/catalog.json")).unwrap();
+        catalog.add_squad_barracks();
+        let catalog = Arc::new(catalog);
+        let mut rules = BaseRules::load(&root.join("data/generated/base_rules.json")).unwrap();
+        rules
+            .town_halls
+            .get_mut(&17)
+            .unwrap()
+            .buildings
+            .insert("squad".into(), 1);
+
+        let mut rng = Rng64::new(2026_1215);
+        let mut cells = BTreeSet::new();
+        for family in GeneratorFamily::ALL {
+            let mut ok = 0;
+            let mut last_err = String::new();
+            for _ in 0..24 {
+                match family.sample(&rules, Arc::clone(&catalog), &mut rng, None, true) {
+                    Ok(built) => {
+                        assert_eq!(built.admitted.layout().walls.len(), 325);
+                        let desc = BaseDescriptor::from_built(&built);
+                        cells.insert((family.slug(), desc.cell_label));
+                        ok += 1;
+                        if ok >= 3 {
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            assert!(
+                ok >= 3,
+                "family {} only produced {ok}/3 legal 325-wall 0-hole bases (last err: {last_err})",
+                family.slug()
+            );
+        }
+        assert!(
+            cells.len() >= 4,
+            "3 competing families should populate diverse MAP-Elites niches, got {:?}",
+            cells
+        );
     }
 }
