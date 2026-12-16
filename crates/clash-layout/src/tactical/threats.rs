@@ -710,8 +710,10 @@ fn analyze_fireball(
             })
             .map(|p| (p.0, p.1, f64::NAN));
 
-        // Track only best scalar/invis choice inside the 37-spot loop; materialize Vecs once.
+        // Track both best overall choice AND best 0-invis choice so a slightly higher-net
+        // 1-invis setup never hides a lethal 0-invis Fireball vulnerability.
         let mut best_choice: Option<((f64, f64), u8, Vec<(f64, f64)>, f64, f64)> = None;
+        let mut best_zero_invis: Option<((f64, f64), Vec<(f64, f64)>, f64, f64)> = None;
 
         for (wx, wy, cached_exp) in nearest_entry
             .into_iter()
@@ -720,7 +722,10 @@ fn analyze_fireball(
             let wpos = (wx, wy);
             let best_invis = best_choice.as_ref().map_or(3u8, |c| c.1);
             let best_net = best_choice.as_ref().map_or(f64::NEG_INFINITY, |c| c.4);
-            if splash.total_value - 0.50 * (splash.eq_needed as f64) <= best_net - 1e-6 {
+            let need_zero_invis = best_zero_invis.is_none();
+            if !need_zero_invis
+                && splash.total_value - 0.50 * (splash.eq_needed as f64) <= best_net - 1e-6
+            {
                 break;
             }
 
@@ -731,8 +736,9 @@ fn analyze_fireball(
             } else {
                 warden_exposure_penalty(cached_exp)
             };
-            if splash.total_value - 0.50 * (splash.eq_needed as f64) - walk_pen - known_exp_pen
-                < best_net - 1e-6
+            if !need_zero_invis
+                && splash.total_value - 0.50 * (splash.eq_needed as f64) - walk_pen - known_exp_pen
+                    < best_net - 1e-6
             {
                 continue;
             }
@@ -784,7 +790,7 @@ fn analyze_fireball(
                 - 0.85 * (invis_needed as f64)
                 - 0.50 * (splash.eq_needed as f64)
                 - walk_pen;
-            if pre_exposure < best_net - 1e-6 {
+            if pre_exposure < best_net - 1e-6 && !(invis_needed == 0 && need_zero_invis) {
                 continue;
             }
             let warden_dps_exposure = if cached_exp.is_nan() {
@@ -801,6 +807,14 @@ fn analyze_fireball(
                         || ((net_score - prev.4).abs() <= 1e-6 && invis_needed < prev.1)
                 }
             };
+            if invis_needed == 0
+                && best_zero_invis
+                    .as_ref()
+                    .is_none_or(|prev| net_score > prev.3 + 1e-6)
+            {
+                best_zero_invis =
+                    Some((wpos, invis_centers.clone(), warden_dps_exposure, net_score));
+            }
             if replace {
                 best_choice = Some((
                     wpos,
@@ -817,6 +831,29 @@ fn analyze_fireball(
         {
             let (killed_buildings, killed_key_defenses, hits_cc, hits_th) =
                 materialize_fireball_splash(scene, &splash_blds, &in_splash, splash.eq_needed);
+            if invis_needed > 0 {
+                if let Some((z_wpos, z_centers, z_exp, z_net)) = best_zero_invis {
+                    raw_candidates.push((
+                        FireballCandidate {
+                            target_index: target.index,
+                            target_key: target.key.clone(),
+                            target_pos: (target.cx, target.cy),
+                            warden_pos: z_wpos,
+                            invis_needed: 0,
+                            invis_centers: z_centers,
+                            eq_needed: splash.eq_needed,
+                            killed_buildings: killed_buildings.clone(),
+                            killed_key_defenses: killed_key_defenses.clone(),
+                            hits_cc,
+                            hits_th,
+                            warden_dps_exposure: z_exp,
+                            total_value: splash.total_value,
+                            net_score: z_net,
+                        },
+                        splash.cluster_has_high_value,
+                    ));
+                }
+            }
             raw_candidates.push((
                 FireballCandidate {
                     target_index: target.index,
@@ -868,7 +905,27 @@ fn analyze_fireball(
             .then(a.invis_needed.cmp(&b.invis_needed))
             .then(a.target_index.cmp(&b.target_index))
     });
+    let top_zero_invis = candidates
+        .iter()
+        .filter(|c| c.invis_needed == 0)
+        .max_by(|a, b| {
+            a.total_value
+                .total_cmp(&b.total_value)
+                .then(a.net_score.total_cmp(&b.net_score))
+        })
+        .cloned();
     candidates.truncate(12);
+    if let Some(z0) = top_zero_invis {
+        if !candidates
+            .iter()
+            .any(|c| c.invis_needed == 0 && c.total_value >= z0.total_value - 1e-6)
+        {
+            if candidates.len() >= 12 {
+                candidates.pop();
+            }
+            candidates.push(z0);
+        }
+    }
     candidates
 }
 
@@ -1073,6 +1130,7 @@ struct ArrowScore {
     dir: (f64, f64),
     ad_hits: usize,
     sweeper_hits: usize,
+    air_hits: usize,
     total_value: f64,
 }
 
@@ -1121,11 +1179,9 @@ fn analyze_giant_arrow(scene: &VisibleScene, topo: &Topology) -> Vec<GiantArrowR
 
     let mut raw: Vec<ArrowScore> = Vec::with_capacity(topo.perimeter_deploy_tiles.len() / 2 + 128);
 
-    // Pass 1: sweep exterior perimeter deployable tiles at 2-tile stride (zero-allocation).
-    for (i, &(tx, ty)) in topo.perimeter_deploy_tiles.iter().enumerate() {
-        if i % 2 != 0 && topo.perimeter_deploy_tiles.len() > 64 {
-            continue;
-        }
+    // Every exterior frontier tile matters. Skipping alternating entries
+    // made the audit depend on the order of unrelated perimeter segments.
+    for &(tx, ty) in &topo.perimeter_deploy_tiles {
         let qpos = (tx as f64 + 0.5, ty as f64 + 0.5);
         if let Some(anchor) = nearest_mini_building(&countable, qpos) {
             if let Some(score) = score_giant_arrow_ray(scene, &countable, qpos, anchor) {
@@ -1195,8 +1251,15 @@ fn analyze_giant_arrow(scene: &VisibleScene, topo: &Topology) -> Vec<GiantArrowR
 
     // Materialize full `GiantArrowRay` structs ONLY for the top deduplicated candidates.
     let mut seen_signatures: BTreeSet<Vec<usize>> = BTreeSet::new();
-    let mut kept = Vec::with_capacity(12);
+    let mut kept = Vec::with_capacity(14);
+    // Keep witnesses for both audit maxima even if their total score is
+    // below the tactical shortlist. Changing damage must not hide a line.
+    let mut max_ad = 0;
+    let mut max_air = 0;
     for cand in raw {
+        if kept.len() >= 12 && cand.ad_hits <= max_ad && cand.air_hits <= max_air {
+            continue;
+        }
         if cand.total_value < 0.5 {
             break;
         }
@@ -1216,10 +1279,9 @@ fn analyze_giant_arrow(scene: &VisibleScene, topo: &Topology) -> Vec<GiantArrowR
             sig
         };
         if seen_signatures.insert(dedup_key) {
+            max_ad = max_ad.max(cand.ad_hits);
+            max_air = max_air.max(cand.air_hits);
             kept.push(ray);
-            if kept.len() >= 12 {
-                break;
-            }
         }
     }
     kept
@@ -1299,6 +1361,7 @@ fn score_giant_arrow_ray(
 
     let mut ad_hits = 0usize;
     let mut sweeper_hits = 0usize;
+    let mut tower_hits = 0usize;
     let mut total_value = 0.0;
     let mut any_hit = false;
 
@@ -1316,7 +1379,8 @@ fn score_giant_arrow_ray(
         match b.kind {
             4 => {
                 ad_hits += 1;
-                let killed = b.hp > 0.0 && scene.arrow_damage * 2.0 >= b.hp - 1e-6;
+                let killed = b.hp > 0.0
+                    && super::air_opening::arrow_damage(scene.arrow_damage, true) >= b.hp - 1e-6;
                 total_value += if killed { 2.5 } else { 1.5 };
             }
             3 => {
@@ -1325,6 +1389,7 @@ fn score_giant_arrow_ray(
                 total_value += if killed { 1.8 } else { 1.0 };
             }
             2 => {
+                tower_hits += 1;
                 total_value += 1.4;
             }
             1 => {
@@ -1347,6 +1412,7 @@ fn score_giant_arrow_ray(
         dir: (ux, uy),
         ad_hits,
         sweeper_hits,
+        air_hits: ad_hits + sweeper_hits + tower_hits,
         total_value,
     })
 }
@@ -1377,11 +1443,7 @@ fn materialize_giant_arrow_ray(
             continue;
         }
         hit_buildings.push(b.index);
-        let dmg = if b.kind == 4 {
-            scene.arrow_damage * 2.0
-        } else {
-            scene.arrow_damage
-        };
+        let dmg = super::air_opening::arrow_damage(scene.arrow_damage, b.kind == 4);
         if b.hp > 0.0 && dmg >= b.hp - 1e-6 {
             killed_buildings.push(b.index);
         }

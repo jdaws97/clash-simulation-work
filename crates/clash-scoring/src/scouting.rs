@@ -1,159 +1,40 @@
-//! Visible-state side commitment (R5) with geometry-conditioned hidden belief
-//! priors and explicit Legends 30s / War Deep scouting modes.
+//! Geometry-conditioned strictly visible-only hidden-state belief sampling.
 //!
-//! Hidden priors strictly project ONLY visible base state: actual traps, Hidden
+//! Hidden priors strictly project ONLY visible base state: hidden traps, Hidden
 //! Teslas (count, positions, levels), Clan Castle contents/levels, notes, and
 //! arbitrary metadata are never consulted.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::Arc;
+use std::collections::VecDeque;
 
-use crate::armies::{list, put, string};
-use crate::catalog::Catalog;
-use crate::json::Json;
-use crate::pyrandom::PyRandom;
-use crate::runner::{Job, PreparedInputs, Runner};
-use crate::scoring::{self, Outcome, Scenario, Scorer, Selection};
-use crate::stats::Level;
+use clash_data::catalog::Catalog;
+use clash_data::json::Json;
+use clash_data::stats::Level;
+use clash_engine::pyrandom::PyRandom;
 
-pub const HIDDEN_SAMPLES: usize = 3;
-pub const WAR_HIDDEN_SAMPLES: usize = 5;
+use crate::scoring::{self, list, put, string};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ScoutPolicy {
-    #[default]
-    Visible,
-    Random,
-    Oracle,
-}
-
-impl ScoutPolicy {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "visible" => Ok(Self::Visible),
-            "random" => Ok(Self::Random),
-            "oracle" => Ok(Self::Oracle),
-            _ => Err("scout_policy must be visible, random, or oracle".to_owned()),
+fn visible_traps(layout: &Json) -> Result<Vec<Json>, String> {
+    let mut out = Vec::new();
+    for trap in list(layout, "traps") {
+        if trap.get("key").and_then(Json::opt_str) != Some("giga") {
+            continue;
         }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Visible => "visible",
-            Self::Random => "random",
-            Self::Oracle => "oracle (completed-battle upper bound)",
+        if !out.is_empty() {
+            return Err("more than one visible Giga Bomb".into());
         }
-    }
-}
-
-/// Scouting depth for visible-state planning.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ScoutMode {
-    /// Realistic 30-second Legends scout: evaluates all candidate sides in
-    /// each group over `HIDDEN_SAMPLES` visible-only hidden-state priors and
-    /// commits to the best visible side.
-    #[default]
-    Legends30s,
-    /// Deep Clan War scout: evaluates all candidate sides in each group over
-    /// `WAR_HIDDEN_SAMPLES` visible-only hidden-state priors and commits to
-    /// the best visible side.
-    WarDeep,
-    /// Legacy random subset-of-`k` compass pairs (`C(n, k)`), kept for
-    /// backwards-compatible callers and explicit ablations.
-    SubsetPairs(usize),
-}
-
-impl ScoutMode {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "legends" | "legends-30s" | "legends30s" | "full" => Ok(Self::Legends30s),
-            "war" | "war-deep" | "wardeep" => Ok(Self::WarDeep),
-            "pairs" | "legacy" => Ok(Self::SubsetPairs(scoring::SCOUT)),
-            _ => Err("scout_mode must be legends-30s, war-deep, or pairs".to_owned()),
+        let mut visible = Json::Obj(Vec::new());
+        put(&mut visible, "key", string("giga"));
+        for k in ["x", "y"] {
+            let coord = trap
+                .get(k)
+                .and_then(Json::opt_f64)
+                .filter(|v| v.fract() == 0.0 && (0.0..=42.0).contains(v))
+                .ok_or("invalid Giga Bomb position")?;
+            put(&mut visible, k, Json::Num(coord));
         }
+        out.push(visible);
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Legends30s => "legends-30s (full-base visible)",
-            Self::WarDeep => "war-deep (full-base visible, deep ensemble)",
-            Self::SubsetPairs(_) => "subset-pairs (legacy)",
-        }
-    }
-
-    pub fn hidden_samples(self) -> usize {
-        match self {
-            Self::Legends30s | Self::SubsetPairs(_) => HIDDEN_SAMPLES,
-            Self::WarDeep => WAR_HIDDEN_SAMPLES,
-        }
-    }
-
-    pub fn selection_width(self) -> Option<usize> {
-        match self {
-            Self::Legends30s | Self::WarDeep => Some(usize::MAX),
-            Self::SubsetPairs(k) => Some(k),
-        }
-    }
-}
-
-pub struct ScoutRun {
-    pub scenarios: Vec<Scenario>,
-    pub outcomes: Vec<Outcome>,
-    pub source_indices: Vec<usize>,
-    pub planning_battles: usize,
-    pub evaluation_battles: usize,
-}
-
-fn groups(scenarios: &[Scenario]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (index, scenario) in scenarios.iter().enumerate() {
-        let group = groups.iter_mut().find(|group| {
-            let first = &scenarios[group[0]];
-            first.army == scenario.army
-                && first.town_hall == scenario.town_hall
-                && first.modifier == scenario.modifier
-                && first.group == scenario.group
-                && first.full_scout == scenario.full_scout
-        });
-        if let Some(group) = group {
-            group.push(index);
-        } else {
-            groups.push(vec![index]);
-        }
-    }
-    groups
-}
-
-/// Stable FNV mixing, with disjoint 48-bit seed namespaces. Seeds stay exactly
-/// representable in JSON. Neither hidden content nor candidate order is hashed.
-fn seed(scenario: &Scenario, domain: u64, sample: usize) -> i64 {
-    let mut hash = 0xcbf29ce484222325_u64;
-    let identity = format!(
-        "{}|{}|{:?}|{}|{}",
-        scenario.army, scenario.town_hall, scenario.modifier, scenario.group, sample
-    );
-    for byte in identity.bytes() {
-        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    ((domain << 48) | (hash & ((1 << 48) - 1))) as i64
-}
-
-/// Random draws used by one scouting group, exposed for manifest isolation
-/// checks. Side candidates deliberately share these common random numbers.
-pub fn sample_seeds(scenario: &Scenario) -> Vec<i64> {
-    sample_seeds_for_count(scenario, HIDDEN_SAMPLES)
-}
-
-/// Random draws used by one scouting group with a configurable ensemble size.
-pub fn sample_seeds_for_count(scenario: &Scenario, samples: usize) -> Vec<i64> {
-    let mut seeds = Vec::new();
-    for sample in 0..samples {
-        seeds.push(seed(scenario, 1, sample));
-        seeds.push(seed(scenario, 2, sample));
-    }
-    seeds.push(seed(scenario, 3, 0));
-    seeds.push(seed(scenario, 4, 0));
-    seeds
+    Ok(out)
 }
 
 fn square(x: i64, y: i64, size: usize) -> impl Iterator<Item = (i64, i64)> {
@@ -191,7 +72,16 @@ fn is_defense_key(key: &str) -> bool {
     is_core_key(key)
         || matches!(
             key,
-            "ad" | "sweeper" | "mat" | "ric" | "bt" | "wt" | "at" | "cannon" | "mortar" | "bh"
+            "ad" | "sweeper"
+                | "mat"
+                | "ric"
+                | "bt"
+                | "wt"
+                | "at"
+                | "cannon"
+                | "mortar"
+                | "bh"
+                | "squad"
         )
 }
 
@@ -499,8 +389,9 @@ pub fn analyze_visible_geometry(
         }
     }
 
-    // Blimp / Town Hall approach corridor: vectors from nearest village edges
-    // toward the Town Hall (guards Tornado Trap and Blimp-sniping SAMs).
+    // Blimp / Town Hall approach corridor: smooth inverse-distance weighting across ALL four
+    // village edges so centered THs have zero directional bias while offset THs emphasize the
+    // shortest edge approach (guards Tornado Trap and Blimp-sniping SAMs).
     let mut blimp_corridor = vec![0.0_f64; total];
     let edges = [
         (0.0, th_center.1),
@@ -508,18 +399,13 @@ pub fn analyze_visible_geometry(
         (th_center.0, 0.0),
         (th_center.0, village as f64),
     ];
-    let nearest_edge = edges
-        .into_iter()
-        .min_by(|a, b| {
-            let da = (a.0 - th_center.0).hypot(a.1 - th_center.1);
-            let db = (b.0 - th_center.0).hypot(b.1 - th_center.1);
-            da.total_cmp(&db)
-        })
-        .unwrap_or((0.0, th_center.1));
-    let vx = nearest_edge.0 - th_center.0;
-    let vy = nearest_edge.1 - th_center.1;
-    let vlen = vx.hypot(vy).max(1.0);
-    let (ux, uy) = (vx / vlen, vy / vlen);
+    let edge_dirs: [(f64, f64, f64); 4] = edges.map(|e| {
+        let vx = e.0 - th_center.0;
+        let vy = e.1 - th_center.1;
+        let vlen = vx.hypot(vy).max(1.0);
+        (vx / vlen, vy / vlen, 1.0 / (vlen * vlen))
+    });
+    let w_sum: f64 = edge_dirs.iter().map(|e| e.2).sum::<f64>().max(1e-9);
     for x in 0..village {
         for y in 0..village {
             let dx = x as f64 + 0.5 - th_center.0;
@@ -528,13 +414,17 @@ pub fn analyze_visible_geometry(
             if !(2.0..=9.5).contains(&dist) {
                 continue;
             }
-            let along = dx * ux + dy * uy;
-            let perp = (dx * uy - dy * ux).abs();
-            let cone = if along > 0.0 && perp <= 3.5 {
-                2.5 * (1.0 - perp / 4.0)
-            } else {
-                0.5
-            };
+            let mut cone = 0.0;
+            for &(ux, uy, ew) in &edge_dirs {
+                let along = dx * ux + dy * uy;
+                let perp = (dx * uy - dy * ux).abs();
+                let c = if along > 0.0 && perp <= 3.5 {
+                    2.5 * (1.0 - perp / 4.0)
+                } else {
+                    0.5
+                };
+                cone += (ew / w_sum) * c;
+            }
             let radial = 1.0 - ((dist - 4.2).abs() / 5.5).min(0.95);
             blimp_corridor[x * village + y] = (cone * radial).max(0.0);
         }
@@ -555,20 +445,87 @@ pub fn analyze_visible_geometry(
     })
 }
 
-fn free_positions(occupied: &BTreeSet<(i64, i64)>, size: usize, village: i64) -> Vec<(i64, i64)> {
-    let mut free = Vec::new();
-    for x in 0..=village - size as i64 {
-        for y in 0..=village - size as i64 {
-            if square(x, y, size).all(|tile| !occupied.contains(&tile)) {
-                free.push((x, y));
+struct OccGrid {
+    side: usize,
+    cells: Vec<bool>,
+}
+
+impl OccGrid {
+    fn new(side: usize) -> Self {
+        Self {
+            side,
+            cells: vec![false; side * side],
+        }
+    }
+
+    #[inline]
+    fn mark_square(&mut self, x: i64, y: i64, size: usize) -> bool {
+        let mut all_new = true;
+        for dx in 0..size as i64 {
+            for dy in 0..size as i64 {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < self.side && (ny as usize) < self.side {
+                    let slot = &mut self.cells[nx as usize * self.side + ny as usize];
+                    if *slot {
+                        all_new = false;
+                    }
+                    *slot = true;
+                }
+            }
+        }
+        all_new
+    }
+
+    fn free_positions(&self, size: usize, out: &mut Vec<(i64, i64)>) {
+        out.clear();
+        let limit = self.side as i64 - size as i64;
+        if size == 1 {
+            for x in 0..=limit {
+                let base = x as usize * self.side;
+                for y in 0..=limit {
+                    if !self.cells[base + y as usize] {
+                        out.push((x, y));
+                    }
+                }
+            }
+        } else {
+            for x in 0..=limit {
+                for y in 0..=limit {
+                    let mut ok = true;
+                    'check: for dx in 0..size as i64 {
+                        let base = (x + dx) as usize * self.side;
+                        for dy in 0..size as i64 {
+                            if self.cells[base + (y + dy) as usize] {
+                                ok = false;
+                                break 'check;
+                            }
+                        }
+                    }
+                    if ok {
+                        out.push((x, y));
+                    }
+                }
             }
         }
     }
-    free
+}
+
+#[inline]
+fn anti_clump_factor(x: i64, y: i64, placed: &[(f64, f64)], min_dist: f64) -> f64 {
+    let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+    let min_sq = min_dist * min_dist;
+    let mut factor = 1.0_f64;
+    for &(px, py) in placed {
+        let d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+        if d2 < min_sq {
+            factor *= 0.25;
+        }
+    }
+    factor
 }
 
 fn sample_weighted(
-    occupied: &mut BTreeSet<(i64, i64)>,
+    occupied: &mut OccGrid,
     size: usize,
     candidates: &[((i64, i64), f64)],
     rng: &mut PyRandom,
@@ -601,7 +558,7 @@ fn sample_weighted(
     } else {
         candidates[rng.below(candidates.len())].0
     };
-    occupied.extend(square(chosen.0, chosen.1, size));
+    occupied.mark_square(chosen.0, chosen.1, size);
     Ok(chosen)
 }
 
@@ -956,7 +913,7 @@ const TH17_18_CC_PACKAGES: &[&[&str]] = &[
 ];
 
 /// A strict visible-field projection with geometry-conditioned hidden belief
-/// priors: original traps, Tesla count/positions/levels, CC contents/levels,
+/// priors: hidden traps, Tesla count/positions/levels, CC contents/levels,
 /// notes and arbitrary metadata are never consulted.
 pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Result<Json, String> {
     let town_hall = scoring::number(layout, "town_hall", 16.0) as i64;
@@ -980,6 +937,7 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
             .iter()
             .filter(|(key, _)| {
                 key == "guardian"
+                    || key == "trap:giga"
                     || key != "tesla" && catalog.building_types.iter().any(|(name, _)| name == key)
             })
             .cloned()
@@ -991,9 +949,10 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     put(&mut visible, "buildings", Json::Arr(buildings.clone()));
     let geom = analyze_visible_geometry(&visible, catalog)?;
 
-    let mut occupied = BTreeSet::new();
+    let mut occupied = OccGrid::new(village as usize);
     for wall in list(&visible, "walls") {
-        occupied.insert((wall.arr()[0].i64(), wall.arr()[1].i64()));
+        let (wx, wy) = (wall.arr()[0].i64(), wall.arr()[1].i64());
+        let _ = occupied.mark_square(wx, wy, 1);
     }
     for building in &buildings {
         let key = building.at("key").str();
@@ -1002,14 +961,11 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
             .iter()
             .find(|(name, _)| name == key)
             .ok_or_else(|| format!("unknown visible building {key}"))?;
-        occupied.extend(square(
-            building.at("x").i64(),
-            building.at("y").i64(),
-            kind.1.size,
-        ));
+        let _ = occupied.mark_square(building.at("x").i64(), building.at("y").i64(), kind.1.size);
     }
 
     let mut rng = PyRandom::new(sample_seed);
+    let mut free: Vec<(i64, i64)> = Vec::with_capacity(1024);
 
     // 1. Place Giga Bomb & Giant Bombs FIRST on interior 2x2 core/choke gaps
     //    so heavy 2x2 traps never spill onto outer grass when interior 2x2
@@ -1024,11 +980,21 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     };
     let [n_bomb, n_spring, n_giant, n_airbomb, n_seeking, n_skeleton, n_tornado, n_giga] = counts;
 
-    let mut traps = Vec::new();
+    let mut traps = visible_traps(layout)?;
     let mut placed_heavy: Vec<(f64, f64)> = Vec::new();
-
-    for _ in 0..n_giga {
-        let free = free_positions(&occupied, 2, village);
+    if traps.len() > n_giga {
+        return Err("Giga Bomb below TH17".into());
+    }
+    for trap in &traps {
+        let (x, y) = (trap.at("x").i64(), trap.at("y").i64());
+        if !occupied.mark_square(x, y, 2) {
+            return Err("Giga Bomb overlaps a visible building or wall".into());
+        }
+        placed_heavy.push(center_of(x, y, 2));
+    }
+    // Older partial layouts may omit the visible landmark.
+    for _ in traps.len()..n_giga {
+        occupied.free_positions(2, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 2);
         let scored: Vec<_> = pool
             .into_iter()
@@ -1049,7 +1015,7 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     }
 
     for _ in 0..n_giant {
-        let free = free_positions(&occupied, 2, village);
+        occupied.free_positions(2, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 2);
         let scored: Vec<_> = pool
             .into_iter()
@@ -1077,14 +1043,15 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     let mut placed_teslas: Vec<(f64, f64)> = Vec::new();
     let interior_teslas = tesla.1.count.saturating_sub(1);
     for idx in 0..tesla.1.count {
-        let free = free_positions(&occupied, tesla.1.size, village);
+        occupied.free_positions(tesla.1.size, &mut free);
         let scored: Vec<_> = if idx < interior_teslas {
             let pool = filter_interior_preferred(&geom, &free, tesla.1.size);
             pool.into_iter()
                 .map(|(x, y)| ((x, y), score_tesla_interior(&geom, x, y, &placed_teslas)))
                 .collect()
         } else {
-            free.into_iter()
+            free.iter()
+                .copied()
                 .map(|(x, y)| ((x, y), score_tesla_funnel_breaker(&geom, x, y)))
                 .collect()
         };
@@ -1098,7 +1065,7 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     }
 
     for _ in 0..n_tornado {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 1);
         let scored: Vec<_> = pool
             .into_iter()
@@ -1113,14 +1080,21 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     }
 
     let core_sams = (n_seeking * 3) / 5;
+    let mut placed_sam: Vec<(f64, f64)> = Vec::with_capacity(n_seeking);
     for idx in 0..n_seeking {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let perimeter_role = idx >= core_sams;
         let scored: Vec<_> = free
-            .into_iter()
-            .map(|(x, y)| ((x, y), score_seeking_air_mine(&geom, x, y, perimeter_role)))
+            .iter()
+            .copied()
+            .map(|(x, y)| {
+                let w = score_seeking_air_mine(&geom, x, y, perimeter_role)
+                    * anti_clump_factor(x, y, &placed_sam, 3.0);
+                ((x, y), w)
+            })
             .collect();
         let (x, y) = sample_weighted(&mut occupied, 1, &scored, &mut rng)?;
+        placed_sam.push(center_of(x, y, 1));
         traps.push(scoring::object(vec![
             ("key", string("seeking")),
             ("x", Json::Num(x as f64)),
@@ -1128,14 +1102,19 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
         ]));
     }
 
+    let mut placed_ab: Vec<(f64, f64)> = Vec::with_capacity(n_airbomb);
     for _ in 0..n_airbomb {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 1);
         let scored: Vec<_> = pool
             .into_iter()
-            .map(|(x, y)| ((x, y), score_air_bomb(&geom, x, y)))
+            .map(|(x, y)| {
+                let w = score_air_bomb(&geom, x, y) * anti_clump_factor(x, y, &placed_ab, 3.5);
+                ((x, y), w)
+            })
             .collect();
         let (x, y) = sample_weighted(&mut occupied, 1, &scored, &mut rng)?;
+        placed_ab.push(center_of(x, y, 1));
         traps.push(scoring::object(vec![
             ("key", string("airbomb")),
             ("x", Json::Num(x as f64)),
@@ -1143,14 +1122,20 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
         ]));
     }
 
+    let mut placed_spring: Vec<(f64, f64)> = Vec::with_capacity(n_spring);
     for _ in 0..n_spring {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 1);
         let scored: Vec<_> = pool
             .into_iter()
-            .map(|(x, y)| ((x, y), score_spring_trap(&geom, x, y)))
+            .map(|(x, y)| {
+                let w =
+                    score_spring_trap(&geom, x, y) * anti_clump_factor(x, y, &placed_spring, 3.0);
+                ((x, y), w)
+            })
             .collect();
         let (x, y) = sample_weighted(&mut occupied, 1, &scored, &mut rng)?;
+        placed_spring.push(center_of(x, y, 1));
         traps.push(scoring::object(vec![
             ("key", string("spring")),
             ("x", Json::Num(x as f64)),
@@ -1158,13 +1143,19 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
         ]));
     }
 
+    let mut placed_bomb: Vec<(f64, f64)> = Vec::with_capacity(n_bomb);
     for _ in 0..n_bomb {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let scored: Vec<_> = free
-            .into_iter()
-            .map(|(x, y)| ((x, y), score_small_bomb(&geom, x, y)))
+            .iter()
+            .copied()
+            .map(|(x, y)| {
+                let w = score_small_bomb(&geom, x, y) * anti_clump_factor(x, y, &placed_bomb, 3.0);
+                ((x, y), w)
+            })
             .collect();
         let (x, y) = sample_weighted(&mut occupied, 1, &scored, &mut rng)?;
+        placed_bomb.push(center_of(x, y, 1));
         traps.push(scoring::object(vec![
             ("key", string("bomb")),
             ("x", Json::Num(x as f64)),
@@ -1173,14 +1164,20 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     }
 
     let air_skeletons = if rng.below(3) == 0 { 1 } else { 2 };
+    let mut placed_skel: Vec<(f64, f64)> = Vec::with_capacity(n_skeleton);
     for idx in 0..n_skeleton {
-        let free = free_positions(&occupied, 1, village);
+        occupied.free_positions(1, &mut free);
         let pool = filter_interior_preferred(&geom, &free, 1);
         let scored: Vec<_> = pool
             .into_iter()
-            .map(|(x, y)| ((x, y), score_skeleton_trap(&geom, x, y)))
+            .map(|(x, y)| {
+                let w =
+                    score_skeleton_trap(&geom, x, y) * anti_clump_factor(x, y, &placed_skel, 3.5);
+                ((x, y), w)
+            })
             .collect();
         let (x, y) = sample_weighted(&mut occupied, 1, &scored, &mut rng)?;
+        placed_skel.push(center_of(x, y, 1));
         let mode = if idx < air_skeletons { "air" } else { "ground" };
         traps.push(scoring::object(vec![
             ("key", string("skeleton")),
@@ -1234,177 +1231,4 @@ pub fn hidden_sample(layout: &Json, catalog: &Catalog, sample_seed: i64) -> Resu
     put(&mut visible, "traps", Json::Arr(traps));
     put(&mut visible, "cc_troops", Json::Arr(cargo));
     Ok(visible)
-}
-
-impl Scorer {
-    /// Selection uses hidden-state predictions only. Real-state battles start
-    /// after all selections have been committed; repeat winners share one run.
-    ///
-    /// When `scout` is `None` under `ScoutPolicy::Visible`, defaults to
-    /// full-base visible scouting (`ScoutMode::Legends30s`) across all
-    /// candidate sides in each group instead of legacy 2-side pairs. Explicit
-    /// `Some(k)` honors the caller's exact subset width `k`.
-    pub fn scout(
-        &self,
-        catalog: Arc<Catalog>,
-        layout_index: usize,
-        threads: usize,
-        policy: ScoutPolicy,
-        scout: Option<usize>,
-    ) -> Result<ScoutRun, String> {
-        let mode = match scout {
-            Some(k) => ScoutMode::SubsetPairs(k),
-            None => ScoutMode::Legends30s,
-        };
-        self.scout_with_mode(catalog, layout_index, threads, policy, mode)
-    }
-
-    /// Run scouting with an explicit `ScoutMode` (`Legends30s`, `WarDeep`, or
-    /// `SubsetPairs(k)`). Zero oracle leakage under `ScoutPolicy::Visible`.
-    pub fn scout_with_mode(
-        &self,
-        catalog: Arc<Catalog>,
-        layout_index: usize,
-        threads: usize,
-        policy: ScoutPolicy,
-        mode: ScoutMode,
-    ) -> Result<ScoutRun, String> {
-        let inputs = self.runner.inputs();
-        let layout = inputs
-            .layouts
-            .get(layout_index)
-            .ok_or("layout index out of range")?;
-        let town_hall = scoring::number(layout, "town_hall", 16.0) as i64;
-        let groups = groups(&self.scenarios);
-        let mut group_of = vec![0; self.scenarios.len()];
-        for (index, group) in groups.iter().enumerate() {
-            for member in group {
-                group_of[*member] = index;
-            }
-        }
-        let samples = mode.hidden_samples();
-        let width = mode.selection_width();
-        let mut planning_battles = 0;
-        let selections = match policy {
-            ScoutPolicy::Visible => {
-                let mut hidden = Vec::new();
-                for group in &groups {
-                    for sample in 0..samples {
-                        hidden.push(hidden_sample(
-                            layout,
-                            &catalog,
-                            seed(&self.scenarios[group[0]], 1, sample),
-                        )?);
-                    }
-                }
-                let mut jobs = Vec::new();
-                for (index, scenario) in self.scenarios.iter().enumerate() {
-                    for sample in 0..samples {
-                        jobs.push(Job::new(
-                            group_of[index] * samples + sample,
-                            self.plan_indices[index],
-                            seed(scenario, 2, sample),
-                            town_hall,
-                            scenario.modifier.clone(),
-                        ));
-                    }
-                }
-                let runner = Runner::new(
-                    Arc::clone(&catalog),
-                    PreparedInputs::new(hidden, inputs.plans.clone()),
-                );
-                let rows = runner
-                    .run(&jobs, threads)
-                    .map_err(|error| format!("scout ensemble: {error:?}"))?;
-                planning_battles = rows.len();
-                let is_war = matches!(mode, ScoutMode::WarDeep);
-                let utility: Vec<_> = rows
-                    .chunks(samples)
-                    .map(|rows| {
-                        let avg_dest = scoring::sum(rows.iter().map(|row| row.destruction as f64))
-                            / samples as f64;
-                        let primary = if is_war {
-                            let p3 = rows.iter().filter(|r| r.stars >= 3).count() as f64
-                                / samples as f64;
-                            let avg_stars =
-                                scoring::sum(rows.iter().map(|r| r.stars as f64)) / samples as f64;
-                            p3 * 100.0 + avg_stars * 10.0
-                        } else {
-                            scoring::sum(rows.iter().map(|row| {
-                                scoring::attacker_trophies(row.stars as i64, row.destruction as f64)
-                                    as f64
-                            })) / samples as f64
-                        };
-                        (primary, avg_dest)
-                    })
-                    .collect();
-                scoring::scouted_by(&self.scenarios, &utility, width)
-            }
-            ScoutPolicy::Random => groups
-                .iter()
-                .map(|group| {
-                    let mut rng = PyRandom::new(seed(&self.scenarios[group[0]], 4, 0));
-                    Selection {
-                        scenario: group[rng.below(group.len())],
-                        weight: scoring::sum(
-                            group.iter().map(|index| self.scenarios[*index].weight),
-                        ),
-                    }
-                })
-                .collect(),
-            ScoutPolicy::Oracle => Vec::new(),
-        };
-        let mut weights = vec![0.0; self.scenarios.len()];
-        for selection in selections {
-            weights[selection.scenario] += selection.weight;
-        }
-        let indices: Vec<_> = (0..self.scenarios.len())
-            .filter(|index| policy == ScoutPolicy::Oracle || weights[*index] != 0.0)
-            .collect();
-        let jobs: Vec<_> = indices
-            .iter()
-            .map(|index| {
-                let scenario = &self.scenarios[*index];
-                Job::new(
-                    layout_index,
-                    self.plan_indices[*index],
-                    seed(scenario, 3, 0),
-                    town_hall,
-                    scenario.modifier.clone(),
-                )
-            })
-            .collect();
-        let rows: Vec<_> = self
-            .runner
-            .run(&jobs, threads)
-            .map_err(|error| format!("scout evaluation: {error:?}"))?
-            .into_iter()
-            .map(Outcome::from)
-            .collect();
-        let evaluation_battles = rows.len();
-        if policy == ScoutPolicy::Oracle {
-            for selection in scoring::scouted(&self.scenarios, &rows, width) {
-                weights[selection.scenario] += selection.weight;
-            }
-        }
-        let mut result = ScoutRun {
-            scenarios: Vec::new(),
-            outcomes: Vec::new(),
-            source_indices: Vec::new(),
-            planning_battles,
-            evaluation_battles,
-        };
-        for (index, row) in indices.into_iter().zip(rows) {
-            if weights[index] == 0.0 {
-                continue;
-            }
-            let mut scenario = self.scenarios[index].clone();
-            scenario.seed = seed(&scenario, 3, 0);
-            scenario.weight = weights[index];
-            result.scenarios.push(scenario);
-            result.outcomes.push(row);
-            result.source_indices.push(index);
-        }
-        Ok(result)
-    }
 }

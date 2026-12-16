@@ -440,6 +440,28 @@ pub fn synthesize_tactical_plans(
     Ok(out)
 }
 
+/// An extra visible-only trial. It competes on the same belief layouts
+/// and seeds as every existing candidate, including the original opener.
+pub fn paired_funnel_plan(
+    compiler: &Compiler<'_>,
+    build: &Json,
+    map: &TacticalMap,
+    tier: TacticalSkillTier,
+) -> Result<Option<TacticalCandidate>, String> {
+    if !crate::armies::items(build, "troops")
+        .iter()
+        .any(|(key, count)| {
+            matches!(key.as_str(), "Dragon" | "Dragon Rider" | "Thrower") && count.i64() > 0
+        })
+    {
+        return Ok(None);
+    }
+    let caps = ArmyCapabilities::inspect(build, compiler.stats)?;
+    opener::paired_decision(&caps, map, tier)
+        .map(|decision| compile_candidate(compiler, build, &caps, &decision, tier, 0, 0))
+        .transpose()
+}
+
 fn attacker_trophies(stars: i64, pct: f64) -> f64 {
     if stars >= 3 {
         40.0
@@ -452,9 +474,35 @@ fn attacker_trophies(stars: i64, pct: f64) -> f64 {
     }
 }
 
+/// The Giga Bomb is visible to scouts. Copy only public placement, never
+/// hidden trap order, IDs, or extra metadata. See Supercell TH17 release notes.
+pub fn visible_traps(layout: &Json) -> Result<Vec<Json>, String> {
+    let mut out = Vec::new();
+    for trap in list(layout, "traps") {
+        if trap.get("key").and_then(Json::opt_str) != Some("giga") {
+            continue;
+        }
+        if !out.is_empty() {
+            return Err("more than one visible Giga Bomb".into());
+        }
+        let mut visible = object();
+        put(&mut visible, "key", string("giga"));
+        for k in ["x", "y"] {
+            let coord = trap
+                .get(k)
+                .and_then(Json::opt_f64)
+                .filter(|v| v.fract() == 0.0 && (0.0..=42.0).contains(v))
+                .ok_or("invalid Giga Bomb position")?;
+            put(&mut visible, k, Json::Num(coord));
+        }
+        out.push(visible);
+    }
+    Ok(out)
+}
+
 /// Strict visible-only fallback projection used when callers invoke
 /// `select_best_visible_plan` directly from `clash-plans` without supplying
-/// `clash_scoring::scouting::hidden_sample`. Never reads traps, Teslas, or CC.
+/// `clash_scoring::scouting::hidden_sample`. Excludes hidden traps, Teslas, and CC contents.
 fn strip_hidden_visible_only(layout: &Json, catalog: &Catalog, _seed: i64) -> Result<Json, String> {
     let mut visible = object();
     for key in ["town_hall", "walls", "wall_levels", "heroes", "guardian"] {
@@ -473,6 +521,7 @@ fn strip_hidden_visible_only(layout: &Json, catalog: &Catalog, _seed: i64) -> Re
             .iter()
             .filter(|(k, _)| {
                 k == "guardian"
+                    || k == "trap:giga"
                     || (k != "tesla" && catalog.building_types.iter().any(|(b, _)| b == k))
             })
             .cloned()
@@ -481,7 +530,7 @@ fn strip_hidden_visible_only(layout: &Json, catalog: &Catalog, _seed: i64) -> Re
             put(&mut visible, "levels", Json::Obj(kept));
         }
     }
-    put(&mut visible, "traps", Json::Arr(Vec::new()));
+    put(&mut visible, "traps", Json::Arr(visible_traps(layout)?));
     put(&mut visible, "cc_troops", Json::Arr(Vec::new()));
     Ok(visible)
 }

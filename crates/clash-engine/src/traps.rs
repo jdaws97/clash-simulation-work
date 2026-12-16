@@ -58,10 +58,12 @@ pub fn effect_target(battle: &Battle, trap: TrapId, unit: &Unit, t: f64) -> bool
     if !unit.alive || unit.underground || attached || unit.extra.suspended {
         return false;
     }
-    if unit.name_id == Name::Totem {
-        return true;
-    }
     let trap = &battle.traps[trap.0];
+    if unit.name_id == Name::Totem {
+        // Ground-placed Totems cannot hijack Air Bomb or Seeking Air Mine homing locks
+        // (while still remaining vulnerable to Spring Traps and ground/splash traps).
+        return !matches!(trap.key.as_str(), "airbomb" | "seeking");
+    }
     if unit.flying {
         trap.air
     } else {
@@ -228,11 +230,6 @@ fn apply_bomb_pushes(battle: &mut Battle, pushes: Vec<(UnitRef, f64, f64)>) {
     }
 }
 
-// traps.py:186-324.
-pub fn fire_effect(battle: &mut Battle, trap: TrapId) {
-    fire_effect_with_pushes(battle, trap, None);
-}
-
 fn fire_effect_with_pushes(
     battle: &mut Battle,
     trap: TrapId,
@@ -243,11 +240,13 @@ fn fire_effect_with_pushes(
     let tr = battle.traps[trap.0].clone();
     let src = format!("trap:{}", tr.key);
     battle.src = src.clone().into();
-    battle.log_event(vec![
-        round_decimal(t, 1).into(),
-        "trap".into(),
-        tr.key.clone().into(),
-    ]);
+    if battle.record {
+        battle.log_event(vec![
+            round_decimal(t, 1).into(),
+            "trap".into(),
+            tr.key.clone().into(),
+        ]);
+    }
     match tr.key.as_str() {
         "bomb" | "giant" => {
             let deferred = pushes.is_some();
@@ -303,10 +302,13 @@ fn fire_effect_with_pushes(
             let mut candidates: Vec<_> = battle
                 .attackers_near(tr.x, tr.y, radius)
                 .into_iter()
-                .filter(|unit| eligible(battle, trap, battle.unit(*unit), t))
+                .filter(|unit| effect_target(battle, trap, battle.unit(*unit), t))
                 .collect();
             if let Some(unit) = committed {
-                if battle.unit(unit).alive && effect_target(battle, trap, battle.unit(unit), t) {
+                if battle.unit(unit).alive
+                    && effect_target(battle, trap, battle.unit(unit), t)
+                    && !candidates.contains(&unit)
+                {
                     candidates.push(unit);
                 }
             }
@@ -323,11 +325,26 @@ fn fire_effect_with_pushes(
                 }
             }
             let unit = battle.unit(target);
-            let flight = 0.0_f64.max(dist(tr.x, tr.y, unit.x, unit.y) - 0.2) / 2.5;
+            // Launch 0.2 tiles from trap toward target and home in smooth 0.2s steps
+            // so fast-moving air troops cannot outrun detonation before pursuit begins.
+            let d0 = dist(tr.x, tr.y, unit.x, unit.y);
+            let (sx, sy) = if d0 > 1e-6 {
+                let off = 0.2_f64.min(d0) / d0;
+                (tr.x + (unit.x - tr.x) * off, tr.y + (unit.y - tr.y) * off)
+            } else {
+                (tr.x, tr.y)
+            };
+            let rem = dist(sx, sy, unit.x, unit.y);
+            let step_dt = (rem / 2.5).min(0.2);
+            let frac = if rem > 1e-6 {
+                ((2.5 * step_dt) / rem).min(1.0)
+            } else {
+                1.0
+            };
             let mut pending = Pending::new(
-                t + flight,
-                unit.x,
-                unit.y,
+                t + step_dt,
+                sx + (unit.x - sx) * frac,
+                sy + (unit.y - sy) * frac,
                 tr.radius,
                 tr.damage,
                 true,
@@ -412,8 +429,13 @@ fn fire_effect_with_pushes(
             extra.projectile = Some(projectile);
         }
         "spring" => {
+            let eject_r = if tr.radius > 0.0 {
+                tr.radius
+            } else {
+                tr.trigger
+            };
             let candidates: Vec<_> = battle
-                .attackers_near(tr.x, tr.y, tr.trigger)
+                .attackers_near(tr.x, tr.y, eject_r)
                 .into_iter()
                 .filter(|unit| effect_target(battle, trap, battle.unit(*unit), t))
                 .collect();

@@ -452,18 +452,27 @@ impl PlaybookPlan {
 
     // playbook.py:121-143 (port2.diff): reserve planned heroes, explicit deploys and spell counts.
     pub(crate) fn sync_scouting(&mut self, battle: &Battle) {
-        let mut context = plans::ScoutingContext {
-            inventory: self.inventory.iter().cloned().collect(),
-            ..plans::ScoutingContext::default()
-        };
+        // Reuse allocation capacity, never the previous step state. Keep
+        // inventory in playbook order, including repeated entries.
+        let mut context = self.attack.scouting_context.take().unwrap_or_default();
+        context.inventory.clone_from(&self.inventory);
+        context.unavailable.clear();
+        context.roles.clear();
+        context.pending_heroes.clear();
+        context.reservations.clear();
+        context.pending_spells.clear();
+        context.reserve_lightning = false;
+        context.used_spell_reservations.set(false);
         let steps = self.steps.clone();
         for step in steps.iter() {
+            let cancelled = self.cancelled(&step.id);
+            let done = self.done(&step.id);
             if step.action == Action::Deploy {
                 if let Some(name) = &step.what {
                     if !context.roles.iter().any(|(hero, _)| hero == name) {
                         context.roles.push((name.clone(), step.group.clone()));
                     }
-                    if !self.done(&step.id) && !self.cancelled(&step.id) {
+                    if !done && !cancelled {
                         context.pending_heroes.push(name.clone());
                     }
                     // Exclude every hero owned by any Action::Deploy step from opening snipes,
@@ -477,8 +486,6 @@ impl PlaybookPlan {
                     }
                 }
             }
-            let cancelled = self.cancelled(&step.id);
-            let done = self.done(&step.id);
             if step.action == Action::Spell && !cancelled && !done {
                 if let Some(kind) = step.what.as_deref().and_then(spell_key) {
                     let rem = self.step_remaining_casts(step);
@@ -523,12 +530,12 @@ impl PlaybookPlan {
             {
                 continue;
             }
-            for name in [
-                "Archer Queen",
-                "Royal Champion",
-                "Flame Flinger",
-                "Dragon Duke",
-                "Grand Warden",
+            for (name, suffix) in [
+                ("Archer Queen", ":Archer Queen"),
+                ("Royal Champion", ":Royal Champion"),
+                ("Flame Flinger", ":Flame Flinger"),
+                ("Dragon Duke", ":Dragon Duke"),
+                ("Grand Warden", ":Grand Warden"),
             ] {
                 let reserves = name == "Flame Flinger"
                     && step.action == Action::ReleaseSiege
@@ -536,12 +543,8 @@ impl PlaybookPlan {
                 // playbook.py:_snipe_available: a cited ability, or a step
                 // anchored on the hero (its Healers, Invisibility), keeps it.
                 let ability = step.action == Action::Ability && step.what.as_deref() == Some(name);
-                let suffix = format!(":{name}");
-                let anchored = step.at.ends_with(&suffix)
-                    || step
-                        .aim
-                        .as_deref()
-                        .is_some_and(|aim| aim.ends_with(&suffix));
+                let anchored = step.at.ends_with(suffix)
+                    || step.aim.as_deref().is_some_and(|aim| aim.ends_with(suffix));
                 if (reserves || ability || anchored)
                     && !context.unavailable.iter().any(|tool| tool == name)
                 {
@@ -700,6 +703,14 @@ impl PlaybookPlan {
                 && !matches!(ally.kind, Tag::Pet | Tag::SiegeIdle)
                 && ally.dist(x, y) <= 10.0
         })
+    }
+
+    // Plan positions are village-local. Live positions include the deploy
+    // margin on all sides, so both edges must be inset in world coordinates.
+    fn interior(battle: &Battle, x: f64, y: f64, inset: f64) -> bool {
+        let lo = battle.catalog.margin + inset;
+        let hi = battle.catalog.world as f64 - lo;
+        (lo..=hi).contains(&x) && (lo..=hi).contains(&y)
     }
 
     fn parse_point(battle: &Battle, arg: &str) -> Option<(f64, f64)> {
@@ -1714,7 +1725,7 @@ impl PlaybookPlan {
         if n <= 0 {
             return false;
         }
-        let tap = battle.pace_tap * battle.pace;
+        let tap = deployment_tap(battle);
         let started = battle.t;
         let spread = step
             .spread
@@ -2186,7 +2197,7 @@ impl PlaybookPlan {
         // Live Reactive V2: NEVER waste Eternal Tome or BK EQ Boots/Spiky Ball out in the empty outer grass!
         if self.reactive_v2 {
             let kit_ref = u.kit.as_ref().expect("hero kit");
-            let on_outer_grass = u.x < 7.5 || u.x > 36.5 || u.y < 7.5 || u.y > 36.5;
+            let on_outer_grass = !Self::interior(battle, u.x, u.y, 7.5);
             if u.name_id == Name::GrandWarden
                 && kit_ref.has("Eternal Tome")
                 && !kit_ref.has("Fireball")
@@ -2897,6 +2908,10 @@ impl PlaybookPlan {
             if t < self.attack.busy_until {
                 break;
             }
+            let done = self.done(&original.id);
+            if self.cancelled(&original.id) || done && original.every.is_none() {
+                continue;
+            }
             let mut returned;
             let step = if self.initial_return(original) {
                 returned = original.clone();
@@ -2907,10 +2922,6 @@ impl PlaybookPlan {
             } else {
                 original
             };
-            let done = self.done(&step.id);
-            if self.cancelled(&step.id) || done && step.every.is_none() {
-                continue;
-            }
             if step
                 .source
                 .get("after_success")
@@ -3427,7 +3438,7 @@ impl PlaybookPlan {
                 // Hold the spell until the dominant pack actually enters the village interior [6.5..37.5].
                 if self.reactive_v2 && battle.t < 95.0 {
                     if let Some((tx, ty)) = target {
-                        let on_grass = tx < 6.5 || tx > 37.5 || ty < 6.5 || ty > 37.5;
+                        let on_grass = !Self::interior(battle, tx, ty, 6.5);
                         if on_grass {
                             return None;
                         }
@@ -3438,9 +3449,7 @@ impl PlaybookPlan {
             "Invisibility Spell" if self.reactive_v2 && kind == "group" && arg == "main" => {
                 // Never dump stray main-group Invisibility on the empty deploy border!
                 let target = pos?;
-                if battle.t < 95.0
-                    && (target.0 < 6.5 || target.0 > 37.5 || target.1 < 6.5 || target.1 > 37.5)
-                {
+                if battle.t < 95.0 && !Self::interior(battle, target.0, target.1, 6.5) {
                     return None;
                 }
                 Some(target)
@@ -3571,7 +3580,7 @@ impl PlaybookPlan {
                     // Require meaningful physical interior presence (NEVER pop Tome on outer grass
                     // just because an RC-charge opener already pushed destruction >= 25%!).
                     let center = battle.catalog.world as f64 / 2.0;
-                    let gw_inside_box = gw.x >= 7.5 && gw.x <= 36.5 && gw.y >= 7.5 && gw.y <= 36.5;
+                    let gw_inside_box = Self::interior(battle, gw.x, gw.y, 7.5);
                     let gw_in_interior = if self.reactive_v2 {
                         gw_inside_box
                             && (battle.th.is_some_and(|id| {
@@ -3864,7 +3873,9 @@ fn execution_jitter(battle: &Battle, salt: u64, max_jitter: f64) -> f64 {
     if max_jitter <= 0.0 {
         return 0.0;
     }
-    let mut h = battle.t.to_bits() ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut h = battle.t.to_bits()
+        ^ battle.params.execution_seed.rotate_left(23)
+        ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -3872,6 +3883,11 @@ fn execution_jitter(battle: &Battle, salt: u64, max_jitter: f64) -> f64 {
     h ^= h >> 31;
     let frac = (h >> 11) as f64 / ((1_u64 << 53) as f64);
     frac * max_jitter
+}
+
+fn deployment_tap(battle: &Battle) -> f64 {
+    battle.pace
+        * (battle.pace_tap + execution_jitter(battle, 2, battle.params.execution.tap_jitter))
 }
 
 // playbook.py:64-70: pace is part of the exported environment, not Rust's env.

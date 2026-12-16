@@ -1,12 +1,5 @@
-//! TH17 War/CWL Base Genome — clean, expressive architectural parameterization.
-//!
-//! Covers 5 genuinely distinct competitive TH17 War/CWL styles:
-//! - `AsymmetricDiamond`   (45-degree chamfered diamond, offset TH vs Mono/Scatter killbox)
-//! - `DoubleIslandChannel` (Dual Queen-unreachable core islands split by an internal channel)
-//! - `TeaserBox`           (Crisp 6-9 room pro box with baited open-mouth entry & deep backend)
-//! - `OffsetLabyrinth`     (Interconnected open C-compartments for anti-SWB & Rule-of-3 looping)
-//! - `AntiDipFortress`     (Ultra-spread anti-Fireball + dual-Tome trap vs TH18/TH19 CWL dips)
-
+//! TH17 compartment generation, optional legacy templates, and defense settings.
+//! Old procedural genomes implicitly used the opening mask as partition salt.
 use clash_layout::model::Mode;
 
 use crate::Rng64;
@@ -16,49 +9,81 @@ pub const WALL_BUDGET_TH17: usize = 325;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ArchStyle {
+    Procedural,
     AsymmetricDiamond,
     DoubleIslandChannel,
     TeaserBox,
     OffsetLabyrinth,
     AntiDipFortress,
+    SplitTwinRage,
+    DiamondMoat,
+    HollowRingDonut,
+    AsymmetricAntiTwoBox,
+    AntiTotemSpread,
 }
 
 impl ArchStyle {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 11] = [
+        Self::Procedural,
         Self::AsymmetricDiamond,
         Self::DoubleIslandChannel,
         Self::TeaserBox,
         Self::OffsetLabyrinth,
         Self::AntiDipFortress,
+        Self::SplitTwinRage,
+        Self::DiamondMoat,
+        Self::HollowRingDonut,
+        Self::AsymmetricAntiTwoBox,
+        Self::AntiTotemSpread,
     ];
 
     pub fn slug(self) -> &'static str {
         match self {
+            Self::Procedural => "procedural",
             Self::AsymmetricDiamond => "asymmetric-diamond",
             Self::DoubleIslandChannel => "double-island-channel",
             Self::TeaserBox => "teaser-box",
             Self::OffsetLabyrinth => "offset-labyrinth",
             Self::AntiDipFortress => "anti-dip-fortress",
+            Self::SplitTwinRage => "split-twin-rage",
+            Self::DiamondMoat => "diamond-moat",
+            Self::HollowRingDonut => "hollow-ring-donut",
+            Self::AsymmetricAntiTwoBox => "asymmetric-anti2-box",
+            Self::AntiTotemSpread => "anti-totem-spread",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::Procedural => "Procedural compartments",
             Self::AsymmetricDiamond => "Asymmetric Diamond",
             Self::DoubleIslandChannel => "Double-Island Channel",
             Self::TeaserBox => "Teaser Pro Box",
             Self::OffsetLabyrinth => "Offset C-Labyrinth",
             Self::AntiDipFortress => "Anti-Dip Fortress",
+            Self::SplitTwinRage => "Split Twin-Rage Fortress",
+            Self::DiamondMoat => "Pro 45° Diamond Moat",
+            Self::HollowRingDonut => "Anti-Totem Hollow Ring Donut",
+            Self::AsymmetricAntiTwoBox => "Asymmetric Anti-2 Box",
+            Self::AntiTotemSpread => "Anti-Totem Wide Spread",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "procedural" => Some(Self::Procedural),
             "asymmetric-diamond" | "diamond" => Some(Self::AsymmetricDiamond),
             "double-island-channel" | "island" | "double-island" => Some(Self::DoubleIslandChannel),
             "teaser-box" | "box" | "teaser" => Some(Self::TeaserBox),
             "offset-labyrinth" | "labyrinth" | "channel" => Some(Self::OffsetLabyrinth),
             "anti-dip-fortress" | "fortress" | "antidip" => Some(Self::AntiDipFortress),
+            "split-twin-rage" | "twin-rage" | "split-rage" => Some(Self::SplitTwinRage),
+            "diamond-moat" | "esports-diamond" | "moat-diamond" => Some(Self::DiamondMoat),
+            "hollow-ring-donut" | "ring-donut" | "donut" | "ring" => Some(Self::HollowRingDonut),
+            "asymmetric-anti2-box" | "anti2-box" | "anti2" | "offset-box" => {
+                Some(Self::AsymmetricAntiTwoBox)
+            }
+            "anti-totem-spread" | "totem-spread" | "spread" => Some(Self::AntiTotemSpread),
             _ => None,
         }
     }
@@ -78,10 +103,15 @@ pub enum SpellTowerPair {
     EqPoison,
     InvisEq,
     EqInvis,
+    // Append only. Serialized genomes store the index in ALL.
+    RageInvis,
+    PoisonInvis,
+    PoisonRage,
+    DoubleEq,
 }
 
 impl SpellTowerPair {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::InvisRage,
         Self::InvisPoison,
         Self::RagePoison,
@@ -94,15 +124,22 @@ impl SpellTowerPair {
         Self::EqPoison,
         Self::InvisEq,
         Self::EqInvis,
+        Self::RageInvis,
+        Self::PoisonInvis,
+        Self::PoisonRage,
+        Self::DoubleEq,
     ];
 
-    pub const NO_EQ: [Self; 6] = [
+    pub const NO_EQ: [Self; 9] = [
         Self::InvisRage,
         Self::InvisPoison,
         Self::RagePoison,
         Self::DoubleInvis,
         Self::DoubleRage,
         Self::DoublePoison,
+        Self::RageInvis,
+        Self::PoisonInvis,
+        Self::PoisonRage,
     ];
 
     pub fn pick(allow_eq: bool, rng: &mut Rng64) -> Self {
@@ -122,6 +159,7 @@ impl SpellTowerPair {
                 | Self::EqPoison
                 | Self::InvisEq
                 | Self::EqInvis
+                | Self::DoubleEq
         )
     }
 
@@ -139,6 +177,10 @@ impl SpellTowerPair {
             Self::EqPoison => [Mode::Eq, Mode::Poison],
             Self::InvisEq => [Mode::Invis, Mode::Eq],
             Self::EqInvis => [Mode::Eq, Mode::Invis],
+            Self::RageInvis => [Mode::Rage, Mode::Invis],
+            Self::PoisonInvis => [Mode::Poison, Mode::Invis],
+            Self::PoisonRage => [Mode::Poison, Mode::Rage],
+            Self::DoubleEq => [Mode::Eq, Mode::Eq],
         }
     }
 }
@@ -157,16 +199,34 @@ pub enum CcPreset {
     HoundHeadhunter,
     /// 2x Furnace + 1x Ice Golem + 4x Archer (55 space) — heavy area denial
     DoubleFurnaceIce,
+    /// 1x Super Dragon + 1x Ice Golem (55 space) — lethal anti-Dragon/Thrower burst + freeze
+    SuperDragonIce,
+    /// 1x Lava Hound + 1x Witch + 2x Headhunter + 1x Archer (55 space) — proven TH18 Totem Dragon breaker!
+    HoundWitchHh,
+    /// 2x Witch + 2x Headhunter + 19x Archer (55 space) — long-duration air/hero stall swarm!
+    DoubleWitchHhArch,
+    /// 2x Witch + 1x Ice Golem + 16x Archer (55 space) — elite anti-dip ground+air hybrid stall!
+    DoubleWitchIgArch,
+    /// 3x Super Minion + 2x Headhunter + 7x Archer (55 space) — lethal 9.75t anti-Totem Dragon / Blimp burst!
+    TripleSuperMinionHh,
+    /// 2x Super Minion + 1x Dragon + 1x Headhunter + 5x Archer (55 space) — ranged anti-air + Dragon splash!
+    SuperMinionDragonHh,
 }
 
 impl CcPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::TripleIceGolemHh,
         Self::DualIceFurnace,
         Self::IceSuperMinionHh,
         Self::IceRocketLoonHh,
         Self::HoundHeadhunter,
         Self::DoubleFurnaceIce,
+        Self::SuperDragonIce,
+        Self::HoundWitchHh,
+        Self::DoubleWitchHhArch,
+        Self::DoubleWitchIgArch,
+        Self::TripleSuperMinionHh,
+        Self::SuperMinionDragonHh,
     ];
 
     pub fn name(self) -> &'static str {
@@ -177,6 +237,12 @@ impl CcPreset {
             Self::IceRocketLoonHh => "2x Ice Golem + 2x Rocket Loon + HH + 3x Arch",
             Self::HoundHeadhunter => "Lava Hound + 2x HH + Loon + 8x Arch",
             Self::DoubleFurnaceIce => "2x Furnace + Ice Golem + 4x Arch",
+            Self::SuperDragonIce => "Super Dragon + Ice Golem",
+            Self::HoundWitchHh => "Lava Hound + Witch + 2x HH + Arch",
+            Self::DoubleWitchHhArch => "2x Witch + 2x HH + 19x Arch",
+            Self::DoubleWitchIgArch => "2x Witch + Ice Golem + 16x Arch",
+            Self::TripleSuperMinionHh => "3x Super Minion + 2x HH + 7x Arch",
+            Self::SuperMinionDragonHh => "2x Super Minion + Dragon + HH + 5x Arch",
         }
     }
 
@@ -215,6 +281,34 @@ impl CcPreset {
                 ("Furnace".into(), 2),
                 ("Ice Golem".into(), 1),
                 ("Archer".into(), 4),
+            ],
+            Self::SuperDragonIce => vec![("Super Dragon".into(), 1), ("Ice Golem".into(), 1)],
+            Self::HoundWitchHh => vec![
+                ("Lava Hound".into(), 1),
+                ("Witch".into(), 1),
+                ("Headhunter".into(), 2),
+                ("Archer".into(), 1),
+            ],
+            Self::DoubleWitchHhArch => vec![
+                ("Witch".into(), 2),
+                ("Headhunter".into(), 2),
+                ("Archer".into(), 19),
+            ],
+            Self::DoubleWitchIgArch => vec![
+                ("Witch".into(), 2),
+                ("Ice Golem".into(), 1),
+                ("Archer".into(), 16),
+            ],
+            Self::TripleSuperMinionHh => vec![
+                ("Super Minion".into(), 3),
+                ("Headhunter".into(), 2),
+                ("Archer".into(), 7),
+            ],
+            Self::SuperMinionDragonHh => vec![
+                ("Super Minion".into(), 2),
+                ("Dragon".into(), 1),
+                ("Headhunter".into(), 1),
+                ("Archer".into(), 5),
             ],
         }
     }
@@ -322,6 +416,10 @@ pub struct BaseGenome {
     pub channel_width: i32,
     /// Bitmask controlling which exterior/interior mouths are opened (C-compartments)
     pub open_mouth_mask: u16,
+    /// None replays the historical partition and its closed perimeter exactly.
+    pub partition_salt: Option<u16>,
+    /// Plan two approaches and reserve the objectives before solving wall cuts.
+    pub routes: bool,
     /// Bitmask toggling optional interior sub-dividers
     pub divider_mask: u16,
     /// Number of storages placed inside walled compartments (3..=5)
@@ -365,6 +463,10 @@ impl BaseGenome {
         put("core_h_delta", Json::Num(self.core_h_delta as f64));
         put("channel_width", Json::Num(self.channel_width as f64));
         put("open_mouth_mask", Json::Num(self.open_mouth_mask as f64));
+        if let Some(salt) = self.partition_salt {
+            put("partition_salt", Json::Num(salt as f64));
+            put("routes", Json::Bool(self.routes));
+        }
         put("divider_mask", Json::Num(self.divider_mask as f64));
         put(
             "interior_storages",
@@ -484,9 +586,16 @@ impl BaseGenome {
             core_h_delta: (num("core_h_delta", 0.0) as i32).clamp(-1, 1),
             channel_width: (num("channel_width", 3.0) as i32).clamp(2, 3),
             open_mouth_mask: num("open_mouth_mask", 0.0) as u16,
+            partition_salt: v
+                .get("partition_salt")
+                .and_then(Json::opt_f64)
+                .map(|n| n as u16),
+            routes: style == ArchStyle::Procedural
+                && bool_v("routes", false)
+                && v.get("partition_salt").and_then(Json::opt_f64).is_some(),
             divider_mask: num("divider_mask", 0.0) as u16,
-            interior_storages: (num("interior_storages", 4.0) as usize).clamp(3, 5),
-            interior_minor_defs: (num("interior_minor_defs", 5.0) as usize).clamp(3, 8),
+            interior_storages: (num("interior_storages", 6.0) as usize).clamp(4, 9),
+            interior_minor_defs: (num("interior_minor_defs", 7.0) as usize).clamp(4, 9),
             slot_seed: u64_str("slot_seed"),
             spell_towers: SpellTowerPair::ALL[st_idx],
             inferno_singles: (num("inferno_singles", 1.0) as u8).min(3),
@@ -533,31 +642,62 @@ impl BaseGenome {
             core_h_delta: rng.range_i32(-1, 1),
             channel_width: if rng.chance(0.6) { 3 } else { 2 },
             open_mouth_mask: (rng.next_u64() & 0xFFFF) as u16,
+            partition_salt: None,
+            routes: false,
             divider_mask: (rng.next_u64() & 0xFFFF) as u16,
-            interior_storages: rng.range_i32(3, 5) as usize,
-            interior_minor_defs: rng.range_i32(4, 7) as usize,
+            interior_storages: rng.range_i32(5, 8) as usize,
+            interior_minor_defs: rng.range_i32(6, 9) as usize,
             slot_seed: rng.next_u64(),
             spell_towers: SpellTowerPair::pick(allow_eq_tower, rng),
             inferno_singles: match rng.next_usize(10) {
-                0..=3 => 1,
-                4..=5 => 0,
-                6..=8 => 2,
+                0..=4 => 1, // 1 Single + 2 Multi (balanced anti-Dragon/Hero + multi-target)
+                5..=7 => 2, // 2 Single + 1 Multi (shreds 6300+ HP Dragons, Dragon Riders & Meteor Golems)
+                8 => 0,     // 3 Multi
                 _ => 3,
             },
-            xbow_air_count: rng.range_i32(2, 4) as u8,
-            mgt_short: rng.chance(0.35),
+            xbow_air_count: match rng.next_usize(10) {
+                0..=3 => 3, // 3 Air + 1 Ground (strong anti-Dragon/Hydra air DPS)
+                4..=6 => 4, // 4 Air (full anti-air saturation)
+                7..=8 => 2, // 2 Air + 2 Ground (balanced anti-Thrower/Golem)
+                _ => 1,
+            },
+            mgt_short: rng.chance(0.45),
             crafting,
             firespitter_dirs: [None, None],
             sweeper_dirs: [None, None],
-            heroes: HeroQuartet::ALL[rng.next_usize(HeroQuartet::ALL.len())],
+            heroes: match rng.next_usize(10) {
+                0..=4 => HeroQuartet::AqMpRcDd, // ALL 4 shoot air (anti-TH18/19 Dragon dips!)
+                5..=7 => HeroQuartet::AqBkMpDd,
+                8 => HeroQuartet::AqBkMpRc,
+                _ => HeroQuartet::BkMpRcDd,
+            },
             cc: CcPreset::ALL[rng.next_usize(CcPreset::ALL.len())],
-            trap_strategy: TrapStrategy::ALL[rng.next_usize(TrapStrategy::ALL.len())],
+            trap_strategy: match rng.next_usize(10) {
+                0..=4 => TrapStrategy::AntiAirBlimp,
+                5..=7 => TrapStrategy::BalancedWar,
+                8 => TrapStrategy::AntiGroundSmash,
+                _ => TrapStrategy::BaitedThAmbush,
+            },
             trap_seed: rng.next_u64(),
             include_crafting,
             allow_eq_tower,
         };
+        if style == ArchStyle::Procedural {
+            let salt = g.open_mouth_mask;
+            g.separate_openings();
+            if salt & 1 != 0 {
+                g.open_mouth_mask = 1 << ((salt >> 1) % 5);
+            }
+        }
         g.enforce_eq_anti_air_balance();
         g
+    }
+
+    pub fn separate_openings(&mut self) {
+        if self.style == ArchStyle::Procedural && self.partition_salt.is_none() {
+            self.partition_salt = Some(self.open_mouth_mask);
+            self.open_mouth_mask = 0;
+        }
     }
 
     /// Prevent the classic 24h-scout CWL air-swap trap: whenever a base uses a ground-only
@@ -570,6 +710,20 @@ impl BaseGenome {
             if self.heroes == HeroQuartet::BkMpRcDd {
                 self.heroes = HeroQuartet::AqMpRcDd;
             }
+        }
+    }
+}
+
+#[test]
+fn all_ordered_tower_pairs_are_available() {
+    for a in [Mode::Rage, Mode::Poison, Mode::Invis, Mode::Eq] {
+        for b in [Mode::Rage, Mode::Poison, Mode::Invis, Mode::Eq] {
+            let pair = SpellTowerPair::ALL
+                .iter()
+                .find(|p| p.modes() == [a, b])
+                .unwrap();
+            assert_eq!(pair.uses_eq(), a == Mode::Eq || b == Mode::Eq);
+            assert_eq!(SpellTowerPair::NO_EQ.contains(pair), !pair.uses_eq());
         }
     }
 }

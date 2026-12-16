@@ -506,3 +506,34 @@ fn malformed_playbook_fields_return_setup_errors() {
         );
     }
 }
+
+#[test]
+fn reactive_interior_is_symmetric_after_village_to_world_conversion() {
+    let b = battle();
+    for inset in [6.5, 7.5] {
+        for (offset, expected) in [(-0.5, false), (0., true), (0.5, true)] {
+            let near = inset + offset;
+            let far = 44. - near;
+            for (x, y) in [(near, 22.), (far, 22.), (22., near), (22., far)] {
+                let (wx, wy) = PlaybookPlan::parse_point(&b, &format!("{x},{y}")).unwrap();
+                assert_eq!(PlaybookPlan::interior(&b, wx, wy, inset), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn execution_pace_is_seeded_and_charges_the_scheduled_tap_interval() {
+    let mut b = battle();
+    b.params.execution = crate::ExecutionProfile::legends();
+    b.params.execution_seed = 51;
+    let first = action_time(&b, Action::Deploy, 10);
+    assert_eq!(first, action_time(&b, Action::Deploy, 10));
+    assert!((first - action_time(&b, Action::Deploy, 9) - deployment_tap(&b)).abs() < 1e-9);
+    b.params.execution_seed = 52;
+    assert_ne!(first, action_time(&b, Action::Deploy, 10));
+    b.params.execution = crate::ExecutionProfile::perfect();
+    let perfect = action_time(&b, Action::Deploy, 10);
+    b.params.execution_seed = 51;
+    assert_eq!(perfect, action_time(&b, Action::Deploy, 10));
+}

@@ -41,10 +41,6 @@ impl Battle {
         self.th_on_at.is_some_and(|at| self.t >= at)
     }
 
-    pub fn set_th_active(&mut self, active: bool) {
-        self.th_on_at = active.then_some(f64::NEG_INFINITY);
-    }
-
     pub fn trigger_th(&mut self) {
         if self.th_on_at.is_none()
             && self.th.is_some_and(|id| {
@@ -252,10 +248,9 @@ impl Battle {
         let radius_squared = radius * radius;
         self.defenders_pool()
             .filter(|unit| {
-                // battle.py:577 uses `** 2` (C pow), not a product
-                unit.alive
-                    && geom::py_pow(unit.x - x, 2.0) + geom::py_pow(unit.y - y, 2.0)
-                        <= radius_squared
+                let dx = unit.x - x;
+                let dy = unit.y - y;
+                unit.alive && dx * dx + dy * dy <= radius_squared
             })
             .map(Unit::reference)
             .collect()
@@ -757,13 +752,15 @@ impl Battle {
         {
             self.monolith_housing += activation_housing;
         }
-        self.log_event(vec![
-            LogValue::Float(round_decimal(self.t, 1)),
-            LogValue::from("deploy"),
-            LogValue::from(deployment.name),
-            LogValue::Float(round_decimal(deployment.x, 1)),
-            LogValue::Float(round_decimal(deployment.y, 1)),
-        ]);
+        if self.record {
+            self.log_event(vec![
+                LogValue::Float(round_decimal(self.t, 1)),
+                LogValue::from("deploy"),
+                LogValue::from(deployment.name),
+                LogValue::Float(round_decimal(deployment.x, 1)),
+                LogValue::Float(round_decimal(deployment.y, 1)),
+            ]);
+        }
         reference
     }
 
@@ -778,10 +775,19 @@ impl Battle {
     }
 
     pub fn run(&mut self) -> BattleResult {
+        self.run_observed(|_, _| {})
+    }
+
+    fn run_observed(&mut self, mut observe: impl FnMut(&Battle, f64)) -> BattleResult {
         while !self.ended && (self.scouting || self.t < self.max_time) {
+            let tick = self.t;
+            let scouting = self.scouting;
             self.step();
             if self.scouting {
                 continue;
+            }
+            if !scouting && self.t > tick {
+                observe(self, tick);
             }
             if self.destroyed_counted >= self.total_counted || self.offense_finished() {
                 break;
@@ -812,11 +818,38 @@ impl Battle {
     /// Run the battle to completion while capturing first-principles `BattleTelemetry`
     /// (44x44 village trajectory heatmaps, spell-forcing, trap, CC, and hero metrics).
     pub fn run_with_telemetry(&mut self) -> (BattleResult, crate::telemetry::BattleTelemetry) {
+        self.run_with_telemetry_observed(|_, _| {})
+    }
+
+    /// Read the completed state of each simulated tick using the same timestamp
+    /// as the telemetry sampler. Observers cannot change targeting or RNG.
+    pub fn run_with_telemetry_observed(
+        &mut self,
+        observe: impl FnMut(&Battle, f64),
+    ) -> (BattleResult, crate::telemetry::BattleTelemetry) {
         self.telemetry = Some(crate::telemetry::TelemetryRecorder::new(self));
-        let result = self.run();
+        let result = self.run_observed(observe);
         let recorder = self.telemetry.take().expect("active telemetry recorder");
         let telemetry = recorder.finish(self);
         (result, telemetry)
+    }
+
+    /// Capture combat attribution without retaining every attack in normal evaluations.
+    pub fn run_with_air_telemetry(
+        &mut self,
+        observe: impl FnMut(&Battle, f64),
+    ) -> (
+        BattleResult,
+        crate::telemetry::BattleTelemetry,
+        crate::telemetry::air::AirCombat,
+    ) {
+        let mut recorder = crate::telemetry::TelemetryRecorder::new(self);
+        recorder.air = Some(Box::default());
+        self.telemetry = Some(recorder);
+        let result = self.run_observed(observe);
+        let mut recorder = self.telemetry.take().expect("active telemetry recorder");
+        let combat = *recorder.air.take().expect("air tracking enabled");
+        (result, recorder.finish(self), combat)
     }
 
     #[inline]

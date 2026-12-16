@@ -262,6 +262,7 @@ pub struct CandidateDecision {
     pub breach_deploy_pos: Option<(f64, f64)>,
     /// Best multi-target Giant Arrow exterior deploy tile even when another opener is primary.
     pub giant_arrow_deploy_pos: Option<(f64, f64)>,
+    pub paired_duke: Option<(f64, f64)>,
     /// Prioritized AD/Sweeper cluster centers for multi-cluster Lightning split in `ZapOpen`.
     pub zap_targets: Vec<(f64, f64)>,
     /// Optional exterior deploy point facing a visible Invisibility Spell Tower so a
@@ -1030,6 +1031,7 @@ fn build_decision(
         flinger_deploy_pos,
         breach_deploy_pos,
         giant_arrow_deploy_pos,
+        paired_duke: None,
         zap_targets,
         invis_pretrigger_pos,
         cleanup_positions,
@@ -1069,6 +1071,70 @@ fn fireball_directive(fb: &FireballCandidate, _map: &TacticalMap) -> OpenerDirec
             fb.total_value,
         ),
     }
+}
+
+/// Stars' Hydra and Ninj's Throwers cut opposite sides before the main wave.
+/// Keep this proposal separate from ordinary candidates so visible rollouts
+/// compare the two openings without adding a synthetic score bonus.
+pub(super) fn paired_decision(
+    caps: &ArmyCapabilities,
+    map: &TacticalMap,
+    tier: TacticalSkillTier,
+) -> Option<CandidateDecision> {
+    if !caps.has_giant_arrow || !caps.has_rocket_backpack {
+        return None;
+    }
+    let pair = map
+        .giant_arrow_rays
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ray)| {
+            let (angle, _) =
+                choose_main_sector(map, angle_from_center(ray.deploy_pos), false, caps.is_air);
+            map.paired_opening(i, Some(angle), caps.is_air)
+        })
+        .max_by(|a, b| a.cmp_value(b))?;
+    let ray = &map.giant_arrow_rays[pair.ray];
+    let mut opener = giant_arrow_directive(ray);
+    if ray.ad_hits == 0 {
+        opener.target_key = if ray.sweeper_hits > 0 {
+            "sweeper"
+        } else if ray.spell_tower_hits > 0 {
+            "st"
+        } else {
+            "anchor"
+        }
+        .to_owned();
+    }
+    let rationale = format!(
+        "Queen from {}, Duke from {}. The opening projects {} removals before movement and repairs.",
+        compass_label(angle_from_center(ray.deploy_pos)),
+        compass_label(angle_from_center(pair.duke)),
+        pair.removed.len(),
+    );
+    let mut decision = build_decision(
+        ray.total_value,
+        opener,
+        None,
+        false,
+        caps,
+        map,
+        tier,
+        rationale,
+        Vec::new(),
+    );
+    decision.paired_duke = Some(pair.duke);
+    let mut left = angle_from_center(ray.deploy_pos)
+        .to_degrees()
+        .rem_euclid(360.);
+    let mut right = angle_from_center(pair.duke).to_degrees().rem_euclid(360.);
+    if decision.charge_side == "right" {
+        std::mem::swap(&mut left, &mut right);
+    }
+    decision.funnel.left_cut_angle_deg = left;
+    decision.funnel.right_cut_angle_deg = right;
+    decision.funnel.rationale = decision.entry_rationale.clone();
+    Some(decision)
 }
 
 fn giant_arrow_directive(ray: &GiantArrowRay) -> OpenerDirective {
@@ -1276,7 +1342,7 @@ pub fn select_candidate_decisions(
         for rc in rcs.into_iter().take(4) {
             let dir = rc_corridor_directive(rc, map, caps.rc_has_spirit_fox);
             let rationale = format!(
-                "RC Invis-Charge carves {} corridor (value {:.1}, L-funnel {:.1}) before Recall into main smash",
+                "RC Invis-Charge carves {} corridor (value {:.1}, L-funnel {:.1}) before the main push",
                 compass_label(angle_from_center(rc.entry_pos)),
                 rc.weighted_value_killed,
                 rc.l_shape_funnel_score,

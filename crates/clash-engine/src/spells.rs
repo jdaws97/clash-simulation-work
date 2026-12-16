@@ -733,6 +733,9 @@ pub fn add_defensive_poison(
 // spells.py:991-1039: log precedes candidate selection, even for empty pools.
 pub fn tower_cast(battle: &mut Battle, owner: BuildingId, mode: &str, near: Option<&[UnitRef]>) {
     let t = battle.t;
+    if let Some(tel) = &mut battle.telemetry {
+        tel.data.defense.tower_casts += 1;
+    }
     battle.log_event(vec![
         round_decimal(t, 1).into(),
         "spell_tower".into(),
@@ -979,8 +982,11 @@ pub fn cast_effect(
     } else {
         (x, y)
     };
+    // spells.csv: Totem has DeployTimeMS=800 (0.8s); Revive is instant.
     let t = if name == "Revive Spell" {
         battle.t
+    } else if name == "Totem Spell" {
+        battle.t + 0.8
     } else {
         battle.t + battle.params.spell_landing_delay
     };
@@ -1322,7 +1328,8 @@ fn heal(battle: &mut Battle, f: &mut Field) -> bool {
     for _ in pulses(f, battle.t) {
         for unit in battle.attackers_near(f.x, f.y, f.radius) {
             let u = battle.unit_mut(unit);
-            if u.alive && !matches!(u.kind, Tag::Siege | Tag::SiegeIdle) {
+            if u.alive && !matches!(u.kind, Tag::Siege | Tag::SiegeIdle) && u.name_id != Name::Totem
+            {
                 u.heal(f.value * if u.is_hero { 0.55 } else { 1.0 });
             }
         }
@@ -1623,16 +1630,6 @@ pub fn quake_hit(battle: &mut Battle, field: &mut Field) {
     }
 }
 
-// spells.py:782-786: equipment and spells share the same hit counter. Store
-// the increment after the hit, whose callbacks may inspect the previous value.
-pub fn quake_unit(battle: &mut Battle, unit: UnitRef, percentage: f64) {
-    let u = battle.unit(unit);
-    let n = u.extra.eq_n;
-    let damage = u.max_hp * percentage / (2 * n + 1) as f64;
-    battle.hit_unit(unit, damage, None, "normal", None);
-    battle.unit_mut(unit).extra.eq_n = n + 1;
-}
-
 // spells.py:850-870: x-major free tile order, int truncation at bounds.
 fn spawn_spots(battle: &Battle, x: f64, y: f64, radius: f64, flying: bool) -> Vec<(f64, f64)> {
     let mut spots = Vec::new();
@@ -1751,6 +1748,14 @@ fn clone_field(battle: &mut Battle, f: &mut Field) -> bool {
                     .retain(|(source, _)| *source != StatusSource::Static("innate"));
             }
             battle.clones.push(child);
+            if let Some(tel) = &mut battle.telemetry {
+                let copies = &mut tel.data.clone_copies;
+                if let Some((_, n)) = copies.iter_mut().find(|(key, _)| key == &name) {
+                    *n += 1.0;
+                } else {
+                    copies.push((name.clone(), 1.0));
+                }
+            }
         }
     }
     f.value = capacity;
@@ -2146,7 +2151,12 @@ fn totem(battle: &mut Battle, f: &Field) -> bool {
         extra: UnitExtra::default(),
         damage_dealt: 0.0,
         in_pool: true,
-        cache: UnitCache::default(),
+        cache: UnitCache {
+            hp_loss_per_tick: 167.0,
+            hp_loss_interval: 0.5,
+            populated: true,
+            ..UnitCache::default()
+        },
     };
 
     let reference = unit.reference();
@@ -2158,13 +2168,17 @@ fn totem(battle: &mut Battle, f: &Field) -> bool {
     let until = battle.t + 0.2;
     for index in 0..battle.buildings.len() {
         let b = &mut battle.buildings[index];
-        if b.alive && b.weapon.is_some() && b.edge_distance(f.x, f.y) <= f.radius {
+        if b.alive
+            && b.weapon.is_some()
+            && !(b.key == "tesla" && !b.revealed)
+            && b.edge_distance(x, y) <= f.radius
+        {
             b.stun_until = b.stun_until.max(until);
             let id = b.id;
             retarget(battle, EntityRef::Building(id));
         }
     }
-    for reference in battle.defenders_near(f.x, f.y, f.radius) {
+    for reference in battle.defenders_near(x, y, f.radius) {
         let u = battle.unit_mut(reference);
         u.stun_until = u.stun_until.max(until);
         retarget(battle, EntityRef::Unit(reference));
@@ -2242,5 +2256,31 @@ mod phoenix_tests {
         crate::heroes::tick(&mut battle, hero);
         assert!(battle.unit(hero).alive);
         assert_eq!(battle.unit(hero).kit.as_ref().unwrap().doomed_at, None);
+    }
+}
+
+#[cfg(test)]
+mod air_tests {
+    use super::*;
+
+    #[test]
+    fn clone_spends_one_budget_across_pulses_and_reports_direct_copies() {
+        let mut b = crate::test_support::battle();
+        b.telemetry = Some(crate::telemetry::TelemetryRecorder::new(&b));
+        b.spawn("Balloon", Team::Atk, 10., 10., Default::default());
+        b.rebuild_buckets();
+        let mut f = Field::new("clone", 10., 10., 3.5, 18.);
+        f.value = 48.;
+        f.identity = 1;
+        clone_field(&mut b, &mut f);
+        assert_eq!(f.value, 3.);
+        b.t = 0.4;
+        b.rebuild_buckets();
+        clone_field(&mut b, &mut f);
+        assert_eq!(b.clones.len(), 9);
+        assert_eq!(
+            b.telemetry.unwrap().data.clone_copies,
+            vec![("Balloon".to_owned(), 9.)]
+        );
     }
 }

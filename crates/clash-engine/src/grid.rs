@@ -1,4 +1,5 @@
 use std::collections::hash_map::Entry;
+use std::sync::{Arc, OnceLock};
 
 use crate::fast_hash::FastMap as HashMap;
 use crate::field_profile::{self, GoalKey, Row, Span};
@@ -293,7 +294,7 @@ pub struct Grid {
     profile_initial_version: Option<u64>,
     cache: Vec<CachedField>,
     cache_indices: HashMap<CacheKey, usize>,
-    neighbors: Vec<[u32; 8]>,
+    neighbors: Arc<[[u32; 8]]>,
     cell_flags: Vec<u8>,
     move_masks: Vec<u8>,
     topology_version: Option<u64>,
@@ -315,6 +316,22 @@ pub struct Grid {
     pool_spans: Vec<GoalSpan>,
     pool_goal_mask: Vec<bool>,
     building_costs: Vec<f32>,
+    // Dedicated O(1)-reset scratch storage for bounded target-selection Dijkstra
+    // so transient source queries neither memset 40 KB nor evict building_goal fields.
+    scratch_dist: Vec<f32>,
+    scratch_gen: Vec<u32>,
+    scratch_epoch: u32,
+    scratch_key: Option<(usize, usize, u64, u64)>,
+    scratch_frontier: Frontier,
+}
+
+fn shared_neighbors(n: usize) -> Arc<[[u32; 8]]> {
+    if n == 100 {
+        static STANDARD_100: OnceLock<Arc<[[u32; 8]]>> = OnceLock::new();
+        Arc::clone(STANDARD_100.get_or_init(|| Arc::from(neighbor_indices(100))))
+    } else {
+        Arc::from(neighbor_indices(n))
+    }
 }
 
 impl Grid {
@@ -331,7 +348,7 @@ impl Grid {
             profile_initial_version: None,
             cache: Vec::new(),
             cache_indices: HashMap::default(),
-            neighbors: neighbor_indices(n),
+            neighbors: shared_neighbors(n),
             cell_flags: vec![0; n * n],
             move_masks: vec![0; n * n],
             topology_version: None,
@@ -352,6 +369,11 @@ impl Grid {
             pool_spans: Vec::new(),
             pool_goal_mask: Vec::new(),
             building_costs: Vec::new(),
+            scratch_dist: Vec::new(),
+            scratch_gen: Vec::new(),
+            scratch_epoch: 0,
+            scratch_key: None,
+            scratch_frontier: Frontier::new(),
         }
     }
 
@@ -897,17 +919,44 @@ impl Grid {
         }
         let _profile = self.profile_span("source");
         self.prepare_building_goals(geometry, reach);
-        let field = self.source_field(x, y, wall_extra);
-        let storage = self.cache[field.0].storage.expect("source field storage");
-        let entry = &mut self.field_storage[storage];
+        self.refresh_topology();
+        let (i, j) = self.cell(x, y);
+        let key = (i, j, float_key(wall_extra), self.version);
+        let total = self.n * self.n;
+        if self.scratch_dist.len() != total {
+            self.scratch_dist.resize(total, INF);
+            self.scratch_gen.resize(total, 0);
+            self.scratch_epoch = 0;
+            self.scratch_key = None;
+        }
+        if self.scratch_key != Some(key) {
+            self.scratch_epoch = self.scratch_epoch.wrapping_add(1);
+            if self.scratch_epoch == 0 {
+                self.scratch_gen.fill(0);
+                self.scratch_epoch = 1;
+            }
+            let epoch = self.scratch_epoch;
+            self.scratch_frontier.clear();
+            let start = self.index(i, j);
+            if !self.blocked[start] {
+                self.scratch_gen[start] = epoch;
+                self.scratch_dist[start] = 0.0;
+                self.scratch_frontier.push(0.0_f32.to_bits(), start as u32);
+            }
+            self.scratch_key = Some(key);
+        }
+        let epoch = self.scratch_epoch;
         let noise_margin = noise as f32 + 1e-3_f32;
         let mut best_bound = INF;
         for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
             let mut best = INF;
             for span in &self.building_goals[goal_idx] {
-                for &distance in &entry.distances[span.start..span.end] {
-                    if distance < best {
-                        best = distance;
+                for cell in span.start..span.end {
+                    if self.scratch_gen[cell] == epoch {
+                        let d = self.scratch_dist[cell];
+                        if d < best {
+                            best = d;
+                        }
                     }
                 }
             }
@@ -920,29 +969,63 @@ impl Grid {
                 }
             }
         }
+        let diagonal = 2.0_f64.sqrt() / RES as f64;
         let mut pops = 0_u64;
-        while let Some(key) = entry.frontier.min_key() {
-            if f32::from_bits(key) > best_bound {
+        while let Some(min_k) = self.scratch_frontier.min_key() {
+            if f32::from_bits(min_k) > best_bound {
                 break;
             }
+            let Some((pop_k, index_u32)) = self.scratch_frontier.pop() else {
+                break;
+            };
             if self.profile_enabled {
                 pops += 1;
             }
-            if let Some((distance, cell)) =
-                entry.expand(&self.cell_flags, &self.move_masks, &self.neighbors)
-            {
-                if self.pool_goal_mask[cell] {
-                    for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
-                        if distance < self.building_costs[idx]
-                            && cell_in_spans(&self.building_goals[goal_idx], cell)
-                        {
-                            self.building_costs[idx] = distance;
-                            let pen =
-                                ((idx + 1).saturating_sub(primary) as f64 * extra_penalty) as f32;
-                            let bound = distance + pen + noise_margin;
-                            if bound < best_bound {
-                                best_bound = bound;
-                            }
+            let index = index_u32 as usize;
+            let distance = f32::from_bits(pop_k);
+            if self.scratch_gen[index] == epoch && distance > self.scratch_dist[index] {
+                continue;
+            }
+            let neighbors = &self.neighbors[index];
+            let mut moves = self.move_masks[index];
+            while moves != 0 {
+                let q = moves.trailing_zeros() as usize;
+                moves &= moves - 1;
+                let next = neighbors[q] as usize;
+                let base = if q < 4 { 0.5 } else { diagonal };
+                let cost = base
+                    + wall_step_cost(
+                        index,
+                        next,
+                        q,
+                        next,
+                        &self.cell_flags,
+                        neighbors,
+                        wall_extra,
+                    );
+                let candidate: f64 = f64::from(distance) + cost;
+                let cur = if self.scratch_gen[next] == epoch {
+                    self.scratch_dist[next]
+                } else {
+                    INF
+                };
+                if candidate < f64::from(cur) {
+                    let rounded = candidate as f32;
+                    self.scratch_gen[next] = epoch;
+                    self.scratch_dist[next] = rounded;
+                    self.scratch_frontier.push(rounded.to_bits(), next as u32);
+                }
+            }
+            if self.pool_goal_mask[index] {
+                for (idx, &goal_idx) in self.pool_goals.iter().enumerate() {
+                    if distance < self.building_costs[idx]
+                        && cell_in_spans(&self.building_goals[goal_idx], index)
+                    {
+                        self.building_costs[idx] = distance;
+                        let pen = ((idx + 1).saturating_sub(primary) as f64 * extra_penalty) as f32;
+                        let bound = distance + pen + noise_margin;
+                        if bound < best_bound {
+                            best_bound = bound;
                         }
                     }
                 }

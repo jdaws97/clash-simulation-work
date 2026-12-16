@@ -208,6 +208,7 @@ pub fn compile_candidate(
     let mut deployed_heroes: Vec<String> = Vec::new();
     let mut opener_anchor_id: Option<String> = None;
     let mut pending_rc_redeploy = false;
+    let mut rc_release = None;
     let mut pending_fb_redeploy = false;
     let mut duke_backpack_emitted = false;
     let tempo = skill_tier.tempo_scale();
@@ -414,7 +415,7 @@ pub fn compile_candidate(
                     3.6 + 0.10 * react
                 };
                 let per_invis_span = if caps.rc_has_spirit_fox { 5.6 } else { 4.3 };
-                let charge_dur = ((caps.invis_count.min(6) as f64) * per_invis_span + 4.0) * tempo;
+                let charge_dur = ((caps.invis_count as f64) * per_invis_span + 4.0) * tempo;
                 if caps.invis_count > 0 {
                     let mut inv = step_obj(
                         "opener_rc_invis",
@@ -424,7 +425,9 @@ pub fn compile_candidate(
                         "charge",
                         trigger_any(vec![
                             trigger_kv("heavy_fire", string("Royal Champion")),
-                            trigger_after("opener_rc", 2.8 + react),
+                            // Start checking before the initial Fox cloak ends.
+                            // The executor waits until coverage is about to lapse.
+                            trigger_after("opener_rc", 1.0 + react),
                         ]),
                     );
                     put(&mut inv, "every", Json::Num(cadence));
@@ -475,19 +478,67 @@ pub fn compile_candidate(
                     opener_anchor_id = Some("opener_rc_recall".to_owned());
                 } else {
                     opener_anchor_id = Some("opener_rc".to_owned());
+                    // With no Recall, deploying the RC starts the charge, it
+                    // does not finish it. Keep flank work independent.
+                    rc_release = Some(trigger_any(vec![
+                        trigger_spells_left("Invisibility Spell", 0),
+                        trigger_kv("dead", string("Royal Champion")),
+                        trigger_hp_below("Royal Champion", 0.24),
+                        trigger_after("opener_rc", charge_dur),
+                    ]));
                 }
                 phases.push(TacticalPhaseSpec {
-                    window: format!("0:00–0:{:02}", charge_dur.round().min(48.0) as u32),
+                    window: format!("0:00-{}:{:02}", charge_dur.round() as u32 / 60, charge_dur.round() as u32 % 60),
                     title: "RC Invis-Charge Cut".to_owned(),
                     action: decision.opener.summary.clone(),
-                    trigger: format!(
-                        "Invis every {cadence:.1}s offset behind RC; Recall after Invis spend (or critical HP) and redeploy behind main push tanks"
-                    ),
+                    trigger: if pending_rc_redeploy {
+                        format!("Invis every {cadence:.1}s behind RC. Recall and redeploy behind tanks.")
+                    } else {
+                        format!("Invis every {cadence:.1}s behind RC. Release the main group on exhaustion, danger or timeout.")
+                    },
                 });
             }
         }
         OpenerKind::GiantArrowQueen => {
             if caps.has_hero("Archer Queen") {
+                // Blueprint Hydra and Ninj's Throwers start with the Duke.
+                // Keep the ordinary Queen-first plan as a separate option.
+                let queen_when = if let Some(point) = decision.paired_duke {
+                    let mut duke = step_obj(
+                        "funnel_hero",
+                        "deploy",
+                        "Dragon Duke",
+                        &deploy_point_anchor(point),
+                        "funnel",
+                        trigger_t(0.0),
+                    );
+                    put(&mut duke, "count", Json::Num(1.0));
+                    steps.push(duke);
+                    deployed_heroes.push("Dragon Duke".to_owned());
+                    let mut dash = step_obj(
+                        "funnel_duke_backpack",
+                        "ability",
+                        "Dragon Duke",
+                        "unit:Dragon Duke",
+                        "funnel",
+                        trigger_after("funnel_hero", 1.5 + react),
+                    );
+                    put(&mut dash, "equipment", array([string("Rocket Backpack")]));
+                    steps.push(dash);
+                    duke_backpack_emitted = true;
+                    phases.push(TacticalPhaseSpec {
+                        window: "0:00-0:10".to_owned(),
+                        title: "Dragon Duke flank".to_owned(),
+                        action: decision.funnel.rationale.clone(),
+                        trigger:
+                            "Open with Rocket Backpack before the Queen closes the other flank."
+                                .to_owned(),
+                    });
+                    // Anchor to deployment so a missed ability never blocks the army.
+                    trigger_after("funnel_hero", 1.5 + react + react)
+                } else {
+                    trigger_t(0.0)
+                };
                 let qa_anchor = deploy_point_anchor(decision.opener.deploy_pos);
                 let mut aq = step_obj(
                     "opener_queen",
@@ -495,7 +546,7 @@ pub fn compile_candidate(
                     "Archer Queen",
                     &qa_anchor,
                     "charge",
-                    trigger_t(0.0),
+                    queen_when,
                 );
                 put(&mut aq, "count", Json::Num(1.0));
                 steps.push(aq);
@@ -968,7 +1019,11 @@ pub fn compile_candidate(
         Some(id) => trigger_after(id, 0.4),
         None => funnel_when.clone(),
     };
-    for candidate_hero in funnel_hero_order {
+    // A paired opening already placed both heroes. Its push waits for the Arrow.
+    for candidate_hero in funnel_hero_order
+        .into_iter()
+        .filter(|_| decision.paired_duke.is_none())
+    {
         if caps.has_hero(candidate_hero) && !deployed_heroes.iter().any(|h| h == candidate_hero) {
             let fh_anchor = if candidate_hero == "Archer Queen" && prioritize_aq_arrow {
                 decision
@@ -1165,6 +1220,10 @@ pub fn compile_candidate(
         Some(a) => trigger_after(a, main_delay),
         None => trigger_t(6.0 * tempo),
     };
+    let main_when = match rc_release {
+        Some(ready) => trigger_all(vec![main_when, ready]),
+        None => main_when,
+    };
     let mut main_start_id: Option<String> = None;
     let mut blimp_step_id: Option<String> = None;
 
@@ -1193,7 +1252,7 @@ pub fn compile_candidate(
                             let flight_dist = (decision.opener.target_pos.0
                                 - decision.opener.deploy_pos.0)
                                 .hypot(decision.opener.target_pos.1 - decision.opener.deploy_pos.1);
-                            let flight_s = (flight_dist / 3.0).clamp(3.0, 14.0);
+                            let flight_s = (flight_dist / 2.25).clamp(3.0, 16.0);
                             triggers.push(trigger_after("main_siege", flight_s));
                         }
                         let mut rel = step_obj(
@@ -2350,8 +2409,10 @@ pub fn compile_candidate(
                 trigger_after(&main_ref, 9.5 * tempo),
             ]),
         );
-        let totem_cadence = if caps.totem_count >= 5 {
-            7.5 * tempo
+        let totem_cadence = if caps.totem_count >= 8 {
+            5.0 * tempo
+        } else if caps.totem_count >= 5 {
+            7.0 * tempo
         } else {
             9.5 * tempo
         };
@@ -2496,10 +2557,10 @@ pub fn compile_candidate(
     if caps.ice_block_count > 0 {
         let (ib_hero, ib_at) = if caps.has_hero("Dragon Duke") {
             (Some("Dragon Duke"), "unit:Dragon Duke")
-        } else if caps.has_hero("Grand Warden") {
-            (Some("Grand Warden"), "unit:Grand Warden")
         } else if caps.has_hero("Barbarian King") {
             (Some("Barbarian King"), "unit:Barbarian King")
+        } else if caps.has_hero("Royal Champion") {
+            (Some("Royal Champion"), "unit:Royal Champion")
         } else {
             (None, "group:main")
         };

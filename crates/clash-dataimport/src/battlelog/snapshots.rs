@@ -498,7 +498,7 @@ pub fn add_snapshot(
 
 fn defender_trophies(stars: f64, pct: f64) -> f64 {
     if stars == 0.0 {
-        40.0
+        40.0 - (pct / 10.0).floor().min(4.0)
     } else if stars >= 3.0 {
         0.0
     } else if stars == 2.0 {

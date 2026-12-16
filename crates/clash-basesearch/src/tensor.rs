@@ -3,7 +3,7 @@
 //! Fixes EVERY encoding bug of the old `freeform/tensor.rs`:
 //! - Exact trap keys (`"giga"`, `"tornado"`, `"seeking"`, `"airbomb"`, `"giant"`,
 //!   `"spring"`, `"bomb"`, `"skeleton"`) — ZERO missing/zeroed trap channels!
-//! - Clean separation between **Visible-Only Channels (`0..32`)** (for the 24h-scout Neural
+//! - Clean separation between **Visible-Only Channels (`0..32` and 33)** (for the 24h-scout Neural
 //!   Attacker — strictly ZERO hidden traps, ZERO Teslas, ZERO CC contents!) and
 //!   **Hidden-Defense Channels (`32..44`)** (for the Full-State Multi-Army Defense Critic!).
 //! - Directional Firespitter & Air Sweeper cone fields rendered directly onto the 44x44 grid
@@ -17,7 +17,7 @@ use crate::audit::{audit_layout, ProHygieneReport};
 use crate::genome::VILLAGE;
 
 pub const SIDE: usize = VILLAGE as usize; // 44
-pub const VISIBLE_CHANNELS: usize = 32;
+pub const VISIBLE_CHANNELS: usize = 33;
 pub const FULL_CHANNELS: usize = 44;
 pub const SCALAR_DIM: usize = 36;
 
@@ -103,7 +103,7 @@ fn paint_rect(buf: &mut [f32], ch: usize, x0: i32, y0: i32, sz: i32, val: f32) {
 /// - `30`: Ground DPS field (normalized by 2000 DPS)
 /// - `31`: Air DPS field (normalized by 2000 DPS)
 ///
-/// **HIDDEN DEFENSE CHANNELS (`32..44`)** — ONLY for full-state Defense Critic:
+/// **Additional planes (`32..44`)**. The scout also sees plane 33.
 /// - `32`: Hidden Tesla (`tesla`, 2x2)
 /// - `33`: Giga Bomb (`giga`, 2x2)
 /// - `34`: Tornado Trap (`tornado`, 1x1)
@@ -184,6 +184,8 @@ pub fn encode_layout_tensors(
         };
         let val = if b.key == "mgt" && matches!(b.mode, Some(Mode::Short)) {
             0.7
+        } else if b.key == "st" && matches!(b.mode, Some(Mode::Eq)) {
+            0.5
         } else {
             1.0
         };
@@ -264,14 +266,16 @@ pub fn encode_layout_tensors(
         }
     }
 
-    // 27: Deployable exterior mask & 28: Closed compartment interior mask
+    // 27: Deployable exterior mask (50x50 world-space grid via `is_exterior_deployable`)
+    // & 28: Closed compartment interior mask (excluding walls which use sentinel `usize::MAX`)
     for y in 0..VILLAGE {
         for x in 0..VILLAGE {
             let idx = (y * VILLAGE + x) as usize;
-            if tmap.topology.exterior_deployable[idx] {
+            if tmap.topology.is_exterior_deployable(x, y) {
                 set_ch(&mut tensor, 27, x, y, 1.0);
             }
-            if tmap.topology.tile_compartment[idx] > 0 {
+            let cid = tmap.topology.tile_compartment[idx];
+            if cid > 0 && cid != usize::MAX {
                 set_ch(&mut tensor, 28, x, y, 1.0);
             }
         }
@@ -352,28 +356,37 @@ pub fn encode_layout_tensors(
     let mut invis_st = 0.0_f32;
     let mut rage_st = 0.0_f32;
     let mut poison_st = 0.0_f32;
+    let mut eq_st = 0.0_f32;
     let mut single_inf = 0.0_f32;
     let mut air_xbow = 0.0_f32;
-    let mut has_crafting = 0.0_f32;
+    let mut crafting_mode = 0.0_f32;
     for b in &layout.buildings {
         match b.key.as_str() {
             "st" => match b.mode {
                 Some(Mode::Invis) => invis_st += 0.5,
                 Some(Mode::Rage) => rage_st += 0.5,
+                Some(Mode::Eq) => eq_st += 0.5,
                 _ => poison_st += 0.5,
             },
             "inferno" if matches!(b.mode, Some(Mode::Single)) => single_inf += 1.0 / 3.0,
             "xbow" if matches!(b.mode, Some(Mode::Both)) => air_xbow += 0.25,
-            "crafting" => has_crafting = 1.0,
+            "crafting" => {
+                crafting_mode = match b.mode {
+                    Some(Mode::Cake) => 1.0,
+                    Some(Mode::Candle) => 0.5,
+                    Some(Mode::Hunter) => 0.25,
+                    _ => 0.75,
+                };
+            }
             _ => {}
         }
     }
     scalars[25] = invis_st;
     scalars[26] = rage_st;
-    scalars[27] = poison_st;
+    scalars[27] = poison_st - 0.5 * eq_st;
     scalars[28] = single_inf;
     scalars[29] = air_xbow;
-    scalars[30] = has_crafting;
+    scalars[30] = crafting_mode;
     // CC composition indicators
     let mut cc_ig = 0.0_f32;
     let mut cc_furnace = 0.0_f32;
@@ -382,19 +395,26 @@ pub fn encode_layout_tensors(
     for c in &layout.setup.cc_troops {
         match c.name.as_str() {
             "Ice Golem" => cc_ig += c.count as f32 / 3.0,
-            "Furnace" => cc_furnace += c.count as f32 / 2.0,
+            "Furnace" | "Witch" => cc_furnace += c.count as f32 / 2.0,
             "Headhunter" => cc_hh += c.count as f32 / 3.0,
-            "Super Minion" | "Rocket Balloon" | "Lava Hound" | "Balloon" => {
+            "Super Minion" | "Rocket Balloon" | "Lava Hound" | "Balloon" | "Super Dragon"
+            | "Inferno Dragon" => {
                 cc_air += c.count as f32 / 4.0;
             }
             _ => {}
         }
     }
+    let air_heroes = layout
+        .setup
+        .heroes
+        .iter()
+        .filter(|h| h.hero != "Barbarian King")
+        .count() as f32;
     scalars[31] = cc_ig.min(1.5);
     scalars[32] = cc_furnace.min(1.5);
     scalars[33] = cc_hh.min(1.5);
     scalars[34] = cc_air.min(1.5);
-    scalars[35] = if audit.passed { 1.0 } else { 0.0 };
+    scalars[35] = (air_heroes / 4.0).clamp(0.0, 1.0);
 
     (tensor, scalars)
 }

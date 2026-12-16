@@ -10,7 +10,7 @@ use clash_layout::model::{AdmissionPolicy, HolePolicy, Layout};
 use clash_layout::rules::{self, BaseRules};
 
 pub fn command(args: &[PathBuf], catalog: Arc<Catalog>, catalog_path: &Path) -> Result<(), String> {
-    let usage = "layout import-rules <repo-root> <output.json> | layout check <rules.json> <layout.json> [--partial] [--all-walls] [--no-holes] | layout roundtrip <input.json> <output.json> | layout proof <repo-root> <report.json>";
+    let usage = "layout import-rules <repo-root> <output.json> | layout check <rules.json> <layout.json> [--partial] [--all-walls] [--no-holes] | layout roundtrip <input.json> <output.json>";
     let command = args.first().and_then(|s| s.to_str()).ok_or(usage)?;
     let catalog_bytes = std::fs::read(catalog_path).map_err(|e| e.to_string())?;
     match command {

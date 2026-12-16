@@ -296,6 +296,70 @@ fn homing_airbomb_chases_fast_moving_air_troop() {
 }
 
 #[test]
+fn airbomb_does_not_lock_onto_ground_totem() {
+    let mut battle = build_battle(
+        r#"{"buildings":[{"key":"gs","x":35,"y":35}],"walls":[],"traps":[{"key":"airbomb","x":15,"y":15}],"heroes":[],"cc_troops":[],"levels":{"gs":1,"airbomb":12}}"#,
+        17,
+        "",
+    );
+    let (tx, ty) = (battle.traps[0].x, battle.traps[0].y);
+    // Drop a Totem right on top of the Air Bomb (distance ~0) and a Dragon 2.5 tiles away.
+    let mut totem_field = clash_engine::state::Field::new("totem", tx, ty, 5.0, battle.t + 0.1);
+    totem_field.value = 12_000.0;
+    totem_field.started = battle.t;
+    clash_engine::spells::apply(&mut battle, &mut totem_field);
+    let dragon = battle.spawn("Dragon", Team::Atk, tx + 2.5, ty, SpawnOptions::default());
+    battle.rebuild_buckets();
+
+    battle.traps[0].extra.trigger_unit = Some(dragon);
+    traps::fire(&mut battle, TrapId(0));
+    assert_eq!(battle.pending.len(), 1);
+    assert_eq!(
+        battle.pending[0].target,
+        Some(EntityRef::Unit(dragon)),
+        "Air Bomb must lock onto the flying Dragon, never onto a closer ground Totem"
+    );
+}
+
+#[test]
+fn meteor_staff_uses_csv_two_second_fixed_travel_time() {
+    let mut battle = build_battle(
+        r#"{"buildings":[{"key":"ad","x":20,"y":20}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"ad":15}}"#,
+        17,
+        "",
+    );
+    let mp = battle.spawn(
+        "Minion Prince",
+        Team::Atk,
+        10.0,
+        20.0,
+        SpawnOptions {
+            level: Some(Level::Int(90)),
+            kind: Tag::Hero,
+            ..Default::default()
+        },
+    );
+    heroes::equip(&mut battle, mp);
+    assert!(battle
+        .unit(mp)
+        .kit
+        .as_ref()
+        .is_some_and(|k| k.has("Meteor Staff")));
+    battle.t = battle.unit(mp).kit.as_ref().unwrap().next_meteor;
+    heroes::tick(&mut battle, mp);
+    assert_eq!(
+        battle.pending.len(),
+        1,
+        "Meteor Staff should launch one meteor"
+    );
+    let flight = battle.pending[0].at - battle.t;
+    assert!(
+        (flight - 2.0).abs() < 1e-6,
+        "Meteor Staff FixedTravelTime must match projectiles.csv (2.0s), got {flight}"
+    );
+}
+
+#[test]
 fn hook_tower_pulls_heroes_stuns_siege_and_all_crafting_modes_work() {
     // Verify Hero Bell builds cleanly without crafting_phase == 4 assert!
     let bell_battle = build_battle(
@@ -905,7 +969,7 @@ fn reactive_rc_invis_micro_tracks_spirit_fox_offsets_behind_target_and_auto_reca
         battle.unit(rc).y
     );
     assert!(
-        rc_dist <= invis_r - 0.2,
+        rc_dist <= invis_r - 2.0,
         "RC must stay safely inside Invis circle (dist={rc_dist}, r={invis_r})"
     );
     assert!(
@@ -1146,7 +1210,7 @@ fn reactive_predictive_warden_eternal_tome_triggers_for_giga_th_burst_and_blimp(
         Some("giga_bomb_fuse")
     );
 
-    // 2. Imminent Town Hall destruction / death bomb over cluster
+    // 2. A TH17 at low health cannot set off the separate Giga Bomb.
     b_giga.traps[0].armed = false;
     let th_id = b_giga.th.unwrap();
     let th_pos = (b_giga.building(th_id).x, b_giga.building(th_id).y);
@@ -1162,8 +1226,42 @@ fn reactive_predictive_warden_eternal_tome_triggers_for_giga_th_burst_and_blimp(
     b_giga.unit_mut(gw).y = th_pos.1;
     b_giga.buckets_dirty = true;
     b_giga.refresh_buckets();
-    assert_eq!(
+    assert_ne!(
         plans::predictive_warden_tome_reason(&b_giga, gw),
+        Some("imminent_th_bomb")
+    );
+    let mut th16 = build_battle(
+        r#"{"buildings":[{"key":"th","x":20,"y":20}],"walls":[],"traps":[],"heroes":[],"cc_troops":[]}"#,
+        16,
+        "",
+    );
+    let id = th16.th.unwrap();
+    th16.building_mut(id).hp = 500.;
+    let gw16 = th16.spawn(
+        "Grand Warden",
+        Team::Atk,
+        th_pos.0 - 4.,
+        th_pos.1,
+        SpawnOptions {
+            level: Some(Level::Int(70)),
+            kind: Tag::Hero,
+            ..Default::default()
+        },
+    );
+    heroes::equip(&mut th16, gw16);
+    for _ in 0..3 {
+        let unit = th16.spawn(
+            "Root Rider",
+            Team::Atk,
+            th_pos.0 - 2.,
+            th_pos.1,
+            Default::default(),
+        );
+        th16.unit_mut(unit).target = Some(EntityRef::Building(id));
+    }
+    th16.rebuild_buckets();
+    assert_eq!(
+        plans::predictive_warden_tome_reason(&th16, gw16),
         Some("imminent_th_bomb")
     );
 
@@ -2698,7 +2796,7 @@ fn r3_unplanned_spare_quake_waits_for_main_started() {
     .unwrap();
     let plan = minimal_playbook(
         r#"[
-            {"id":"funnel_hero","action":"deploy","what":"Barbarian King","at":"deploy_point:1.5,5.5","group":"funnel","count":1,"when":{"t":0.0}},
+            {"id":"funnel_hero","action":"deploy","what":"Barbarian King","at":"deploy_point:1.5,1.5","group":"funnel","count":1,"when":{"t":0.0}},
             {"id":"main_lead","action":"deploy","what":"Root Rider","at":"deploy_point:1.5,21.5","group":"main","count":2,"primary":true,"when":{"t":10.0}}
         ]"#,
         r#"{"Root Rider":2}"#,
@@ -2867,7 +2965,7 @@ fn defending_grand_warden_statue_physics_stationary_defense_target_beam_and_life
     assert!(gw_unit.hits_air && gw_unit.hits_ground);
     assert!((gw_unit.range - 7.0).abs() < 1e-6);
 
-    // 2. Passive Life Aura boosts nearby defending hero & CC troop HP
+    // 2. Post-TH16 Hero Equipment: defending GW statue has NO passive Life Aura
     let cc_troop = battle.spawn(
         "Dragon",
         Team::Def,
@@ -2879,13 +2977,15 @@ fn defending_grand_warden_statue_physics_stationary_defense_target_beam_and_life
         },
     );
     battle.rebuild_buckets();
-    assert!(
-        battle.unit(aq).max_hp > battle.unit(aq).base_max_hp,
-        "defending GW Life Aura must boost nearby defending hero max HP"
+    assert_eq!(
+        battle.unit(aq).max_hp,
+        battle.unit(aq).base_max_hp,
+        "post-TH16 defending GW statue must not grant offensive Life Gem aura to defending heroes"
     );
-    assert!(
-        battle.unit(cc_troop).max_hp > battle.unit(cc_troop).base_max_hp,
-        "defending GW Life Aura must boost nearby defending CC troop max HP"
+    assert_eq!(
+        battle.unit(cc_troop).max_hp,
+        battle.unit(cc_troop).base_max_hp,
+        "post-TH16 defending GW statue must not grant offensive Life Gem aura to CC troops"
     );
 
     // 3. Never moves even under defensive Rage or with troops outside/inside 7t range;
@@ -3313,4 +3413,221 @@ fn battle_telemetry_populates_all_channels_and_metrics_on_real_th17_th18_battles
     assert!(merged.blimp_killed_before_drop);
     assert!(merged.blimp_flight_heat.iter().sum::<f64>() > 0.0);
     assert!(merged.rc_charge_heat.iter().sum::<f64>() > 0.0);
+}
+
+#[test]
+fn scattershot_and_wizard_tower_splash_air_troops_through_totem() {
+    // Scattershot & Wizard Tower locked onto a Totem (flying=false, TargetableByGroundAndAir=TRUE)
+    // must still splash nearby flying Dragons via HitSpellInheritAffectType semantics.
+    let layout = json::parse(
+        r#"{"buildings":[
+            {"key":"scatter","x":22,"y":22},
+            {"key":"wt","x":18,"y":22}
+        ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"scatter":5,"wt":16}}"#,
+    )
+    .unwrap();
+    let plan = json::parse(
+        r#"{
+            "$type":"Stage",
+            "drops":[
+                [0.0,"Dragon",14.5,23.5,12]
+            ],
+            "ticks":[],
+            "town_hall":17,
+            "strength":1,
+            "loadouts":{},
+            "revives_left":0
+        }"#,
+    )
+    .unwrap();
+    let options = json::parse(r#"{"seed":42,"town_hall":17,"max_time":12.0}"#).unwrap();
+    let mut battle = setup::build(&layout, &plan, &options, catalog()).unwrap();
+    battle.step();
+    spells::cast_effect(
+        &mut battle,
+        "Totem Spell",
+        15.0,
+        23.5,
+        Some(clash_data::stats::Level::Int(4)),
+    );
+    for _ in 0..80 {
+        battle.step();
+    }
+    let dragon = battle
+        .attackers_pool()
+        .find(|u| u.name == "Dragon")
+        .expect("Dragon spawned");
+    let totem = battle
+        .attackers_pool()
+        .find(|u| u.name == "Totem")
+        .expect("Totem spawned");
+    assert!(
+        totem.hp < totem.max_hp,
+        "defenses should target the closer Totem tank"
+    );
+    assert!(
+        dragon.hp < dragon.max_hp - 150.0,
+        "Scattershot/Wizard Tower splash on Totem must damage nearby flying Dragon (hp={:.1}/{:.1})",
+        dragon.hp,
+        dragon.max_hp
+    );
+}
+
+#[test]
+fn air_sweeper_smooth_pushback_pauses_cooldown_and_resets_dragon_windup() {
+    // Air Sweeper must displace Dragons smoothly over multiple ticks (not a 1-tick teleport),
+    // pause cooldown during pushback, and reset Dragon attack windup when pushed out of range.
+    let layout = json::parse(
+        r#"{"buildings":[
+            {"key":"sweeper","x":22,"y":22,"mode":"W"},
+            {"key":"cannon","x":18,"y":22}
+        ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"sweeper":7,"cannon":21}}"#,
+    )
+    .unwrap();
+    let plan = json::parse(
+        r#"{
+            "$type":"Stage",
+            "drops":[
+                [0.0,"Dragon",15.5,23.0,12]
+            ],
+            "ticks":[],
+            "town_hall":17,
+            "strength":1,
+            "loadouts":{},
+            "revives_left":0
+        }"#,
+    )
+    .unwrap();
+    let options = json::parse(r#"{"seed":7,"town_hall":17,"max_time":10.0}"#).unwrap();
+    let mut battle = setup::build(&layout, &plan, &options, catalog()).unwrap();
+
+    let mut max_single_tick_dx = 0.0_f64;
+    let mut saw_push_window = false;
+    let mut prev_x: Option<f64> = None;
+    let mut post_push_cooldown = 0.0_f64;
+
+    for _ in 0..80 {
+        battle.step();
+        if let Some(d) = battle.attackers_pool().find(|u| u.name == "Dragon") {
+            if let Some(px) = prev_x {
+                max_single_tick_dx = max_single_tick_dx.max((d.x - px).abs());
+            }
+            prev_x = Some(d.x);
+            if battle.t < d.extra.pushed_until {
+                saw_push_window = true;
+                post_push_cooldown = post_push_cooldown.max(d.cooldown);
+            }
+        }
+    }
+    assert!(saw_push_window, "Air Sweeper must push the Dragon");
+    assert!(
+        max_single_tick_dx < 1.2,
+        "Air Sweeper push must be smooth per-tick displacement, not a 4-tile teleport (max_dx={max_single_tick_dx:.2})"
+    );
+    assert!(
+        post_push_cooldown >= 0.75 - 1e-6,
+        "Air Sweeper push must reset Dragon attack windup (cooldown={post_push_cooldown:.2})"
+    );
+}
+
+#[test]
+fn defending_hero_stays_locked_in_range_without_retarget_stunlock() {
+    // A defending Archer Queen with two overlapping attacking Dragons in range must stay locked
+    // on her valid target instead of resetting attack windup every 0.5s.
+    let layout = json::parse(
+        r#"{"buildings":[
+            {"key":"banner","x":22,"y":22},
+            {"key":"cannon","x":22,"y":18}
+        ],"walls":[],"traps":[],"heroes":["Archer Queen"],"cc_troops":[],"levels":{"cannon":21}}"#,
+    )
+    .unwrap();
+    let plan = json::parse(
+        r#"{
+            "$type":"Stage",
+            "drops":[
+                [0.0,"Dragon",22.0,21.0,12],
+                [0.0,"Dragon",22.1,21.0,12]
+            ],
+            "ticks":[],
+            "town_hall":17,
+            "strength":1,
+            "loadouts":{},
+            "revives_left":0
+        }"#,
+    )
+    .unwrap();
+    let options = json::parse(r#"{"seed":9,"town_hall":17,"max_time":10.0}"#).unwrap();
+    let mut battle = setup::build(&layout, &plan, &options, catalog()).unwrap();
+    let (_res, tel) = battle.run_with_telemetry();
+    let aq_dmg = tel
+        .def_hero_damage_dealt
+        .iter()
+        .find(|(name, _)| name == "Archer Queen")
+        .map_or(0.0, |(_, d)| *d);
+    assert!(
+        aq_dmg >= 1500.0,
+        "defending Archer Queen must deal sustained DPS to overlapping Dragons without retarget stunlock (aq_dmg={aq_dmg:.1})"
+    );
+}
+
+#[test]
+fn dragon_flame_breath_uses_flight_delay_not_instant_zero_overkill() {
+    // Stacked Dragons attacking a weak building must schedule flame-breath projectiles with
+    // non-zero flight time so all simultaneous attackers commit to the volley instead of
+    // zero-ms same-tick telepathic retargeting onto the next building.
+    let layout = json::parse(
+        r#"{"buildings":[
+            {"key":"bh","x":20,"y":22},
+            {"key":"cannon","x":23,"y":22}
+        ],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"bh":1,"cannon":21}}"#,
+    )
+    .unwrap();
+    let plan = json::parse(
+        r#"{
+            "$type":"Stage",
+            "drops":[
+                [0.0,"Dragon",17.0,22.5,12],
+                [0.0,"Dragon",17.0,22.5,12],
+                [0.0,"Dragon",17.0,22.5,12]
+            ],
+            "ticks":[],
+            "town_hall":17,
+            "strength":1,
+            "loadouts":{},
+            "revives_left":0
+        }"#,
+    )
+    .unwrap();
+    let options = json::parse(r#"{"seed":5,"town_hall":17,"max_time":5.0}"#).unwrap();
+    let mut battle = setup::build(&layout, &plan, &options, catalog()).unwrap();
+    let mut saw_pending_while_hut_alive = false;
+    for _ in 0..30 {
+        battle.step();
+        let hut_alive = battle.buildings[0].alive;
+        let has_dragon_pending = !battle.pending.is_empty();
+        if hut_alive && has_dragon_pending {
+            saw_pending_while_hut_alive = true;
+            break;
+        }
+    }
+    assert!(
+        saw_pending_while_hut_alive,
+        "Dragon flame breath must travel in-flight before applying damage"
+    );
+    // Advance past the first volley landing (~0.45s) and confirm cannon was NOT
+    // telepathically damaged on the very first volley.
+    let cannon_max = battle.buildings[1].max_hp;
+    for _ in 0..5 {
+        battle.step();
+    }
+    assert!(
+        !battle.buildings[0].alive,
+        "first volley should destroy the low-HP builder hut once flame breath lands"
+    );
+    assert!(
+        (battle.buildings[1].hp - cannon_max).abs() < 1e-6,
+        "clumped Dragons should overkill the hut on volley 1 instead of same-tick retargeting cannon (cannon hp={:.1}/{:.1})",
+        battle.buildings[1].hp,
+        cannon_max
+    );
 }

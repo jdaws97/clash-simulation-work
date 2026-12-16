@@ -66,6 +66,4 @@ version = "0.1.0"
 dependencies = [
  "clash-data",
  "clash-engine",
- "clash-layout",
- "clash-plans",
 ]

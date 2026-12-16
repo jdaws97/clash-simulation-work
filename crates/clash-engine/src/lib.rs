@@ -20,7 +20,6 @@ pub mod pets;
 pub mod plans;
 pub mod playbook;
 pub mod pyrandom;
-pub mod reading;
 pub mod replay;
 pub mod runner;
 pub mod setup;

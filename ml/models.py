@@ -7,10 +7,10 @@
        - War/CWL Minimax composite score & worst-case / top-3 / dip metrics
        - 4x 44x44 spatial heatmaps [ground_heat, air_heat, 3star_failure_heat, tome_expiry_heat]
   2. VisibleScoutAttackerNet:
-     Strict Visible-Only (channels 0..32 ONLY — ZERO hidden traps/Teslas/CC!)
+     Strict Visible-Only (planes 0 through 31 and 33 — ZERO hidden traps/Teslas/CC!)
      24-Hour-Scout Neural Attacker Policy. Predicts:
        - Per-army counter-army 3-star probability (counter-army selector)
-       - Per-army optimal entry vector (cos theta, sin theta) + tempo scale
+       - Per-army optimal entry vector (cos theta, sin theta) with fixed tempo
      Trained via advantage-weighted behavioral cloning + D4 exact angle equivariance!
 """
 
@@ -26,7 +26,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 SIDE = 44
-VISIBLE_CHANNELS = 32
+# Keep the full layout format stable. Channel 32 is the Hidden Tesla.
+SCOUT_PLANES = (*range(32), 33)
+VISIBLE_CHANNELS = len(SCOUT_PLANES)
+
+
+def scout_input(layouts: np.ndarray) -> np.ndarray:
+    """Only public planes, including the Giga Bomb, for training and inference."""
+    return np.ascontiguousarray(np.take(layouts, SCOUT_PLANES, axis=1))
+
 FULL_CHANNELS = 44
 SCALAR_DIM = 36
 HEATMAP_CHANNELS = 4
@@ -151,18 +159,26 @@ class Th17DefenseCriticNet(nn.Module):
         self.dec1 = SEResBlock(width + width, width)
         self.heat_head = nn.Conv2d(width, HEATMAP_CHANNELS, 1)
 
-        # Global + 2x2 Spatial Pyramid Fusion for Multi-Army + Summary Heads
-        fused_dim = width * 4 * 2 + width * 4 * 4 + 96
+        # Global + strictly D4-invariant concentric radial ring fusion (inner core vs outer ring of 6x6)
+        fused_dim = width * 4 * 4 + 96
         self.head = nn.Sequential(
-            nn.Linear(fused_dim, 160),
-            nn.LayerNorm(160),
+            nn.Linear(fused_dim, 128),
+            nn.LayerNorm(128),
             nn.SiLU(inplace=True),
             nn.Dropout(dropout),
-            nn.Linear(160, 64),
+            nn.Linear(128, 64),
             nn.SiLU(inplace=True),
         )
         self.summary_head = nn.Linear(64, SUMMARY_DIM)
         self.army_head = nn.Linear(64, num_armies)
+
+        # Precompute strictly D4-symmetric radial masks for 6x6 bottleneck feature map
+        yy, xx = torch.meshgrid(torch.arange(6), torch.arange(6), indexing="ij")
+        rr = torch.hypot(xx.float() - 2.5, yy.float() - 2.5)
+        inner_mask = (rr <= 1.8).float()
+        outer_mask = (rr > 1.8).float()
+        self.register_buffer("inner_w", (inner_mask / inner_mask.sum()).view(1, 1, 6, 6))
+        self.register_buffer("outer_w", (outer_mask / outer_mask.sum()).view(1, 1, 6, 6))
 
         # Small residual init for smooth startup from calibrated scalar skip
         nn.init.zeros_(self.summary_head.bias)
@@ -195,12 +211,15 @@ class Th17DefenseCriticNet(nn.Module):
         d1 = self.dec1(torch.cat([u1, e1], dim=1))
         pred_heat = torch.sigmoid(self.heat_head(d1))      # (B, 4, 44, 44) in [0, 1]
 
-        # Global + 2x2 pyramid scalar heads
+        # Strictly D4-invariant global + concentric radial ring pooled heads
+        inner_pool = (e4 * self.inner_w).sum(dim=(2, 3))
+        outer_pool = (e4 * self.outer_w).sum(dim=(2, 3))
         pooled = torch.cat(
             [
                 e4.mean(dim=(2, 3)),
                 e4.amax(dim=(2, 3)),
-                F.adaptive_avg_pool2d(e4, 2).flatten(1),
+                inner_pool,
+                outer_pool,
                 se,
             ],
             dim=1,
@@ -212,13 +231,13 @@ class Th17DefenseCriticNet(nn.Module):
 
 
 class VisibleScoutAttackerNet(nn.Module):
-    """Strict Visible-Only 24-Hour-Scout Neural Attacker Policy (channels 0..32 ONLY).
+    """Strict Visible-Only 24-Hour-Scout Neural Attacker Policy (planes 0 through 31 and 33).
 
     Zero hidden-trap / Tesla / CC leakage by architecture!
     Predicts for every army k in 0..num_armies:
       - Expected 3-star logits (counter-army selector)
       - Optimal entry angle vector `(cos_theta, sin_theta)`
-      - Optimal tempo multiplier (`0.80..1.25`)
+      - Fixed tempo multiplier (1.0)
     """
 
     def __init__(self, num_armies: int, width: int = 40) -> None:
@@ -246,7 +265,6 @@ class VisibleScoutAttackerNet(nn.Module):
         )
         self.p3_head = nn.Linear(128, num_armies)
         self.angle_head = nn.Linear(128, num_armies * 2)
-        self.tempo_head = nn.Linear(128, num_armies)
 
     def forward(
         self, x_vis: torch.Tensor
@@ -264,15 +282,16 @@ class VisibleScoutAttackerNet(nn.Module):
         p3_logits = self.p3_head(feat)
         raw_vec = self.angle_head(feat).view(-1, self.num_armies, 2)
         unit_vec = F.normalize(raw_vec, dim=-1, eps=1e-6)
-        tempo = 1.0 + 0.22 * torch.tanh(self.tempo_head(feat))
+        # The replay includes angle labels but no timing labels. Keep the
+        # compiled schedule intact instead of injecting random head weights.
+        tempo = torch.ones_like(p3_logits)
         return p3_logits, unit_vec, tempo
 
 
 def _rankdata(a: np.ndarray) -> np.ndarray:
-    order = np.argsort(a)
-    ranks = np.empty_like(order, dtype=np.float64)
-    ranks[order] = np.arange(len(a), dtype=np.float64)
-    return ranks
+    # Give tied observations the same midrank.
+    _, index, counts = np.unique(a, return_inverse=True, return_counts=True)
+    return (np.cumsum(counts) - (counts + 1) / 2)[index]
 
 
 def spearman_rho(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -309,17 +328,14 @@ class CriticMetrics:
 
 
 class CriticEnsemble:
-    """K-Fold RTX 4090 Multi-Army Critic + Failure-Heatmap Ensemble with calibrated (mean, std)."""
+    """K-Fold RTX 4090 Multi-Army Critic + Failure-Heatmap Ensemble with fold mean and spread."""
 
     def __init__(self, num_armies: int, n_folds: int = 4, device: torch.device | None = None) -> None:
         self.num_armies = num_armies
         self.n_folds = n_folds
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.models: list[Th17DefenseCriticNet] = []
-        self.s_mean: np.ndarray | None = None
-        self.s_std: np.ndarray | None = None
-        self.y_mean: np.ndarray | None = None
-        self.y_std: np.ndarray | None = None
+        self.normalizers: list[tuple[np.ndarray, ...]] = []
 
     def fit(
         self,
@@ -332,19 +348,25 @@ class CriticEnsemble:
         batch_size: int = 32,
         lr: float = 1.5e-3,
         seed: int = 2026,
+        score_scale: float = 400.0,
     ) -> CriticMetrics:
         n = len(x_np)
-        k = min(self.n_folds, max(2, n // 6))
+        # Hold out entire wall plans, including reflections and rotations.
+        groups = {}
+        for i, walls in enumerate(x_np[:, 0] > 0):
+            key = min(np.packbits(np.rot90(face, k)).tobytes()
+                      for face in (walls, walls.T) for k in range(4))
+            groups.setdefault(key, []).append(i)
+        k = min(len(groups), self.n_folds, max(2, n // 6))
+        if k < 2:
+            raise ValueError("Validation needs at least two distinct wall plans")
         rng = np.random.default_rng(seed)
-        perm = rng.permutation(n)
-
-        self.s_mean = s_np.mean(axis=0).astype(np.float32)
-        self.s_std = np.maximum(s_np.std(axis=0), 1e-4).astype(np.float32)
-        self.y_mean = y_sum_np.mean(axis=0).astype(np.float32)
-        self.y_std = np.maximum(y_sum_np.std(axis=0), 1e-3).astype(np.float32)
-
-        s_norm = (s_np - self.s_mean) / self.s_std
-        y_norm = (y_sum_np - self.y_mean) / self.y_std
+        batches = list(groups.values())
+        rng.shuffle(batches)
+        folds = [[] for _ in range(k)]
+        for group in sorted(batches, key=len, reverse=True):
+            min(folds, key=len).extend(group)
+        self.normalizers = []
 
         oof_sum = np.zeros_like(y_sum_np)
         oof_army = np.zeros_like(y_army_np)
@@ -352,22 +374,27 @@ class CriticEnsemble:
         oof_count = 0
 
         self.models = []
-        widths = [48, 40, 48, 32, 48]
+        widths = [24, 16, 24, 32, 24]
         use_amp = self.device.type == "cuda"
 
         for fold in range(k):
-            val_idx = perm[fold::k]
-            tr_idx = np.setdiff1d(perm, val_idx)
-            if len(tr_idx) < 4:
-                tr_idx = perm
-                val_idx = perm[: max(1, n // 4)]
+            val_idx = np.array(folds[fold])
+            tr_idx = np.setdiff1d(np.arange(n), val_idx)
+            s_mean = s_np[tr_idx].mean(axis=0)
+            s_std = np.maximum(s_np[tr_idx].std(axis=0), 1e-4)
+            y_mean = y_sum_np[tr_idx].mean(axis=0)
+            y_std = np.maximum(y_sum_np[tr_idx].std(axis=0), 1e-3)
+            self.normalizers.append((s_mean, s_std, y_mean, y_std))
+            s_norm = (s_np - s_mean) / s_std
+            y_norm = (y_sum_np - y_mean) / y_std
 
             torch.manual_seed(seed + fold * 101)
             model = Th17DefenseCriticNet(
                 num_armies=self.num_armies,
                 width=widths[fold % len(widths)],
+                dropout=0.25,
             ).to(self.device)
-            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
+            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=5e-2)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.05)
 
             x_tr = torch.from_numpy(x_np[tr_idx]).to(self.device)
@@ -378,11 +405,15 @@ class CriticEnsemble:
 
             x_va = torch.from_numpy(x_np[val_idx]).to(self.device)
             s_va = torch.from_numpy(s_norm[val_idx]).to(self.device)
+            ys_va = torch.from_numpy(y_norm[val_idx]).to(self.device)
+            ya_va = torch.from_numpy(y_army_np[val_idx]).to(self.device)
             yh_va = torch.from_numpy(y_heat_np[val_idx]).to(self.device)
 
-            model.train()
+            best_val_loss = float("inf")
+            best_state = None
             nt = len(tr_idx)
-            for _ in range(epochs):
+            for ep in range(epochs):
+                model.train()
                 order = torch.randperm(nt, device=self.device)
                 for start in range(0, nt, batch_size):
                     idx = order[start : start + batch_size]
@@ -402,29 +433,59 @@ class CriticEnsemble:
                     with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
                         ps, pa_logits, ph = model(xb, sb)
                         loss_sum = F.smooth_l1_loss(ps, ysb)
-                        loss_rank = pairwise_rank_loss(ps[:, 0], ysb[:, 0])
+                        loss_rank = pairwise_rank_loss(ps[:, 0], ysb[:, 0]) + 0.5 * pairwise_rank_loss(
+                            -ps[:, 3], -ysb[:, 3]
+                        )
                         loss_army = F.binary_cross_entropy_with_logits(pa_logits, yab)
                         loss_heat = F.mse_loss(ph, yhb)
-                        loss = loss_sum + 0.45 * loss_rank + 0.60 * loss_army + 1.50 * loss_heat
+                        loss = loss_sum + 0.45 * loss_rank + 0.70 * loss_army + 1.25 * loss_heat
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                     opt.step()
                 sched.step()
 
+                # Validation early-stopping checkpoint every 3 epochs (prevents small-n memorization!)
+                if (ep + 1) % 3 == 0 or ep + 1 == epochs:
+                    model.eval()
+                    with torch.no_grad():
+                        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                            ps_v, pa_v, ph_v = model(x_va, s_va)
+                            v_loss = float(
+                                (
+                                    F.smooth_l1_loss(ps_v, ys_va)
+                                    + 0.70 * F.binary_cross_entropy_with_logits(pa_v, ya_va)
+                                    + 1.00 * F.mse_loss(ph_v, yh_va)
+                                ).item()
+                            )
+                    if v_loss < best_val_loss:
+                        best_val_loss = v_loss
+                        best_state = {k_n: v_t.detach().cpu().clone() for k_n, v_t in model.state_dict().items()}
+
+            if best_state is not None:
+                model.load_state_dict({k_n: v_t.to(self.device) for k_n, v_t in best_state.items()})
+
             model.eval()
             with torch.no_grad():
-                ps_v, pa_v, ph_v = model(x_va, s_va)
-                ps_denorm = ps_v.float().cpu().numpy() * self.y_std + self.y_mean
-                pa_prob = torch.sigmoid(pa_v.float()).cpu().numpy()
+                acc_s = torch.zeros((len(val_idx), SUMMARY_DIM), device=self.device)
+                acc_a = torch.zeros((len(val_idx), self.num_armies), device=self.device)
+                for k_rot in range(4):
+                    xr = d4_transform_spatial(x_va, k_rot, False)
+                    with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        ps_v, pa_v, ph_v = model(xr, s_va)
+                    acc_s += ps_v.float() * 0.25
+                    acc_a += torch.sigmoid(pa_v.float()) * 0.25
+                    if k_rot == 0:
+                        oof_heat_mse_acc += float(F.mse_loss(ph_v.float(), yh_va).item()) * len(val_idx)
+                ps_denorm = acc_s.cpu().numpy() * y_std + y_mean
+                pa_prob = acc_a.cpu().numpy()
                 oof_sum[val_idx] = ps_denorm
                 oof_army[val_idx] = pa_prob
-                oof_heat_mse_acc += float(F.mse_loss(ph_v.float(), yh_va).item()) * len(val_idx)
                 oof_count += len(val_idx)
 
             self.models.append(model)
 
         rho = spearman_rho(y_sum_np[:, 0], oof_sum[:, 0])
-        score_mae = float(np.mean(np.abs(y_sum_np[:, 0] - oof_sum[:, 0])) * 300.0)
+        score_mae = float(np.mean(np.abs(y_sum_np[:, 0] - oof_sum[:, 0])) * score_scale)
         army_mae = float(np.mean(np.abs(y_army_np - oof_army)))
         heat_mse = oof_heat_mse_acc / max(oof_count, 1)
         return CriticMetrics(
@@ -441,9 +502,7 @@ class CriticEnsemble:
         self, x_np: np.ndarray, s_np: np.ndarray, batch_size: int = 128
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(mean_summary, std_composite, mean_army_p3)` with 4x rotation TTA."""
-        assert self.models and self.s_mean is not None and self.s_std is not None
-        assert self.y_mean is not None and self.y_std is not None
-        s_norm = (s_np - self.s_mean) / self.s_std
+        assert self.models and len(self.models) == len(self.normalizers)
         n = len(x_np)
         use_amp = self.device.type == "cuda"
 
@@ -451,6 +510,8 @@ class CriticEnsemble:
         fold_army = np.zeros((len(self.models), n, self.num_armies), dtype=np.float32)
 
         for mi, model in enumerate(self.models):
+            s_mean, s_std, y_mean, y_std = self.normalizers[mi]
+            s_norm = (s_np - s_mean) / s_std
             model.eval()
             for start in range(0, n, batch_size):
                 end = min(n, start + batch_size)
@@ -464,7 +525,7 @@ class CriticEnsemble:
                         ps, pa, _ = model(xr, sb)
                     acc_s += ps.float() * 0.25
                     acc_a += torch.sigmoid(pa.float()) * 0.25
-                fold_sum[mi, start:end] = acc_s.cpu().numpy() * self.y_std + self.y_mean
+                fold_sum[mi, start:end] = acc_s.cpu().numpy() * y_std + y_mean
                 fold_army[mi, start:end] = acc_a.cpu().numpy()
 
         mean_sum = fold_sum.mean(axis=0)
@@ -484,7 +545,7 @@ def train_visible_attacker(
     seed: int = 2026,
 ) -> Tuple[VisibleScoutAttackerNet, float]:
     """Train the strict Visible-Only 24h-Scout Neural Attacker Policy on RTX 4090.
-    Uses ONLY `x_full_np[:, :32]` (ZERO hidden trap/Tesla/CC leakage!).
+    Uses the same visible planes as policy training.
     Advantage-weights 3-star breakthrough angles 3x higher than failed attacks!
     """
     torch.manual_seed(seed)
@@ -493,7 +554,7 @@ def train_visible_attacker(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.05)
 
-    x_vis = torch.from_numpy(np.ascontiguousarray(x_full_np[:, :VISIBLE_CHANNELS])).to(device)
+    x_vis = torch.from_numpy(scout_input(x_full_np)).to(device)
     y_p3 = torch.from_numpy(y_army_p3_np).to(device)
     cos_sin = np.stack([np.cos(y_army_angles_np), np.sin(y_army_angles_np)], axis=-1).astype(np.float32)
     y_vec = torch.from_numpy(cos_sin).to(device)
@@ -543,7 +604,7 @@ def propose_neural_attacks(
 ) -> list[list[dict]]:
     """Run strict visible-only inference to propose `(army_id, entry_angle_rad, tempo_scale)`
     hints for the Rust 24h-Scout Red-Team evaluator."""
-    x_vis = torch.from_numpy(np.ascontiguousarray(x_full_np[:, :VISIBLE_CHANNELS])).to(device)
+    x_vis = torch.from_numpy(scout_input(x_full_np)).to(device)
     attacker.eval()
     use_amp = device.type == "cuda"
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):

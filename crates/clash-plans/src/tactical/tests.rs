@@ -1294,3 +1294,92 @@ fn late_2026_cwl_tactical_planner_fixes_and_war_mode_selection() {
         assert_eq!(sel.per_candidate_scores.len(), 2);
     });
 }
+
+#[test]
+fn long_rc_charge_without_recall_waits_for_release() {
+    let cat = catalog();
+    let map = analyze_layout_json(&asymmetric_th17_layout(), &cat).unwrap();
+    with_compiler(|compiler| {
+        let mut build = meta_v2::by_id("rc-charge-dragons-17-1")
+            .unwrap()
+            .to_build_json();
+        let mut spells = object();
+        put(&mut spells, "Invisibility Spell", Json::Num(11.0));
+        put(&mut build, "spells", spells);
+        let candidates =
+            synthesize_tactical_plans(&compiler, &build, &map, TacticalSkillTier::WarPro, 6)
+                .unwrap();
+        let p = &candidates
+            .iter()
+            .find(|c| c.blueprint.opener_kind == OpenerKind::RcInvisCharge)
+            .unwrap()
+            .plan;
+        assert!(find_step(p, "opener_rc_recall").is_none());
+        let lead = list(p, "steps")
+            .iter()
+            .find(|s| s.get("what").and_then(Json::opt_str) == Some("Dragon"))
+            .unwrap();
+        let release = lead.at("when").at("all").arr()[1].at("any").arr();
+        assert!(release
+            .iter()
+            .any(|s| s.get("spells_left").and_then(Json::opt_str) == Some("Invisibility Spell")));
+        assert!(release
+            .iter()
+            .any(|s| s.get("dead").and_then(Json::opt_str) == Some("Royal Champion")));
+        assert!(release.iter().any(|s| s
+            .get("delay")
+            .and_then(Json::opt_f64)
+            .is_some_and(|t| t > 44.0)));
+    });
+}
+
+#[test]
+fn paired_funnel_uses_two_explicit_deployments_and_respects_the_kit() {
+    let cat = catalog();
+    let map = analyze_layout_json(&asymmetric_th17_layout(), &cat).unwrap();
+    with_compiler(|compiler| {
+        let build = meta_v2::by_id("totem-sky-wagon-dragons-18-1")
+            .unwrap()
+            .to_build_json();
+        let candidate = paired_funnel_plan(&compiler, &build, &map, TacticalSkillTier::WarPro)
+            .unwrap()
+            .unwrap();
+        let get_point = |id: &str, hero: &str| {
+            let step = find_step(&candidate.plan, id).expect("hero step");
+            assert_eq!(step.at("what").str(), hero);
+            let anchor = step.at("at").str();
+            let (x, y) = anchor
+                .strip_prefix("deploy_point:")
+                .unwrap()
+                .split_once(',')
+                .unwrap();
+            let p = (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap());
+            assert!(map
+                .topology
+                .is_exterior_deployable(p.0.floor() as i32, p.1.floor() as i32));
+            p
+        };
+        let queen = get_point("opener_queen", "Archer Queen");
+        let duke = get_point("funnel_hero", "Dragon Duke");
+        let when = |id| find_step(&candidate.plan, id).unwrap().at("when");
+        assert_eq!(when("funnel_hero").at("t").f64(), 0.);
+        assert_eq!(when("opener_queen").at("after").str(), "funnel_hero");
+        assert!(
+            when("opener_queen").at("delay").f64()
+                >= when("funnel_duke_backpack").at("delay").f64()
+        );
+        let entry = candidate.blueprint.entry_angle_rad;
+        let side = |point| (angle_from_center(point) - entry).sin();
+        assert!(side(queen) * side(duke) < 0.);
+        assert!(find_step(&candidate.plan, "funnel_duke_backpack").is_some());
+        assert!(find_step(&candidate.plan, "core_duke_backpack").is_none());
+        let no_duke = meta_v2::by_id("clone-blimp-hydra-17-1")
+            .unwrap()
+            .to_build_json();
+        assert!(
+            paired_funnel_plan(&compiler, &no_duke, &map, TacticalSkillTier::WarPro)
+                .unwrap()
+                .is_none()
+        );
+    });
+}

@@ -1,30 +1,4 @@
-"""Clash-Lab v3 RTX 4090 Competitive Co-Evolution & MAP-Elites TH17 War/CWL Designer.
-
-Combines:
-  1. Constructive Rust TH17 Base Architect (`clash th17 generate|mutate`):
-     Generates 100% hygiene-passing 325-wall 0-hole bases across 5 distinct competitive
-     styles (Asymmetric Diamond, Double-Island Channel, Teaser Pro Box, Offset C-Labyrinth,
-     Anti-Dip Fortress) with 0 2x2 blobs, 0 1-tile alleys, 3-5 interior tanking storages,
-     Queen standoff discipline, and wall-aware non-clumped traps!
-  2. RTX 4090 Multi-Army UNet Critic (`Th17DefenseCriticNet`) + Visible-Only 24h-Scout
-     Neural Attacker Policy (`VisibleScoutAttackerNet`):
-     - Critic predicts per-army 3-star rates, War/CWL minimax score, uncertainty (UCB),
-       AND 4x44x44 spatial failure/traffic heatmaps!
-     - Neural Attacker sees ONLY visible channels (0..32) and proposes adversarial entry
-       angles & tempos to continuously challenge evolving bases!
-  3. 16-Core Exact Rust 24h-Scout Red-Team Battles (`clash th17 batch-eval`):
-     Evaluates BOTH TH17 War meta AND TH18/TH19 CWL Dips with true War minimax scoring
-     and hidden-trap deception ambush measurement!
-  4. Persistent Replay Buffer & MAP-Elites CWL Pack Export:
-     Resumes seamlessly across multi-hour / multi-day training runs and exports a complete
-     5-style CWL War Pack with interactive HTML5 dossiers & clickable battle replays!
-
-Usage:
-  .venv\\Scripts\\python.exe -u ml\\coevolve.py --preset smoke --out local\\v3-th17-smoke
-  .venv\\Scripts\\python.exe -u ml\\coevolve.py --preset standard --out local\\v3-th17-run
-  .venv\\Scripts\\python.exe -u ml\\coevolve.py --rounds 25 --mut-pool 1200 --eval-per-round 20 --out local\\v3-th17-deep
-"""
-
+"""Experimental TH17 War/CWL co-evolution. Use a fresh local/ campaign per scoring version."""
 from __future__ import annotations
 
 import argparse
@@ -91,26 +65,60 @@ def write_jsonl(path: Path, rows: list[dict]) -> None:
             f.write(json.dumps(r, separators=(",", ":")) + "\n")
 
 
-def extract_targets(score_rows: list[dict], army_ids: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+# Reject pre-fix labels even if their tensors have the same shape.
+OBJECTIVE_VERSION_BASE = "th17-v6-air-fixed-tensors-v2"
+
+
+def behavioral_niche(cand: dict) -> tuple[str, str, str]:
+    """MAP-Elites niche key so even Procedural layouts keep structural & tactical diversity."""
+    style = str(cand.get("style", "unknown"))
+    layout = cand.get("layout", {})
+    bldgs = layout.get("buildings", [])
+    sts = sorted(str(b.get("mode", "p")) for b in bldgs if b.get("key") == "st")
+    st_sig = "+".join(sts) if sts else "none"
+    th_zone = "mid"
+    for b in bldgs:
+        if b.get("key") == "th":
+            cx = float(b.get("x", 20)) + 2.0
+            cy = float(b.get("y", 20)) + 2.0
+            r = ((cx - 22.0) ** 2 + (cy - 22.0) ** 2) ** 0.5
+            th_zone = "center" if r <= 5.5 else ("offset" if r <= 10.5 else "edge")
+            break
+    return (style, st_sig, th_zone)
+
+
+def extract_targets(
+    score_rows: list[dict], army_ids: list[str], ranked: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n = len(score_rows)
     a = len(army_ids)
     y_sum = np.zeros((n, SUMMARY_DIM), dtype=np.float32)
     y_army = np.zeros((n, a), dtype=np.float32)
     y_ang = np.zeros((n, a), dtype=np.float32)
     id_to_idx = {aid: i for i, aid in enumerate(army_ids)}
+    expected_mode = "ranked" if ranked else "war_cwl"
+    score_scale = 44.0 if ranked else 400.0
 
+    if not a or len(id_to_idx) != a:
+        raise ValueError("Expected a nonempty roster of distinct army IDs")
     for i, r in enumerate(score_rows):
-        y_sum[i, 0] = float(r["composite_score"]) / 300.0
+        observed = [row["army_id"] for row in r["per_army"]]
+        if len(observed) != a or set(observed) != set(army_ids) or r.get("mode") != expected_mode:
+            raise ValueError(
+                f"Incorrect mode (got {r.get('mode')!r}, expected {expected_mode!r}) or incomplete army labels in row {i}"
+            )
+        y_sum[i, 0] = float(r["composite_score"]) / score_scale
         y_sum[i, 1] = float(r["th17_worst_3star"])
         y_sum[i, 2] = float(r["th17_top3_3star"])
         y_sum[i, 3] = float(r["th17_mean_3star"])
         y_sum[i, 4] = float(r["dip_mean_3star"])
-        y_sum[i, 5] = float(r["dip_avg_stars"]) / 3.0
-        for row in r.get("per_army", []):
-            idx = id_to_idx.get(row["army_id"])
-            if idx is not None:
-                y_army[i, idx] = float(row["three_star_rate"])
-                y_ang[i, idx] = float(row.get("chosen_angle", 0.0))
+        y_sum[i, 5] = float(r["th17_th_surv"]) if ranked else float(r["dip_avg_stars"]) / 3.0
+        for row in r["per_army"]:
+            idx = id_to_idx[row["army_id"]]
+            y_army[i, idx] = (
+                float(row["defender_trophies"]) / 40.0 if ranked else float(row["three_star_rate"])
+            )
+            y_ang[i, idx] = float(row["chosen_angle"])
     return y_sum, y_army, y_ang
 
 
@@ -122,7 +130,7 @@ def select_diverse_ucb(
     beta: float = 0.35,
     seen_hashes: set[str] | None = None,
 ) -> list[int]:
-    """Select top-k novel candidates by UCB while guaranteeing coverage across all 5 TH17 styles."""
+    """Select top-k novel candidates by UCB while guaranteeing coverage across available layout families."""
     acq = mean_sum[:, 0] + beta * std_comp
     order = np.argsort(-acq)
     chosen: list[int] = []
@@ -140,16 +148,16 @@ def select_diverse_ucb(
         if lh:
             used_hashes.add(lh)
 
-    # Reserve at least 1 elite per architectural style (MAP-Elites diversity!)
-    style_best: dict[str, int] = {}
+    # Reserve at least 1 elite per behavioral MAP-Elites niche (style x ST pair x TH zone)!
+    niche_best: dict[tuple[str, str, str], int] = {}
     for idx_np in order:
         idx = int(idx_np)
         if not is_novel(idx):
             continue
-        st = cands[idx].get("style", "unknown")
-        if st not in style_best:
-            style_best[st] = idx
-    for idx in sorted(style_best.values(), key=lambda i: -acq[i]):
+        nk = behavioral_niche(cands[idx])
+        if nk not in niche_best:
+            niche_best[nk] = idx
+    for idx in sorted(niche_best.values(), key=lambda i: -acq[i]):
         if len(chosen) < k and is_novel(idx):
             pick(idx)
 
@@ -163,24 +171,31 @@ def select_diverse_ucb(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Clash-Lab v3 RTX 4090 TH17 War/CWL Co-Evolution Designer")
+    ap = argparse.ArgumentParser(description="Clash-Lab v6 RTX 4090 TH17 War/CWL & Ranked Co-Evolution Designer")
+    ap.add_argument("--mode", choices=["war", "ranked"], default="war")
     ap.add_argument("--preset", choices=["smoke", "standard", "deep"], default=None)
     ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--init-pool", type=int, default=60)
     ap.add_argument("--init-eval", type=int, default=15)
     ap.add_argument("--mut-pool", type=int, default=200)
     ap.add_argument("--eval-per-round", type=int, default=10)
-    ap.add_argument("--confirm-top", type=int, default=5)
+    ap.add_argument("--confirm-top", type=int, default=3)
+    ap.add_argument("--polish-iters", type=int, default=12)
+    ap.add_argument("--polish-blitz", type=int, default=24)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--threads", type=int, default=14)
     ap.add_argument("--seed", type=int, default=20261205)
-    ap.add_argument("--th19-dips", action="store_true", default=True)
-    ap.add_argument("--no-crafting", action="store_true", default=False)
-    ap.add_argument("--no-eq-tower", action="store_true", default=False)
+    ap.add_argument("--th19-dips", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--templates", action="store_true", default=False, help="Seed half of Round 0 from diverse pro templates")
+    ap.add_argument("--air-defense", action="store_true", default=False, help="Bias initial pool toward heavy anti-air defense")
+    ap.add_argument("--crafting", action="store_true", default=False)
+    ap.add_argument("--no-eq-tower", action="store_true", default=True)
     ap.add_argument("--resume", action="store_true", default=False, help="Resume & append to an existing --out campaign replay buffer")
     ap.add_argument("--clash-bin", default=None)
-    ap.add_argument("--out", default="local/v3-th17-campaign")
+    ap.add_argument("--out", default="local/v6-th17-campaign")
     args = ap.parse_args()
+    ranked_mode = args.mode == "ranked"
+    OBJECTIVE_VERSION = f"{OBJECTIVE_VERSION_BASE}-{args.mode}"
 
     if args.preset == "smoke":
         args.rounds = 2
@@ -210,11 +225,15 @@ def main() -> None:
     t0 = time.time()
     clash_bin = find_clash_bin(args.clash_bin)
     out_dir = Path(args.out)
+    if not any(Path(root).resolve() in out_dir.resolve().parents for root in ("local", "private")):
+        raise ValueError("Keep training runs under local/ or private/")
     work_dir = out_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
     replay_path = out_dir / "replay_buffer.npz"
     archive_path = out_dir / "archive.jsonl"
 
+    if replay_path.exists() and not args.resume:
+        raise ValueError("Choose a fresh --out directory or use --resume")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(
@@ -271,6 +290,8 @@ def main() -> None:
             cmd.append("--confirm")
         else:
             cmd.append("--fast")
+        if ranked_mode:
+            cmd.append("--ranked")
         if args.th19_dips:
             cmd.append("--th19-dips")
         if hints_rows is not None:
@@ -283,6 +304,8 @@ def main() -> None:
             for line in out_txt.splitlines()[-4:]:
                 print(f"  [sim] {line}")
         scores = read_jsonl(sc_file)
+        if [r["id"] for r in scores] != [r["id"] for r in sub_cands]:
+            raise ValueError("Layout IDs do not match score rows")
         heatmaps = load_f32_bin(str(hm_file), (len(scores), HEATMAP_CHANNELS, SIDE, SIDE))
         return scores, heatmaps
 
@@ -310,6 +333,7 @@ def main() -> None:
             y_ang=yang_cat,
             y_heat=yh_cat,
             army_ids=np.array(army_ids),
+            objective_version=np.array(OBJECTIVE_VERSION),
         )
         write_jsonl(archive_path, archive_rows)
         ckpt_summary = {
@@ -326,6 +350,8 @@ def main() -> None:
     resumed = False
     if args.resume and replay_path.is_file():
         npz = np.load(replay_path, allow_pickle=False)
+        if "objective_version" not in npz or npz["objective_version"].item() != OBJECTIVE_VERSION:
+            raise ValueError("Incompatible scoring labels. Start a fresh campaign in a new --out directory.")
         loaded_armies = [str(a) for a in npz["army_ids"].tolist()]
         if archive_path.is_file():
             loaded_archive = read_jsonl(archive_path)
@@ -388,29 +414,49 @@ def main() -> None:
 
     if not resumed:
         r0_dir = work_dir / "r0-gen"
-        gen_cmd = [
-            str(clash_bin),
-            "th17",
-            "generate",
-            "--count",
-            str(args.init_pool),
-            "--seed",
-            str(args.seed),
-            "--out",
-            str(r0_dir),
-        ]
-        if args.no_crafting:
-            gen_cmd.append("--no-crafting")
-        if args.no_eq_tower:
-            gen_cmd.append("--no-eq-tower")
-        print(f"[Round 0] Generating {args.init_pool} hygiene-passing TH17 bases...")
-        print(" ", run_cmd(gen_cmd))
+        r0_cands: list[dict] = []
+        r0_x_parts: list[np.ndarray] = []
+        r0_s_parts: list[np.ndarray] = []
+        batches = [("proc", args.init_pool // 2 if args.templates else args.init_pool, False)]
+        if args.templates:
+            batches.append(("tmpl", args.init_pool - batches[0][1], True))
+        for tag, cnt, use_tmpl in batches:
+            if cnt <= 0:
+                continue
+            sub_dir = r0_dir / tag
+            gen_cmd = [
+                str(clash_bin),
+                "th17",
+                "generate",
+                "--count",
+                str(cnt),
+                "--seed",
+                str(args.seed + (7919 if use_tmpl else 0)),
+                "--out",
+                str(sub_dir),
+                "--threads",
+                str(args.threads),
+            ]
+            if use_tmpl:
+                gen_cmd.append("--templates")
+            if args.air_defense:
+                gen_cmd.append("--air-defense")
+            if args.crafting:
+                gen_cmd.append("--crafting")
+            if args.no_eq_tower:
+                gen_cmd.append("--no-eq-tower")
+            print(f"[Round 0] Generating {cnt} hygiene-passing TH17 bases ({tag})...")
+            print(" ", run_cmd(gen_cmd))
+            sub_cands = read_jsonl(sub_dir / "candidates.jsonl")
+            for c in sub_cands:
+                c["id"] = f"{tag}-{c['id']}"
+            r0_cands.extend(sub_cands)
+            r0_x_parts.append(load_f32_bin(str(sub_dir / "tensors.f32"), (len(sub_cands), FULL_CHANNELS, SIDE, SIDE)))
+            r0_s_parts.append(load_f32_bin(str(sub_dir / "scalars.f32"), (len(sub_cands), SCALAR_DIM)))
+        r0_x = np.concatenate(r0_x_parts, axis=0)
+        r0_s = np.concatenate(r0_s_parts, axis=0)
 
-        r0_cands = read_jsonl(r0_dir / "candidates.jsonl")
-        r0_x = load_f32_bin(str(r0_dir / "tensors.f32"), (len(r0_cands), FULL_CHANNELS, SIDE, SIDE))
-        r0_s = load_f32_bin(str(r0_dir / "scalars.f32"), (len(r0_cands), SCALAR_DIM))
-
-        # Pick balanced initial evaluation batch spanning all 5 styles by highest structural hygiene
+        # Pick balanced initial evaluation batch spanning available layout families by highest structural hygiene
         by_style: dict[str, list[int]] = {}
         for i, c in enumerate(r0_cands):
             by_style.setdefault(c["style"], []).append(i)
@@ -434,7 +480,7 @@ def main() -> None:
             r0_cands, r0_x, r0_s, init_indices, "r0", args.seed + 100
         )
         army_ids = [row["army_id"] for row in r0_scores[0]["per_army"]]
-        ys0, ya0, yang0 = extract_targets(r0_scores, army_ids)
+        ys0, ya0, yang0 = extract_targets(r0_scores, army_ids, ranked=ranked_mode)
 
         buf_x.append(r0_x[init_indices])
         buf_s.append(r0_s[init_indices])
@@ -445,8 +491,25 @@ def main() -> None:
 
         for k_i, idx in enumerate(init_indices):
             merged = dict(r0_cands[idx])
-            merged["eval"] = r0_scores[k_i]
-            merged["th17_worst_army"] = r0_scores[k_i]["th17_worst_army"]
+            ev_row = r0_scores[k_i]
+            merged["eval"] = ev_row
+            merged["th17_worst_army"] = ev_row["th17_worst_army"]
+            per_army = ev_row.get("per_army", [])
+            dip_rows = [r for r in per_army if r.get("tier") != "th17_war"]
+            if dip_rows and float(ev_row.get("dip_worst_3star", 0.0)) >= 0.70:
+                worst_overall = max(
+                    dip_rows,
+                    key=lambda r: (float(r.get("three_star_rate", 0.0)), float(r.get("avg_destruction", 0.0))),
+                )["army_id"]
+            elif per_army:
+                worst_overall = max(
+                    per_army,
+                    key=lambda r: (float(r.get("three_star_rate", 0.0)), float(r.get("avg_destruction", 0.0))),
+                )["army_id"]
+            else:
+                worst_overall = ev_row["th17_worst_army"]
+            merged["worst_army"] = worst_overall
+            merged["worst_armies"] = ev_row.get("worst_armies", [worst_overall])
             merged["heat_idx"] = len(archive_rows)
             if merged.get("layout_hash"):
                 seen_layout_hashes.add(merged["layout_hash"])
@@ -470,7 +533,8 @@ def main() -> None:
         # 1. Train RTX 4090 Multi-Army UNet Defense Critic
         tc = time.time()
         c_metrics = critic.fit(
-            X_all, S_all, YS_all, YA_all, YH_all, epochs=args.epochs, seed=args.seed + rnd * 31
+            X_all, S_all, YS_all, YA_all, YH_all, epochs=args.epochs, seed=args.seed + rnd * 31,
+            score_scale=44.0 if ranked_mode else 400.0
         )
         # 2. Train strict Visible-Only 24h-Scout Neural Attacker Policy
         attacker, atk_loss = train_visible_attacker(
@@ -483,18 +547,20 @@ def main() -> None:
             f"Attacker loss={atk_loss:.3f}"
         )
 
-        # 3. Select MAP-Elites parent pool (best per style + overall elites) with real heatmaps!
+        # 3. Select behavioral MAP-Elites parent pool (best per niche + overall elites) with real heatmaps!
         ranked = sorted(
             range(len(archive_rows)),
             key=lambda i: -float(archive_rows[i]["eval"]["composite_score"]),
         )
         parent_ids: list[int] = []
-        seen_styles: set[str] = set()
+        seen_niches: set[tuple[str, str, str]] = set()
         for idx in ranked:
-            st = archive_rows[idx]["style"]
-            if st not in seen_styles:
+            nk = behavioral_niche(archive_rows[idx])
+            if nk not in seen_niches:
                 parent_ids.append(idx)
-                seen_styles.add(st)
+                seen_niches.add(nk)
+                if len(parent_ids) >= 8:
+                    break
         for idx in ranked:
             if len(parent_ids) >= min(12, len(archive_rows)):
                 break
@@ -523,6 +589,8 @@ def main() -> None:
             str(args.seed + rnd * 1009),
             "--out",
             str(mut_dir),
+            "--threads",
+            str(args.threads),
         ]
         if args.no_eq_tower:
             mut_cmd.append("--no-eq-tower")
@@ -557,7 +625,7 @@ def main() -> None:
         m_scores, m_heats = eval_batch(
             m_cands, m_x, m_s, chosen_idx, f"r{rnd}", wave_seed, hints_rows=hints_rows
         )
-        ys_m, ya_m, yang_m = extract_targets(m_scores, army_ids)
+        ys_m, ya_m, yang_m = extract_targets(m_scores, army_ids, ranked=ranked_mode)
 
         buf_x.append(chosen_x)
         buf_s.append(m_s[chosen_idx])
@@ -568,8 +636,26 @@ def main() -> None:
 
         for k_i, idx in enumerate(chosen_idx):
             merged = dict(m_cands[idx])
-            merged["eval"] = m_scores[k_i]
-            merged["th17_worst_army"] = m_scores[k_i]["th17_worst_army"]
+            ev_row = m_scores[k_i]
+            merged["eval"] = ev_row
+            merged["th17_worst_army"] = ev_row["th17_worst_army"]
+            # Also track the overall worst army (prioritizing TH18/TH19 dip bosses when >= 70%)
+            per_army = ev_row.get("per_army", [])
+            dip_rows = [r for r in per_army if r.get("tier") != "th17_war"]
+            if dip_rows and float(ev_row.get("dip_worst_3star", 0.0)) >= 0.70:
+                worst_overall = max(
+                    dip_rows,
+                    key=lambda r: (float(r.get("three_star_rate", 0.0)), float(r.get("avg_destruction", 0.0))),
+                )["army_id"]
+            elif per_army:
+                worst_overall = max(
+                    per_army,
+                    key=lambda r: (float(r.get("three_star_rate", 0.0)), float(r.get("avg_destruction", 0.0))),
+                )["army_id"]
+            else:
+                worst_overall = ev_row["th17_worst_army"]
+            merged["worst_army"] = worst_overall
+            merged["worst_armies"] = ev_row.get("worst_armies", [worst_overall])
             merged["heat_idx"] = len(archive_rows)
             if merged.get("layout_hash"):
                 seen_layout_hashes.add(merged["layout_hash"])
@@ -604,7 +690,8 @@ def main() -> None:
     X_fin, S_fin, YS_fin, YA_fin, _, YH_fin = save_checkpoint()
     tc_fin = time.time()
     fin_metrics = critic.fit(
-        X_fin, S_fin, YS_fin, YA_fin, YH_fin, epochs=args.epochs, seed=args.seed + (end_round + 1) * 31
+        X_fin, S_fin, YS_fin, YA_fin, YH_fin, epochs=args.epochs, seed=args.seed + (end_round + 1) * 31,
+        score_scale=44.0 if ranked_mode else 400.0
     )
     print(
         f"[Final Critic] RTX 4090 Trained on full n={len(X_fin)} bases ({time.time()-tc_fin:.1f}s) | "
@@ -612,88 +699,137 @@ def main() -> None:
         f"army_MAE={fin_metrics.oof_army_mae:.3f} heat_MSE={fin_metrics.oof_heat_mse:.4f}"
     )
     # Save trained models
-    torch.save([m.state_dict() for m in critic.models], out_dir / "critic_ensemble.pt")
+    torch.save({
+        "objective_version": OBJECTIVE_VERSION,
+        "army_ids": army_ids,
+        "models": [m.state_dict() for m in critic.models],
+        "normalizers": [[torch.from_numpy(a) for a in norm] for norm in critic.normalizers],
+    }, out_dir / "critic_ensemble.pt")
 
     # -------------------------------------------------------------------------
-    # HELD-OUT 9-SEED CONFIRMATION (Top 2 Candidates Per Style -> Crown True Held-Out Winner!)
+    # OPTIONAL SURGICAL BEAM POLISH + ZERO-SCOUT HIDDEN-LAYER BLITZ ON TOP ARCHIVE ELITE
     # -------------------------------------------------------------------------
-    print("\n=== Held-Out 9-Seed Confirmation (117 Battles/Base + 95% CI + Deception Audit) ===")
-    by_style_top2: dict[str, list[dict]] = {}
-    for row in sorted(archive_rows, key=lambda r: -float(r["eval"]["composite_score"])):
-        st = row["style"]
-        bucket = by_style_top2.setdefault(st, [])
-        if len(bucket) < 2:
-            bucket.append(row)
-    styles_ordered = sorted(
-        by_style_top2.keys(),
-        key=lambda st: -float(by_style_top2[st][0]["eval"]["composite_score"]),
-    )[: args.confirm_top]
+    sorted_archive = sorted(archive_rows, key=lambda r: -float(r["eval"]["composite_score"]))
+    confirm_pool: list[tuple[str, dict]] = []
+    seen_conf: set[str] = set()
+    for row in sorted_archive:
+        lh = str(row.get("layout_hash", row["id"]))
+        if lh not in seen_conf:
+            seen_conf.add(lh)
+            confirm_pool.append((row["id"], row))
+            if len(confirm_pool) >= args.confirm_top:
+                break
 
-    confirmed_results: list[dict] = []
-    for si, st in enumerate(styles_ordered):
-        best_for_style = None
-        for rank_i, cand in enumerate(by_style_top2[st]):
-            tmp_lay = work_dir / f"confirm_{st}_{rank_i}.json"
-            tmp_rep = work_dir / f"confirm_{st}_{rank_i}_rep.json"
-            tmp_lay.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
-            eval_cmd = [
-                str(clash_bin),
-                "th17",
-                "eval",
-                str(tmp_lay),
-                "--confirm",
-                "--seed",
-                str(args.seed + 999_983 + si * 131),
-                "--threads",
-                str(args.threads),
-                "--out",
-                str(tmp_rep),
-            ]
-            if args.th19_dips:
-                eval_cmd.append("--th19-dips")
-            print(f"\n--- Confirming {st} candidate #{rank_i+1} ({cand['id']}, fast={cand['eval']['composite_score']:.1f}) ---")
-            print(run_cmd(eval_cmd))
-            rep = json.loads(tmp_rep.read_text(encoding="utf-8"))
-            if best_for_style is None or float(rep["composite_score"]) > float(best_for_style[1]["composite_score"]):
-                best_for_style = (cand, rep)
-
-        assert best_for_style is not None
-        win_cand, win_rep = best_for_style
-        lay_out = out_dir / f"winner_{st}.json"
-        rep_out = out_dir / f"report_{st}.json"
-        dos_out = out_dir / f"dossier_{st}.html"
-        lay_out.write_text(json.dumps(win_cand["layout"], indent=2), encoding="utf-8")
-        rep_out.write_text(json.dumps(win_rep, indent=2), encoding="utf-8")
-        # Render interactive HTML5 dossier + replays for the true 9-seed held-out winner!
-        dos_cmd = [
+    if args.polish_iters > 0 or args.polish_blitz > 0:
+        top_seed_row = sorted_archive[0]
+        pol_in = work_dir / "polish_input.json"
+        pol_dir = work_dir / "polish_out"
+        pol_in.write_text(json.dumps(top_seed_row["layout"], indent=2), encoding="utf-8")
+        pol_cmd = [
             str(clash_bin),
             "th17",
-            "dossier",
-            str(lay_out),
+            "polish",
+            str(pol_in),
+            "--out",
+            str(pol_dir),
+            "--iters",
+            str(args.polish_iters),
+            "--batch",
+            "4",
+            "--beam",
+            "3",
+            "--fast-seeds",
+            "1",
+            "--verify-seeds",
+            "3",
+            "--hidden-blitz",
+            str(args.polish_blitz),
             "--seed",
-            str(args.seed + 999_983 + si * 131),
+            str(args.seed + 555_111),
+            "--threads",
+            str(args.threads),
+        ]
+        if ranked_mode:
+            pol_cmd.append("--ranked")
+        if args.th19_dips:
+            pol_cmd.append("--th19-dips")
+        if args.no_eq_tower:
+            pol_cmd.append("--no-eq-tower")
+        print(f"\n=== Surgical Beam Polish + Zero-Scout Hidden Blitz on {top_seed_row['id']} ===")
+        print(run_cmd(pol_cmd))
+        pol_layout = json.loads((pol_dir / "polished_layout.json").read_text(encoding="utf-8"))
+        pol_row = dict(top_seed_row)
+        pol_row["id"] = f"polished-{top_seed_row['id']}"
+        pol_row["layout"] = pol_layout
+        confirm_pool.insert(0, (pol_row["id"], pol_row))
+
+    # -------------------------------------------------------------------------
+    # SINGLE-PASS HELD-OUT 9-SEED CONFIRMATION ON SHARED CRN SEED (NO DOUBLE EVAL!)
+    # -------------------------------------------------------------------------
+    shared_confirm_seed = args.seed + 999_983
+    print(f"\n=== Held-Out 9-Seed Confirmation (mode={args.mode}, shared CRN seed={shared_confirm_seed}) ===")
+    confirmed_results: list[dict] = []
+    for ci, (cid, cand) in enumerate(confirm_pool):
+        lay_out = out_dir / f"candidate_{ci}_{cid}.json"
+        rep_out = out_dir / f"report_{ci}_{cid}.json"
+        dos_out = out_dir / f"dossier_{ci}_{cid}.html"
+        lay_out.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
+        eval_cmd = [
+            str(clash_bin),
+            "th17",
+            "eval",
+            str(lay_out),
+            "--confirm",
+            "--seed",
+            str(shared_confirm_seed),
             "--threads",
             str(args.threads),
             "--out",
+            str(rep_out),
+            "--dossier",
             str(dos_out),
         ]
+        if ranked_mode:
+            eval_cmd.append("--ranked")
         if args.th19_dips:
-            dos_cmd.append("--th19-dips")
-        run_cmd(dos_cmd)
-        print(f"  => Crowned {st} Champion: {win_cand['id']} | 9-seed held-out score={win_rep['composite_score']:.1f} -> {dos_out}")
+            eval_cmd.append("--th19-dips")
+        print(f"\n--- Confirming #{ci+1}: {cid} ({cand['style']}) ---")
+        print(run_cmd(eval_cmd))
+        rep = json.loads(rep_out.read_text(encoding="utf-8"))
         confirmed_results.append(
             {
-                "style": st,
-                "id": win_cand["id"],
+                "style": cand["style"],
+                "id": cid,
                 "layout_file": str(lay_out),
+                "report_file": str(rep_out),
                 "dossier_file": str(dos_out),
-                "audit": win_cand["audit"],
-                "confirmed": win_rep,
+                "audit": cand["audit"],
+                "confirmed": rep,
             }
         )
 
     confirmed_results.sort(key=lambda r: -float(r["confirmed"]["composite_score"]))
+    if confirmed_results:
+        champ = confirmed_results[0]
+        (out_dir / f"champion_{args.mode}.json").write_text(
+            Path(champ["layout_file"]).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (out_dir / f"champion_{args.mode}_report.json").write_text(
+            Path(champ["report_file"]).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (out_dir / f"champion_{args.mode}_dossier.html").write_text(
+            Path(champ["dossier_file"]).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        print(
+            f"\n=> CROWNED {args.mode.upper()} CHAMPION: {champ['id']} ({champ['style']}) | "
+            f"confirmed score={champ['confirmed']['composite_score']:.2f} | "
+            f"Tr={champ['confirmed']['defender_trophies']:.2f} | "
+            f"TH17 3*={champ['confirmed']['th17_mean_3star']*100:.1f}% | "
+            f"THsurv={champ['confirmed']['th17_th_surv']*100:.1f}% | "
+            f"Dip 3*={champ['confirmed']['dip_mean_3star']*100:.1f}%"
+        )
     summary = {
+        "mode": args.mode,
         "elapsed_s": round(time.time() - t0, 1),
         "device": gpu_name,
         "seed": args.seed,
@@ -709,7 +845,7 @@ def main() -> None:
         "champions": confirmed_results,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"\n[DONE] Saved verified TH17 War/CWL CWL Pack ({len(confirmed_results)} styles) -> {out_dir}")
+    print(f"\n[DONE] Saved verified TH17 {args.mode.upper()} Pack ({len(confirmed_results)} candidates) -> {out_dir}")
 
 
 if __name__ == "__main__":

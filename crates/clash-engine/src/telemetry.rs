@@ -6,6 +6,7 @@
 //! `run_compiled_with_telemetry`, heatmaps are recorded in exact `[0..44)`
 //! village tile coordinates (row-major `y * 44 + x`).
 
+pub mod air;
 use std::sync::Arc;
 
 use crate::catalog::Catalog;
@@ -31,8 +32,38 @@ pub fn village_index(vx: usize, vy: usize) -> usize {
     vy * GRID_DIM + vx
 }
 
+/// Observations on the real layout, never inputs to attacker planning.
+#[derive(Clone, Debug, Default)]
+pub struct DefenseStats {
+    pub totem_absorbed: f64,
+    pub tome_blocked_raw: f64,
+    pub sweeper_tiles: f64,
+    pub th_hidden_seconds: f64,
+    pub tower_casts: u32,
+    pub rage_weapon_seconds: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BattleTelemetry {
+    /// Direct copies only. Summons produced by cloned troops inherit expiry
+    /// but do not cost the original Clone spell any extra capacity.
+    pub clone_copies: Vec<(String, f64)>,
+    /// Live recipients including any lingering boosts after leaving the aura.
+    pub peak_rage_housing: i64,
+    pub rage_over_cap_seconds: f64,
+    pub wagon_launches: Vec<f64>,
+    /// Sky Wagon or Battle Blimp in a single-siege army.
+    pub siege_damage: f64,
+    pub siege_damage_by_source: Vec<(String, f64)>,
+    pub siege_trap_damage: f64,
+    pub siege_tome_blocked_raw: f64,
+    pub siege_live_seconds: f64,
+    pub siege_tome_seconds: f64,
+    pub siege_ad_range_seconds: f64,
+    pub siege_ad_lock_seconds: f64,
+    pub arrow_air_defense_kills: u32,
+    pub arrow_sweeper_kills: u32,
+    pub defense: DefenseStats,
     pub rc_charge_heat: Vec<f64>, // 44*44 village grid (row-major y*44 + x)
     pub ground_core_heat: Vec<f64>, // 44*44 village grid
     pub blimp_flight_heat: Vec<f64>, // 44*44 village grid
@@ -109,6 +140,24 @@ impl BattleTelemetry {
 
     /// Aggregate heatmaps and combat metrics from another battle into `self`.
     pub fn merge_from(&mut self, other: &BattleTelemetry) {
+        for (name, count) in &other.clone_copies {
+            add_named(&mut self.clone_copies, name, *count);
+        }
+        self.peak_rage_housing = self.peak_rage_housing.max(other.peak_rage_housing);
+        self.rage_over_cap_seconds += other.rage_over_cap_seconds;
+        self.wagon_launches.extend_from_slice(&other.wagon_launches);
+        self.siege_damage += other.siege_damage;
+        for (name, amount) in &other.siege_damage_by_source {
+            add_named(&mut self.siege_damage_by_source, name, *amount);
+        }
+        self.siege_trap_damage += other.siege_trap_damage;
+        self.siege_tome_blocked_raw += other.siege_tome_blocked_raw;
+        self.siege_live_seconds += other.siege_live_seconds;
+        self.siege_tome_seconds += other.siege_tome_seconds;
+        self.siege_ad_range_seconds += other.siege_ad_range_seconds;
+        self.siege_ad_lock_seconds += other.siege_ad_lock_seconds;
+        self.arrow_air_defense_kills += other.arrow_air_defense_kills;
+        self.arrow_sweeper_kills += other.arrow_sweeper_kills;
         add_grid(&mut self.rc_charge_heat, &other.rc_charge_heat);
         add_grid(&mut self.ground_core_heat, &other.ground_core_heat);
         add_grid(&mut self.blimp_flight_heat, &other.blimp_flight_heat);
@@ -130,6 +179,12 @@ impl BattleTelemetry {
         );
         self.blimp_killed_before_drop |= other.blimp_killed_before_drop;
         self.total_trap_damage += other.total_trap_damage;
+        self.defense.totem_absorbed += other.defense.totem_absorbed;
+        self.defense.tome_blocked_raw += other.defense.tome_blocked_raw;
+        self.defense.sweeper_tiles += other.defense.sweeper_tiles;
+        self.defense.th_hidden_seconds += other.defense.th_hidden_seconds;
+        self.defense.tower_casts += other.defense.tower_casts;
+        self.defense.rage_weapon_seconds += other.defense.rage_weapon_seconds;
         self.units_sprung += other.units_sprung;
         self.cc_emerge_time_s = min_opt(self.cc_emerge_time_s, other.cc_emerge_time_s);
         self.cc_damage_dealt += other.cc_damage_dealt;
@@ -159,6 +214,7 @@ impl BattleTelemetry {
 
 #[derive(Clone, Debug)]
 pub struct TelemetryRecorder {
+    pub(crate) air: Option<Box<air::AirCombat>>,
     margin: f64,
     tome_end_t: Option<f64>,
     core_dps_recorded: bool,
@@ -235,6 +291,7 @@ impl TelemetryRecorder {
             }
         }
         Self {
+            air: None,
             margin: battle.catalog.margin,
             tome_end_t: None,
             core_dps_recorded: false,
@@ -276,6 +333,11 @@ impl TelemetryRecorder {
         self.data.blimp_killed_before_drop = true;
     }
 
+    pub fn on_air_siege_damage(&mut self, source: &str, amount: f64) {
+        self.data.siege_damage += amount;
+        add_named(&mut self.data.siege_damage_by_source, source, amount);
+    }
+
     pub fn on_trap_damage(&mut self, amount: f64) {
         self.data.total_trap_damage += amount;
     }
@@ -310,6 +372,25 @@ impl TelemetryRecorder {
         let t = battle.t;
         let dt = battle.dt;
         let margin = self.margin;
+        if battle
+            .th
+            .is_some_and(|id| battle.building(id).alive && t < battle.building(id).invisible_until)
+        {
+            self.data.defense.th_hidden_seconds += dt;
+        }
+        for b in &battle.buildings {
+            if t < b.rage_until
+                && b.alive
+                && !b.disabled(t)
+                && !b.extra.unavailable
+                && (!b.hidden_tesla || b.revealed)
+                && b.weapon
+                    .as_ref()
+                    .is_some_and(|w| !matches!(w.kind, Tag::Sweeper | Tag::SpellTower | Tag::Hook))
+            {
+                self.data.defense.rage_weapon_seconds += dt;
+            }
+        }
 
         let in_tome_expiry = if let Some(end_t) = self.tome_end_t {
             if t >= end_t {
@@ -325,9 +406,42 @@ impl TelemetryRecorder {
             false
         };
 
+        let mut rage_housing = 0;
         for u in battle.attackers_pool() {
             if !u.alive || u.extra.recalled.is_some() || u.extra.suspended {
                 continue;
+            }
+            if u.extra
+                .rage_auras
+                .iter()
+                .any(|(_, (until, increase))| t < *until && *increase > 0.)
+            {
+                rage_housing += crate::traps::housing(u);
+            }
+            if matches!(u.name_id, Name::SkyWagon | Name::BattleBlimp) {
+                self.data.siege_live_seconds += dt;
+                if u.extra.tomes.iter().any(|(_, until)| t < *until) {
+                    self.data.siege_tome_seconds += dt;
+                }
+                // Count time in the union of active Air Defense rings once per tick.
+                let mut exposed = false;
+                for b in &battle.buildings {
+                    if b.key != "ad" || !b.alive || b.disabled(t) || b.extra.unavailable {
+                        continue;
+                    }
+                    let Some(w) = b.weapon.as_ref() else { continue };
+                    if w.ammunition == Some(0) || b.dist(u.x, u.y) > w.range {
+                        continue;
+                    }
+                    exposed = true;
+                    if w.target == Some(u.reference()) {
+                        self.data.siege_ad_lock_seconds += dt;
+                        break;
+                    }
+                }
+                if exposed {
+                    self.data.siege_ad_range_seconds += dt;
+                }
             }
             let (vx, vy) = world_to_village_tile(u.x, u.y, margin);
             let idx = village_index(vx, vy);
@@ -376,6 +490,10 @@ impl TelemetryRecorder {
             {
                 self.data.tome_expiry_heat[idx] += weight * dt;
             }
+        }
+        self.data.peak_rage_housing = self.data.peak_rage_housing.max(rage_housing);
+        if rage_housing > crate::heroes::WARDEN_GEM_HOUSING_CAP {
+            self.data.rage_over_cap_seconds += dt;
         }
     }
 

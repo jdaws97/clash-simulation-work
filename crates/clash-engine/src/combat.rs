@@ -72,6 +72,21 @@ impl Battle {
             self.effect.clone()
         };
         if effects::invulnerable(u, t) || u.attached(self) || u.extra.suspended || u.extra.leaping {
+            let main_air = matches!(u.name_id, Name::Dragon | Name::DragonRider) && !u.extra.clone;
+            let air_siege = matches!(u.name_id, Name::SkyWagon | Name::BattleBlimp);
+            if victim.team == Team::Atk && u.extra.tomes.iter().any(|(_, until)| t < *until) {
+                if let Some(tel) = &mut self.telemetry {
+                    tel.data.defense.tome_blocked_raw += amount;
+                    if main_air {
+                        if let Some(air) = &mut tel.air {
+                            air.main_tome_raw += amount;
+                        }
+                    }
+                    if air_siege {
+                        tel.data.siege_tome_blocked_raw += amount;
+                    }
+                }
+            }
             return 0.0;
         }
         if u.dash.is_some() && !matches!(effect.as_str(), "poison" | "spell") {
@@ -146,7 +161,30 @@ impl Battle {
                     None if label == "th" => self.th,
                     _ => None,
                 };
+                let air_siege = matches!(
+                    self.unit(victim).name_id,
+                    Name::SkyWagon | Name::BattleBlimp
+                );
+                let is_totem = self.unit(victim).name_id == Name::Totem;
+                let main_air =
+                    matches!(self.unit(victim).name_id, Name::Dragon | Name::DragonRider)
+                        && !self.unit(victim).extra.clone;
                 if let Some(tel) = &mut self.telemetry {
+                    if air_siege {
+                        tel.on_air_siege_damage(label, dealt);
+                        if is_trap {
+                            tel.data.siege_trap_damage += dealt;
+                        }
+                    }
+                    if let Some(air) = &mut tel.air {
+                        air.defense_excess += amount - dealt;
+                        if main_air {
+                            *air.main_incoming.entry(label.to_owned()).or_default() += dealt;
+                        }
+                    }
+                    if is_totem {
+                        tel.data.defense.totem_absorbed += dealt;
+                    }
                     if is_trap {
                         tel.on_trap_damage(dealt);
                     }
@@ -277,13 +315,15 @@ impl Battle {
         if u.is_hero && u.team == Team::Atk {
             spells::maybe_revive(self, victim);
         }
-        let name = self.unit(victim).name.clone();
-        self.log_event(vec![
-            round_decimal(self.t, 1).into(),
-            "dies".into(),
-            name.into(),
-            victim.team.as_str().into(),
-        ]);
+        if self.record {
+            let name = self.unit(victim).name.clone();
+            self.log_event(vec![
+                round_decimal(self.t, 1).into(),
+                "dies".into(),
+                name.into(),
+                victim.team.as_str().into(),
+            ]);
+        }
     }
 
     // battle.py:693-728: src/kind currently do not alter a building hit.
@@ -312,7 +352,6 @@ impl Battle {
                 {
                     let (x, y) = self.entity_position(target);
                     let hp = self.building(id).hp;
-                    let half_hit = self.building(id).half_hit;
                     let t = self.t;
                     let spatial = std::sync::Arc::clone(&self.spatial);
                     for &tower_idx in &spatial.invis_towers {
@@ -324,8 +363,9 @@ impl Battle {
                             && w.kind == Tag::SpellTower
                             && w.mode.as_deref() == Some("invis")
                             && w.cooldown <= 0.0
-                            // battle.py:731: Invisibility coverage includes building edges.
-                            && geom::edge_distance_sq(tower.x, tower.y, x, y, half_hit) <= 20.25
+                            // Match Tag::DefInvis center-distance check (spells.rs:319) so
+                            // triggering buildings are always inside the cloak radius.
+                            && geom::dist_sq(tower.x, tower.y, x, y) <= 20.25
                             && (hp > amount || tower.id == id)
                             && !w.extra.hit_triggers.iter().any(|(unit, _)| *unit == source)
                         {
@@ -333,6 +373,9 @@ impl Battle {
                         }
                     }
                 }
+            }
+            if self.telemetry.is_some() {
+                crate::telemetry::air::AirCombat::building_hit(self, id, amount);
             }
             if Some(id) == self.th {
                 self.trigger_th();
@@ -404,12 +447,14 @@ impl Battle {
             let (tx, ty) = (self.building(id).x, self.building(id).y);
             self.record_replay_event("th", tx, ty, "Town Hall Destroyed");
         }
-        self.log_event(vec![
-            round_decimal(self.t, 1).into(),
-            "destroyed".into(),
-            self.building(id).key.clone().into(),
-            LogValue::Int(self.destruction() as i64),
-        ]);
+        if self.record {
+            self.log_event(vec![
+                round_decimal(self.t, 1).into(),
+                "destroyed".into(),
+                self.building(id).key.clone().into(),
+                LogValue::Int(self.destruction() as i64),
+            ]);
+        }
     }
 
     // battle.py:752-762: wall collateral uses coordinate-loop order, not dict order.
@@ -518,17 +563,18 @@ impl Battle {
         if self.pending.is_empty() || self.min_pending_at > self.t {
             return;
         }
-        let mut due = Vec::new();
-        let pending = std::mem::take(&mut self.pending);
+        let mut due = std::mem::take(&mut self.pending_due_scratch);
+        due.clear();
         let mut next_min = f64::INFINITY;
-        for p in pending {
-            if p.at <= self.t {
-                due.push(p);
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].at <= self.t {
+                due.push(self.pending.swap_remove(i));
             } else {
-                if p.at < next_min {
-                    next_min = p.at;
+                if self.pending[i].at < next_min {
+                    next_min = self.pending[i].at;
                 }
-                self.pending.push(p);
+                i += 1;
             }
         }
         self.min_pending_at = next_min;
@@ -604,6 +650,8 @@ impl Battle {
                 });
             }
         }
+        due.clear();
+        self.pending_due_scratch = due;
     }
 
     fn resolve_impact(&mut self, p: Pending) {
@@ -618,25 +666,31 @@ impl Battle {
                 panic!("Sweeper unit target");
             };
             let unit = self.unit(target);
-            if !unit.alive || !unit.flying || geom::dist(unit.x, unit.y, p.x, p.y) > p.radius {
+            if !unit.alive
+                || !unit.flying
+                || unit.name_id == Name::Totem
+                || geom::dist(unit.x, unit.y, p.x, p.y) > p.radius
+            {
                 return;
             }
             if !defense::sweeper_in_cone(unit.x - p.x, unit.y - p.y, aim) {
                 return;
             }
             let angle = geom::py_atan2(unit.y - p.y, unit.x - p.x);
-            let (old_x, old_y) = (unit.x, unit.y);
-            self.nudge(
-                target,
-                geom::py_cos(angle) * p.extra.push,
-                geom::py_sin(angle) * p.extra.push,
-            );
+            let duration = 1.2_f64.min(p.extra.push / 6.0);
+            let push_speed = if duration > 1e-6 {
+                p.extra.push / duration
+            } else {
+                0.0
+            };
             let t = self.t;
             let unit = self.unit_mut(target);
             unit.extra.pushed_at = Some(t);
-            // battle.py:1037-1047: use actual displacement after map clipping.
-            let duration = 1.2_f64.min(geom::dist(old_x, old_y, unit.x, unit.y) / 6.0);
             unit.extra.pushed_until = unit.extra.pushed_until.max(t + duration);
+            unit.extra.push_vel = (
+                geom::py_cos(angle) * push_speed,
+                geom::py_sin(angle) * push_speed,
+            );
             units::reset_beam(unit);
             return;
         }
@@ -660,15 +714,16 @@ impl Battle {
             defense::hook_impact(self, p);
             return;
         }
-        // Homing Air Bomb: chase moving air targets until catch or chase timeout.
+        // Homing Air Bomb: chase moving visible air targets smoothly until catch or timeout.
+        // If target dies or turns invisible mid-flight, detonate at current bomb position (p.x, p.y).
         if let Some((speed, max_until)) = p.extra.airbomb_homing {
             if let Some(EntityRef::Unit(target)) = p.target {
                 let u = self.unit(target);
-                if u.alive && self.t < max_until {
+                if u.alive && self.t >= u.invisible_until && self.t < max_until {
                     let remaining = geom::dist(p.x, p.y, u.x, u.y);
-                    if remaining > 0.6 {
+                    if remaining > 0.5 {
                         let mut chased = p;
-                        let step_dt = (remaining / speed.max(1e-6)).min(0.4);
+                        let step_dt = (remaining / speed.max(1e-6)).min(0.2);
                         let frac = ((speed * step_dt) / remaining).min(1.0);
                         chased.extra.origin = Some((chased.x, chased.y));
                         chased.x += (u.x - chased.x) * frac;
@@ -678,8 +733,21 @@ impl Battle {
                         self.add_pending(chased);
                         return;
                     }
+                    // Detonate on the caught target's live coordinates.
+                    let mut p = p;
+                    p.x = u.x;
+                    p.y = u.y;
+                    p.extra.airbomb_homing = None;
+                    self.resolve_impact(p);
+                    return;
                 }
             }
+            // Target died, went invisible, or chase timed out: detonate at current bomb position.
+            let mut p = p;
+            p.target = None;
+            p.extra.airbomb_homing = None;
+            self.resolve_impact(p);
+            return;
         }
         if p.extra.hero_impact.is_some() {
             heroes::projectile_impact(self, p);
@@ -701,7 +769,17 @@ impl Battle {
             let target = p.target.expect("direct pending target");
             match target {
                 EntityRef::Unit(u) => {
-                    if self.unit(u).indirect_targetable(self) {
+                    let valid = self.unit(u).indirect_targetable(self);
+                    if u.team == Team::Atk && matches!(p.actor, Some(EntityRef::Building(_))) {
+                        if let Some(air) = self.telemetry.as_mut().and_then(|tel| tel.air.as_mut())
+                        {
+                            air.direct_resolved_raw += p.damage;
+                            if !valid {
+                                air.missed_direct += p.damage;
+                            }
+                        }
+                    }
+                    if valid {
                         self.hit_unit(u, p.damage, None, "normal", None);
                     }
                 }

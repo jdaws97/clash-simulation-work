@@ -21,32 +21,41 @@ impl Battle {
             return;
         }
         let (x, y) = (b.x, b.y);
-        let intruders: Vec<_> = self
-            .attackers_near_iter(x, y, self.params.castle_radius)
-            .filter(|id| {
-                let u = self.unit(*id);
-                !spells::NO_TRIGGER.contains(&u.name_id)
-                    && !self
-                        .catalog
-                        .hot
-                        .does_not_open_cc
-                        .get(&u.name)
-                        .copied()
-                        .unwrap_or(false)
-                    && u.targetable(self)
-                    && u.dash.is_none()
-            })
-            .collect();
+        let mut has_air = false;
+        let mut has_ground = false;
+        for id in self.attackers_near_iter(x, y, self.params.castle_radius) {
+            let u = self.unit(id);
+            if (u.flying && has_air) || (!u.flying && has_ground) {
+                continue;
+            }
+            if !spells::NO_TRIGGER.contains(&u.name_id)
+                && !self
+                    .catalog
+                    .hot
+                    .does_not_open_cc
+                    .get(&u.name)
+                    .copied()
+                    .unwrap_or(false)
+                && u.targetable(self)
+                && u.dash.is_none()
+            {
+                if u.flying {
+                    has_air = true;
+                } else {
+                    has_ground = true;
+                }
+                if has_air && has_ground {
+                    break;
+                }
+            }
+        }
+        if !has_air && !has_ground {
+            return;
+        }
         for i in 0..self.cc_queue.len() {
             let entry = &self.cc_queue[i];
             let nums = self.catalog.numbers(&entry.name, &entry.level);
-            if !intruders.iter().any(|id| {
-                if self.unit(*id).flying {
-                    nums.hits_air
-                } else {
-                    nums.hits_ground
-                }
-            }) {
+            if !((has_air && nums.hits_air) || (has_ground && nums.hits_ground)) {
                 continue;
             }
             let entry = self.cc_queue.remove(i);
@@ -95,9 +104,11 @@ impl Battle {
                     _ => true,
                 }
         });
-        let has_statue = matches!(pref, Tag::Defense | Tag::AirDefense)
-            && self.defending_warden_statue(reference).is_some();
-        Some(has_building || has_statue)
+        Some(
+            has_building
+                || (matches!(pref, Tag::Defense | Tag::AirDefense)
+                    && self.defending_warden_statue(reference).is_some()),
+        )
     }
 
     // battle.py:1189-1311: local target differs from u.target until assignment.
@@ -109,15 +120,37 @@ impl Battle {
             units::interrupt_attack(self, reference);
             return;
         }
-        // battle.py:1260-1267: displacement also blocks summon/siege attacks.
+        // Air Sweeper smooth pushback: displace smoothly at push_vel while pausing
+        // attack cooldown and interrupting active attack animations/windups.
         if t < self.unit(reference).extra.pushed_until {
-            if self.unit(reference).can_act(t) {
-                let dt = self.dt;
-                let unit = self.unit_mut(reference);
-                unit.cooldown = (unit.cooldown - dt).max(-dt);
+            let (vx, vy, pushed_until) = {
+                let u = self.unit(reference);
+                (u.extra.push_vel.0, u.extra.push_vel.1, u.extra.pushed_until)
+            };
+            if vx != 0.0 || vy != 0.0 {
+                let step_dt = self.dt.min((pushed_until - t).max(0.0));
+                let (old_x, old_y) = {
+                    let u = self.unit(reference);
+                    (u.x, u.y)
+                };
+                self.nudge(reference, vx * step_dt, vy * step_dt);
+                let (new_x, new_y) = {
+                    let u = self.unit(reference);
+                    (u.x, u.y)
+                };
+                let moved = crate::geom::dist(old_x, old_y, new_x, new_y);
+                if let Some(tel) = &mut self.telemetry {
+                    tel.data.defense.sweeper_tiles += moved;
+                }
+                if t + self.dt >= pushed_until {
+                    self.unit_mut(reference).extra.push_vel = (0.0, 0.0);
+                }
             }
             units::interrupt_attack(self, reference);
             return;
+        }
+        if self.unit(reference).extra.push_vel != (0.0, 0.0) {
+            self.unit_mut(reference).extra.push_vel = (0.0, 0.0);
         }
         if heroes::summon_tick(self, reference) {
             return;
@@ -791,7 +824,16 @@ impl Battle {
                 target = None;
             }
         }
-        if target.is_none() || u.name_id != Name::BarbarianKing && t >= u.extra.next_retarget {
+        // Stay locked onto a valid target already within attack range (matching live CoC)
+        // instead of retargeting every 0.5s and stunlocking defending heroes/CC via windup resets.
+        let in_attack_range = target.is_some_and(|tid| {
+            let victim = self.unit(tid);
+            u.dist(victim.x, victim.y) <= units::effective_range(self, u)
+                && self.defender_in_leash(reference, victim.x, victim.y)
+        });
+        if target.is_none()
+            || (!in_attack_range && u.name_id != Name::BarbarianKing && t >= u.extra.next_retarget)
+        {
             let delay = self.params.defender_retarget_delay;
             let u = self.unit_mut(reference);
             u.extra.next_retarget = t + delay;
@@ -880,7 +922,6 @@ impl Battle {
             }
             return;
         };
-        heroes::defending_hero_ability(self, reference);
         let u = self.unit(reference);
         let victim = self.unit(target);
         let d = u.dist(victim.x, victim.y);

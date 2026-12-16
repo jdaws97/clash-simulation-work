@@ -2090,6 +2090,7 @@ pub fn from_json(value: &Json, catalog: Arc<Catalog>, path: &str) -> Battle {
         spatial: Arc::new(crate::compiled::StaticSpatialGrid::default()),
         spatial_scratch: Vec::new(),
         aura_dense_scratch: Vec::new(),
+        pending_due_scratch: Vec::new(),
         min_pending_at: f64::INFINITY,
         pending_seq: 0,
         replay: None,

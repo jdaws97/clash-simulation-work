@@ -47,12 +47,16 @@ pub struct Kit {
     pub life_gem_pct: f64,
     pub life_gem_cap: f64,
     pub rage_gem: f64,
+    next_rage_pulse: f64,
     pub has_dark_crown: bool,
     pub crown_buffs: [f64; 3],
     pub electro_boots_dmg: f64,
     pub snake_cap: i64,
     pub snake_level: i64,
     pub revenge_range: f64,
+    pub meteor_damage: f64,
+    pub meteor_radius: f64,
+    pub meteor_cooldown: f64,
 }
 
 impl Kit {
@@ -82,12 +86,16 @@ impl Kit {
             life_gem_pct: 0.0,
             life_gem_cap: 0.0,
             rage_gem: 0.0,
+            next_rage_pulse: 0.0,
             has_dark_crown: false,
             crown_buffs: [0.0; 3],
             electro_boots_dmg: 0.0,
             snake_cap: 54,
             snake_level: 10,
             revenge_range: 0.0,
+            meteor_damage: 0.0,
+            meteor_radius: 0.0,
+            meteor_cooldown: 0.0,
         }
     }
 
@@ -101,6 +109,21 @@ impl Kit {
         self.snake_cap = 54;
         self.snake_level = 10;
         self.revenge_range = 0.0;
+        self.meteor_damage = 0.0;
+        self.meteor_radius = 0.0;
+        self.meteor_cooldown = 0.0;
+        if self.has("Meteor Staff") {
+            let lv = self.lv("Meteor Staff").clone();
+            self.meteor_radius = catalog.stats.attrs("Meteor Staff").at("radius").f64();
+            self.meteor_damage = catalog
+                .stats
+                .get_fragments("Meteor Staff", &lv, &["damage per hit"], Some(0.0))
+                .expect("numeric default");
+            self.meteor_cooldown = catalog
+                .stats
+                .get_fragments("Meteor Staff", &lv, &["cooldown time"], Some(0.0))
+                .expect("numeric default");
+        }
         if self.has("Electro Boots") {
             let lv = self.lv("Electro Boots").clone();
             self.electro_boots_dmg = catalog
@@ -240,7 +263,7 @@ pub fn arrow_geometry(
         dx / distance,
         dy / distance,
         distance + game_float(data, "PenetratingExtraRange") / 100.0,
-        game_float(data, "PenetratingRadius") / 100.0,
+        clash_layout::tactical::air_opening::ARROW_RADIUS,
     )
 }
 
@@ -274,7 +297,7 @@ pub fn dash_geometry(battle: &Battle, x: f64, y: f64, facing: (f64, f64)) -> (f6
         dx,
         dy,
         0.0_f64.max(travel),
-        game_float(data, "ActAsPenetratingRadius") / 100.0,
+        clash_layout::tactical::air_opening::BACKPACK_RADIUS,
     )
 }
 
@@ -931,8 +954,11 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
     if battle.unit(hero).extra.summon_position.is_some() {
         summon_facing(battle, hero, None);
     }
+    // Official patch rule: Dragon Duke completes an active Rocket Backpack dash
+    // before Phoenix's expiration can defeat him.
+    let dashing = battle.unit(hero).dash.is_some();
     let kit = battle.unit(hero).kit.as_ref().expect("hero kit");
-    if kit.doomed_at.is_some_and(|until| t >= until) {
+    if !dashing && kit.doomed_at.is_some_and(|until| t >= until) {
         let unit = battle.unit_mut(hero);
         unit.kit.as_mut().expect("hero kit").doomed_at = None;
         unit.invuln_until = 0.0;
@@ -958,7 +984,8 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
     }
     let kit = battle.unit(hero).kit.as_ref().expect("hero kit");
     if kit.has("Meteor Staff") && t >= kit.next_meteor {
-        let level = kit.lv("Meteor Staff").clone();
+        let (meteor_radius, meteor_damage, meteor_cooldown) =
+            (kit.meteor_radius, kit.meteor_damage, kit.meteor_cooldown);
         let mut candidates = targets(battle, true);
         if candidates.is_empty() {
             candidates = battle
@@ -981,17 +1008,17 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
         }
         if let Some(target) = best {
             let (x, y) = battle.entity_position(target);
+            // projectiles.csv (MPMeteorStaffProjectile): FixedTravelTime = 2000 ms.
+            let proj = battle
+                .catalog
+                .game_data("projectiles", "MPMeteorStaffProjectile", None);
+            let flight = game_int(proj, "FixedTravelTime", 2000) as f64 / 1000.0;
             let mut pending = Pending::new(
-                t + 0.8,
+                t + flight,
                 x,
                 y,
-                battle
-                    .catalog
-                    .stats
-                    .attrs("Meteor Staff")
-                    .at("radius")
-                    .f64(),
-                col(battle, "Meteor Staff", &level, &["damage per hit"], 0.0),
+                meteor_radius,
+                meteor_damage,
                 true,
                 true,
                 &battle.unit(hero).name,
@@ -1003,7 +1030,7 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
                 battle.add_pending(pending);
             });
         }
-        let next = t + col(battle, "Meteor Staff", &level, &["cooldown time"], 0.0);
+        let next = t + meteor_cooldown;
         battle
             .unit_mut(hero)
             .kit
@@ -1027,7 +1054,9 @@ pub fn tick(battle: &mut Battle, hero: UnitRef) {
         let amount = kit.heal_rate * battle.dt;
         let unit = battle.unit(hero);
         for ally in battle.attackers_near(unit.x, unit.y, 9.0) {
-            if !matches!(battle.unit(ally).kind, Tag::Siege | Tag::SiegeIdle) {
+            if !matches!(battle.unit(ally).kind, Tag::Siege | Tag::SiegeIdle)
+                && battle.unit(ally).name_id != Name::Totem
+            {
                 battle.unit_mut(ally).heal(amount);
             }
         }
@@ -1271,29 +1300,31 @@ pub fn on_death(battle: &mut Battle, hero: UnitRef) -> bool {
         );
         let (x, y) = (unit.x, unit.y);
         battle.unit_mut(hero).extra.fire_heart_done = true;
-        // heroes.py:508-512: Fire Heart reaches structures, walls and all defenders.
-        battle.splash_buildings(
-            x,
-            y,
-            4.0,
-            damage,
-            SplashBuildingsOptions {
-                walls: true,
-                ..Default::default()
-            },
-        );
-        battle.splash_units(
-            x,
-            y,
-            4.0,
-            damage,
-            true,
-            true,
-            SplashUnitsOptions {
-                team: Team::Def,
-                ..Default::default()
-            },
-        );
+        // Attribute Fire Heart to its wearer, even during a defensive impact.
+        effects::damage_source(battle, Some(EntityRef::Unit(hero)), Tag::Death, |battle| {
+            battle.splash_buildings(
+                x,
+                y,
+                4.0,
+                damage,
+                SplashBuildingsOptions {
+                    walls: true,
+                    ..Default::default()
+                },
+            );
+            battle.splash_units(
+                x,
+                y,
+                4.0,
+                damage,
+                true,
+                true,
+                SplashUnitsOptions {
+                    team: Team::Def,
+                    ..Default::default()
+                },
+            );
+        });
     }
     let kit = battle.unit(hero).kit.as_ref().expect("hero kit");
     if kit.phoenix && kit.pet_unit.is_some_and(|pet| battle.unit(pet).alive) {
@@ -1379,6 +1410,7 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
         let label = format!("{} ({})", u.name, equipment.join(" + "));
         battle.record_replay_event("ability", hx, hy, label);
     }
+    let pre_dash_facing = battle.unit(hero).extra.facing;
     for name in equipment {
         let level = battle
             .unit(hero)
@@ -1391,7 +1423,14 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
             "Giant Arrow" => {
                 let ability = battle.catalog.equipment_ability(&name, &level);
                 let damage = game_float(ability, "Damage");
-                line(battle, hero, target, 75.0, 1.0, damage);
+                line(
+                    battle,
+                    hero,
+                    target,
+                    75.0,
+                    clash_layout::tactical::air_opening::ARROW_RADIUS,
+                    damage,
+                );
             }
             "Spiky Ball" => {
                 let damage = col(battle, &name, &level, &["projectile damage"], 0.0);
@@ -1836,14 +1875,11 @@ fn activate_effect(battle: &mut Battle, hero: UnitRef, on_ko: bool) {
                 let damage = game_float(ability, "ActAsPenetratingDamage");
                 start_dash(battle, hero, damage);
             }
-            // heroes.py:877-893: Backpack's dash direction takes priority.
+            // Official August patch: Flame Blower always fires in Dragon Duke's
+            // pre-activation facing direction, even when paired with Rocket Backpack.
             "Flame Blower" => {
                 let damage = col(battle, &name, &level, &["ability damage"], 0.0);
-                let unit = battle.unit(hero);
-                let direction = unit
-                    .dash
-                    .as_ref()
-                    .map_or(unit.extra.facing, |dash| dash.direction);
+                let direction = pre_dash_facing;
                 battle.unit_mut(hero).extra.flame_direction = Some(direction);
                 let facing = crate::geom::py_atan2(direction.1, direction.0);
                 let half_angle = (60.0 * (std::f64::consts::PI / 180.0)) / 2.0;
@@ -2088,26 +2124,30 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
         "arrow" => {
             let (dx, dy) = pending.extra.direction.expect("Giant Arrow direction");
             let previous = pending.extra.travel;
-            let row = battle
-                .catalog
-                .game_data("projectiles", "QueenPierceProjectile", None);
-            let speed = game_int(row, "Speed", 0) as f64 / 100.0;
+            let speed = if pending.extra.speed > 0.0 {
+                pending.extra.speed
+            } else {
+                let row = battle
+                    .catalog
+                    .game_data("projectiles", "QueenPierceProjectile", None);
+                game_int(row, "Speed", 0) as f64 / 100.0
+            };
             let travel = pending
                 .extra
                 .length
                 .min((battle.t - pending.released_at.expect("Giant Arrow release")) * speed);
-            let targets: Vec<_> = battle
-                .buildings
-                .iter()
-                .map(|b| EntityRef::Building(b.id))
-                .chain(battle.walls.iter().map(|w| EntityRef::Wall(w.id)))
-                .chain(
-                    battle
-                        .defenders_pool()
-                        .map(|u| EntityRef::Unit(u.reference())),
-                )
-                .collect();
-            for target in targets {
+            let n_buildings = battle.buildings.len();
+            let n_walls = battle.walls.len();
+            let n_defenders = battle.defenders.len();
+            let total = n_buildings + n_walls + n_defenders;
+            for idx in 0..total {
+                let target = if idx < n_buildings {
+                    EntityRef::Building(battle.buildings[idx].id)
+                } else if idx < n_buildings + n_walls {
+                    EntityRef::Wall(battle.walls[idx - n_buildings].id)
+                } else {
+                    EntityRef::Unit(battle.defenders[idx - n_buildings - n_walls].reference())
+                };
                 if !battle.entity_alive(target) || pending.extra.visited.contains(&target) {
                     continue;
                 }
@@ -2138,15 +2178,23 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
                     && (px * dy - py * dx).abs() <= half + pending.radius
                 {
                     pending.extra.visited.push(target);
-                    let multiplier = if matches!(
-                        target,
-                        EntityRef::Building(id) if battle.building(id).key == "ad"
-                    ) {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    damage_target(battle, target, pending.damage * multiplier);
+                    if battle.params.arrow_building_damage
+                        || !matches!(target, EntityRef::Building(_))
+                    {
+                        let ad = matches!(target, EntityRef::Building(id) if battle.building(id).key == "ad");
+                        let amount =
+                            clash_layout::tactical::air_opening::arrow_damage(pending.damage, ad);
+                        damage_target(battle, target, amount);
+                    }
+                    if let EntityRef::Building(id) = target {
+                        let b = battle.building(id);
+                        let ad = !b.alive && b.key == "ad";
+                        let sweeper = !b.alive && b.key == "sweeper";
+                        if let Some(tel) = &mut battle.telemetry {
+                            tel.data.arrow_air_defense_kills += u32::from(ad);
+                            tel.data.arrow_sweeper_kills += u32::from(sweeper);
+                        }
+                    }
                 }
             }
             if travel < pending.extra.length {
@@ -2199,17 +2247,14 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
             let travel = 0.0_f64.max(at - pending.extra.last_at) * pending.extra.speed;
             let (dx, dy) = pending.extra.direction.expect("Dark Orb direction");
             // heroes.py:1076-1094: indirect hits include invisible targets.
-            let targets: Vec<_> = battle
-                .buildings
-                .iter()
-                .map(|b| EntityRef::Building(b.id))
-                .chain(
-                    battle
-                        .defenders_pool()
-                        .map(|u| EntityRef::Unit(u.reference())),
-                )
-                .collect();
-            for target in targets {
+            let n_buildings = battle.buildings.len();
+            let n_defenders = battle.defenders.len();
+            for idx in 0..(n_buildings + n_defenders) {
+                let target = if idx < n_buildings {
+                    EntityRef::Building(battle.buildings[idx].id)
+                } else {
+                    EntityRef::Unit(battle.defenders[idx - n_buildings].reference())
+                };
                 if pending.extra.visited.contains(&target) {
                     continue;
                 }
@@ -2361,9 +2406,14 @@ fn line(
         true,
         &unit.name,
     );
+    let row = battle
+        .catalog
+        .game_data("projectiles", "QueenPierceProjectile", None);
+    let speed = game_int(row, "Speed", 0) as f64 / 100.0;
     pending.extra.hero_impact = Some("arrow".to_owned());
     pending.extra.direction = Some((dx / magnitude, dy / magnitude));
     pending.extra.length = length;
+    pending.extra.speed = speed;
     pending.actor = Some(EntityRef::Unit(hero));
     battle.add_pending(pending);
 }
@@ -2586,7 +2636,8 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
         let target = EntityRef::Building(building.id);
         if building.alive
             && !dash.hit.contains(&target)
-            && building.edge_distance(unit.x, unit.y) <= 1.5
+            && building.edge_distance(unit.x, unit.y)
+                <= clash_layout::tactical::air_opening::BACKPACK_RADIUS
         {
             let damage = dash.damage;
             battle
@@ -2596,11 +2647,13 @@ pub fn dash_step(battle: &mut Battle, hero: UnitRef) {
                 .expect("active dash")
                 .hit
                 .push(target);
-            battle.hit_building(target, damage, None, "normal");
+            if battle.params.backpack_building_damage {
+                battle.hit_building(target, damage, None, "normal");
+            }
         }
     }
     let unit = battle.unit(hero);
-    for defender in battle.defenders_near(unit.x, unit.y, 1.5) {
+    for defender in battle.defenders_near(unit.x, unit.y, 1.0) {
         let dash = battle.unit(hero).dash.as_ref().expect("active dash");
         let target = EntityRef::Unit(defender);
         let unit = battle.unit(defender);
@@ -2804,7 +2857,19 @@ fn moving_auras(battle: &mut Battle, warden: UnitRef, members: Option<&[UnitRef]
     }
 }
 
-// O(N) aura update using a dense UnitId-indexed buffer instead of O(N^2) linear finds.
+// Clash of Titans balance changes cap both Warden gems. Rage Gem Aura
+// has TimeBetweenHitsMS=300 and BoostTimeMS=1000 in the spell table.
+pub(crate) const WARDEN_GEM_HOUSING_CAP: i64 = 260;
+const RAGE_GEM_PULSE_S: f64 = 0.3;
+const RAGE_GEM_DURATION_S: f64 = 1.0;
+
+fn has_rage_from(unit: &Unit, source: &StatusSource, t: f64) -> bool {
+    unit.extra
+        .rage_auras
+        .iter()
+        .any(|(key, (until, _))| key == source && t < *until)
+}
+
 pub fn apply_auras(battle: &mut Battle) {
     if battle.aura_sources.is_empty() && !battle.has_crown && !battle.any_active_aura {
         return;
@@ -2866,9 +2931,17 @@ pub fn apply_auras(battle: &mut Battle) {
             )
         } else {
             moving_auras(battle, reference, None);
-            let kit = battle.unit(reference).kit.as_ref();
+            let kit = battle.unit_mut(reference).kit.as_mut();
             let (percentage, cap, rage) = if let Some(kit) = kit {
-                (kit.life_gem_pct, kit.life_gem_cap, kit.rage_gem)
+                // Auras are evaluated before and after movement in the same tick.
+                // Refresh Rage only on its own clock. Tome and Life are independent.
+                let rage = if kit.rage_gem > 0.0 && t >= kit.next_rage_pulse {
+                    kit.next_rage_pulse = crate::geom::round6(t + RAGE_GEM_PULSE_S);
+                    kit.rage_gem
+                } else {
+                    0.0
+                };
+                (kit.life_gem_pct, kit.life_gem_cap, rage)
             } else {
                 (0.0, 0.0, 0.0)
             };
@@ -2881,7 +2954,6 @@ pub fn apply_auras(battle: &mut Battle) {
         let is_warden = unit.name_id == Name::GrandWarden;
         let (x, y) = (unit.x, unit.y);
         let source_id = StatusSource::Unit(reference.id);
-        const WARDEN_GEM_HOUSING_CAP: i64 = 260;
         let mut candidates: Vec<(i64, usize, UnitRef)> = Vec::new();
         if reference.team == Team::Atk && battle.buckets_initialized && !battle.buckets_dirty {
             for ally in battle.attackers_near_iter(x, y, radius) {
@@ -2938,13 +3010,20 @@ pub fn apply_auras(battle: &mut Battle) {
             }
         }
         if rage != 0.0 {
-            let mut used_housing = 0_i64;
+            // Preserve the remaining boost after exit. Reserve those slots until
+            // expiry and refresh existing recipients without charging them twice.
+            let mut used_housing: i64 = combatants
+                .iter()
+                .map(|&ally| battle.unit(ally))
+                .filter(|u| u.alive && has_rage_from(u, &source_id, t))
+                .map(crate::traps::housing)
+                .sum();
             for &(housing, _, ally) in &candidates {
                 let unit = battle.unit(ally);
                 if unit.name_id == Name::RuinWitch {
                     continue;
                 }
-                if is_warden {
+                if is_warden && !has_rage_from(unit, &source_id, t) {
                     if used_housing + housing > WARDEN_GEM_HOUSING_CAP {
                         continue;
                     }
@@ -2953,7 +3032,7 @@ pub fn apply_auras(battle: &mut Battle) {
                 let increase = if unit.is_hero { rage / 2.0 } else { rage };
                 if increase != 0.0 {
                     let unit = battle.unit_mut(ally);
-                    let value = (t + 1.0, increase);
+                    let value = (crate::geom::round6(t + RAGE_GEM_DURATION_S), increase);
                     if let Some((_, old)) = unit
                         .extra
                         .rage_auras
@@ -3316,9 +3395,6 @@ pub fn guardian_check(catalog: std::sync::Arc<crate::catalog::Catalog>) -> Resul
     println!("guardian-check: {cases} declared synthetic fixtures passed");
     Ok(())
 }
-
-// heroes.py:1348-1350: defenders have no abilities or equipment in Python.
-pub fn defending_hero_ability(_battle: &mut Battle, _unit: UnitRef) {}
 
 // heroes.py:1532-1571: Lavaloon bombs share troop damage and attack modifiers.
 pub fn summon_tick(battle: &mut Battle, unit: UnitRef) -> bool {
@@ -3712,6 +3788,9 @@ fn resume_timers(unit: &mut Unit, now: f64) {
         if kit.heal_until != 0.0 {
             kit.heal_until += elapsed;
         }
+        if kit.next_rage_pulse != 0.0 {
+            kit.next_rage_pulse += elapsed;
+        }
         if kit.next_meteor != 0.0 {
             kit.next_meteor += elapsed;
         }
@@ -3779,4 +3858,65 @@ pub fn portal_redeploy(battle: &mut Battle, x: f64, y: f64) {
     ]);
     battle.portal_stash.clear();
     battle.rebuild_buckets();
+}
+
+#[cfg(test)]
+mod air_opening_tests {
+    use super::*;
+    use crate::state::BuildingId;
+
+    #[test]
+    fn giant_arrow_doubles_only_against_air_defense_and_only_once() {
+        for (key, expected) in [("ad", 0.), ("sweeper", 450.), ("st", 450.), ("gs", 450.)] {
+            let mut b = crate::test_support::battle();
+            let id = BuildingId(0);
+            let target = b.building_mut(id);
+            target.key = key.to_owned();
+            target.hp = 1950.;
+            let (x, y) = (target.x, target.y);
+            let queen = b.spawn("Archer Queen", Team::Atk, x - 4., y, Default::default());
+            line(
+                &mut b,
+                queen,
+                Some(EntityRef::Building(id)),
+                75.,
+                0.5,
+                1500.,
+            );
+            for tick in 1..=25 {
+                b.t = tick as f64 * b.dt;
+                b.resolve_pending();
+            }
+            assert_eq!(b.building(id).hp, expected, "{key}");
+        }
+    }
+
+    fn trial(arrow: bool, backpack: bool) -> (f64, f64, f64, f64) {
+        let mut b = crate::test_support::battle();
+        b.params.arrow_building_damage = arrow;
+        b.params.backpack_building_damage = backpack;
+        let id = BuildingId(0);
+        let target = b.building(id);
+        let (x, y) = (target.x, target.y);
+        b.building_mut(id).hp = 5000.;
+        let queen = b.spawn("Archer Queen", Team::Atk, x - 4., y, Default::default());
+        line(&mut b, queen, Some(EntityRef::Building(id)), 75., 1., 300.);
+        b.t = 1.;
+        b.resolve_pending();
+        let after_arrow = b.building(id).hp;
+        let duke = b.spawn("Dragon Duke", Team::Atk, x - 1., y, Default::default());
+        start_dash(&mut b, duke, 500.);
+        dash_step(&mut b, duke);
+        let u = b.unit(duke);
+        (after_arrow, b.building(id).hp, u.x, u.y)
+    }
+
+    #[test]
+    fn opening_probes_isolate_structure_hits_and_preserve_dash_motion() {
+        let (hp, remaining, x, y) = trial(true, true);
+        assert_eq!((hp, remaining), (4700., 4200.));
+        assert_eq!(trial(false, true), (5000., 4500., x, y));
+        assert_eq!(trial(true, false), (4700., 4700., x, y));
+        assert_eq!(trial(false, false), (5000., 5000., x, y));
+    }
 }

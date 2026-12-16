@@ -23,6 +23,7 @@ impl BaseGenome {
     /// Apply a focused, domain-meaningful mutation to produce a child base candidate.
     pub fn mutate(&self, rng: &mut Rng64) -> (Self, MutationKind) {
         let mut child = self.clone();
+        child.separate_openings();
         let roll = rng.next_usize(100);
         let kind = match roll {
             0..=17 => {
@@ -30,7 +31,10 @@ impl BaseGenome {
                 match rng.next_usize(4) {
                     0 => child.core_w_delta = rng.range_i32(-1, 1),
                     1 => child.core_h_delta = rng.range_i32(-1, 1),
-                    2 => child.channel_width = if child.channel_width == 2 { 3 } else { 2 },
+                    2 if child.style == ArchStyle::Procedural && child.open_mouth_mask != 0 => {
+                        child.channel_width = 5 - child.channel_width;
+                    }
+                    2 => child.divider_mask ^= 1 << rng.next_usize(3),
                     _ => {
                         child.shift_x = rng.range_i32(-1, 1);
                         child.shift_y = rng.range_i32(-1, 1);
@@ -46,7 +50,7 @@ impl BaseGenome {
                 // Toggle 1-2 open C-compartment mouths (alters SWB & Rule-of-3 pathing!)
                 let bit = 1_u16 << rng.next_usize(5);
                 child.open_mouth_mask ^= bit;
-                if rng.chance(0.35) {
+                if child.style != ArchStyle::Procedural && rng.chance(0.35) {
                     child.rotation = (child.rotation + rng.range_i32(1, 3) as u8) & 3;
                 }
                 MutationKind::OpenMouths
@@ -54,11 +58,11 @@ impl BaseGenome {
             33..=54 => {
                 // Re-pack building slots / storage-interior balance / minor-defense integration
                 child.slot_seed = rng.next_u64();
-                if rng.chance(0.4) {
-                    child.interior_storages = rng.range_i32(3, 5) as usize;
+                if rng.chance(0.45) {
+                    child.interior_storages = rng.range_i32(5, 9) as usize;
                 }
-                if rng.chance(0.4) {
-                    child.interior_minor_defs = rng.range_i32(3, 7) as usize;
+                if rng.chance(0.45) {
+                    child.interior_minor_defs = rng.range_i32(5, 9) as usize;
                 }
                 MutationKind::BuildingSlots
             }
@@ -141,8 +145,13 @@ impl BaseGenome {
             }
             _ => {
                 // Style exploration jump preserving defensive setup preferences
-                let next_style = ArchStyle::ALL[rng.next_usize(ArchStyle::ALL.len())];
-                child.style = next_style;
+                if child.style == ArchStyle::Procedural {
+                    child.divider_mask = rng.next_u64() as u16;
+                    child.partition_salt = Some(rng.next_u64() as u16);
+                    child.open_mouth_mask = 1 << rng.next_usize(5);
+                } else {
+                    child.style = ArchStyle::ALL[rng.next_usize(ArchStyle::ALL.len())];
+                }
                 child.slot_seed = rng.next_u64();
                 child.trap_seed = rng.next_u64();
                 MutationKind::StyleJump
@@ -158,6 +167,7 @@ impl BaseGenome {
     /// adjust C-mouths, Inferno/Spell Towers, and Ground Smash traps!
     pub fn mutate_counter_archetype(&self, worst_archetype: &str, rng: &mut Rng64) -> Self {
         let mut child = self.clone();
+        child.separate_openings();
         let lower = worst_archetype.to_ascii_lowercase();
         if lower.contains("dragon")
             || lower.contains("totem")
@@ -167,11 +177,16 @@ impl BaseGenome {
         {
             child.trap_strategy = TrapStrategy::AntiAirBlimp;
             child.trap_seed = rng.next_u64();
-            if rng.chance(0.55) {
-                child.inferno_singles = rng.range_i32(1, 3) as u8;
+            if rng.chance(0.75) {
+                // Multi-Infernos shred Sky Wagon Minions, Cloned Balloons, Boogers & Dragons
+                // simultaneously even while Totems absorb single-target locks!
+                child.inferno_singles = if rng.chance(0.80) { 0 } else { 1 };
             }
-            if rng.chance(0.45) {
-                child.xbow_air_count = rng.range_i32(2, 4) as u8;
+            if rng.chance(0.75) {
+                child.xbow_air_count = 4;
+            }
+            if child.include_crafting && rng.chance(0.5) {
+                child.crafting = CraftingChoice::Cake;
             }
             // Actively re-aim Air Sweepers and Firespitters against air corridors
             let fs_dirs = [Mode::N, Mode::E, Mode::S, Mode::W];
@@ -193,27 +208,24 @@ impl BaseGenome {
                 let fi = rng.next_usize(2);
                 child.firespitter_dirs[fi] = Some(fs_dirs[rng.next_usize(4)]);
             }
-            if rng.chance(0.55) {
-                child.spell_towers = if child.allow_eq_tower {
-                    match rng.next_usize(4) {
-                        0 => SpellTowerPair::RageEq,
-                        1 => SpellTowerPair::EqRage,
-                        2 => SpellTowerPair::DoubleRage,
-                        _ => SpellTowerPair::InvisRage,
-                    }
-                } else {
-                    match rng.next_usize(3) {
-                        0 => SpellTowerPair::DoubleRage,
-                        1 => SpellTowerPair::InvisRage,
-                        _ => SpellTowerPair::RagePoison,
-                    }
+            if rng.chance(0.70) {
+                // Poison & Rage Spell Towers ignore Totems and cripple Dragons / Cloned Balloons!
+                child.spell_towers = match rng.next_usize(5) {
+                    0 => SpellTowerPair::DoublePoison,
+                    1 => SpellTowerPair::RagePoison,
+                    2 => SpellTowerPair::PoisonRage,
+                    3 => SpellTowerPair::DoubleRage,
+                    _ => SpellTowerPair::InvisPoison,
                 };
             }
-            if rng.chance(0.45) {
-                child.cc = match rng.next_usize(3) {
-                    0 => CcPreset::IceSuperMinionHh,
-                    1 => CcPreset::HoundHeadhunter,
-                    _ => CcPreset::DualIceFurnace,
+            if rng.chance(0.70) {
+                // True air-killing CCs (Super Minions, Super Dragon, Lava Hound) instead of ground stalls
+                child.cc = match rng.next_usize(5) {
+                    0 => CcPreset::TripleSuperMinionHh,
+                    1 => CcPreset::IceSuperMinionHh,
+                    2 => CcPreset::SuperMinionDragonHh,
+                    3 => CcPreset::SuperDragonIce,
+                    _ => CcPreset::HoundHeadhunter,
                 };
             }
             if rng.chance(0.4) {
@@ -237,19 +249,25 @@ impl BaseGenome {
                     SpellTowerPair::DoubleInvis
                 };
             }
-        } else if lower.contains("root")
+        } else if lower.contains("meteor")
+            || lower.contains("root")
             || lower.contains("thrower")
             || lower.contains("yeti")
             || lower.contains("bowler")
             || lower.contains("witch")
         {
-            child.trap_strategy = if rng.chance(0.5) {
+            child.trap_strategy = if rng.chance(0.55) {
                 TrapStrategy::AntiGroundSmash
             } else {
                 TrapStrategy::BaitedThAmbush
             };
             child.trap_seed = rng.next_u64();
             child.open_mouth_mask ^= 1_u16 << rng.next_usize(4);
+            // Against high-HP Meteor Golems, mix in 1-2 Single Infernos & Ground X-Bows!
+            if lower.contains("meteor") && rng.chance(0.6) {
+                child.inferno_singles = rng.range_i32(1, 2) as u8;
+                child.xbow_air_count = rng.range_i32(1, 2) as u8;
+            }
             if rng.chance(0.5) {
                 child.cc = if rng.chance(0.5) {
                     CcPreset::TripleIceGolemHh

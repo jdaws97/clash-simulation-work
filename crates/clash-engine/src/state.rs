@@ -10,7 +10,7 @@ use crate::catalog::{Catalog, UnitSpec};
 use crate::fast_hash::FastMap as HashMap;
 use crate::geom::{edge_distance, py_hypot};
 use crate::grid::Grid;
-use crate::labels::{Name, Tag};
+use crate::labels::{Name, Special, Tag};
 use crate::pyrandom::PyRandom;
 use crate::shared::SharedVec;
 use crate::source::Source;
@@ -326,6 +326,7 @@ pub struct UnitExtra {
     pub last_damage_source: Option<EntityRef>,
     pub pushed_at: Option<f64>,
     pub pushed_until: f64,
+    pub push_vel: (f64, f64),
     pub target_killed_cooldown: f64,
     pub patrol_state: Option<String>,
     pub spin_position: Option<SpinPosition>,
@@ -477,6 +478,7 @@ impl Default for UnitExtra {
             last_damage_source: None,
             pushed_at: None,
             pushed_until: 0.0,
+            push_vel: (0.0, 0.0),
             target_killed_cooldown: 0.0,
             patrol_state: None,
             spin_position: None,
@@ -925,6 +927,16 @@ pub struct UnitCache {
     pub heal_rate: f64,
     pub hero_heal_rate: f64,
     pub beam_dps: [Option<f64>; 3],
+    pub hp_loss_per_tick: f64,
+    pub hp_loss_interval: f64,
+    pub self_aoe_center: bool,
+    pub proj_speed: f64,
+    pub proj_start_offset: f64,
+    pub target_killed_cooldown: f64,
+    pub burst_shots: i64,
+    pub burst_shot_gap: f64,
+    pub burst_interval: f64,
+    pub populated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1201,6 +1213,40 @@ impl Wall {
 
 impl Unit {
     pub fn populate_cache(&mut self, catalog: &Catalog) {
+        self.cache.populated = true;
+        // Precompute hot per-tick & per-attack CSV fields once at spawn.
+        let row = catalog.game_unit_data(&self.name, self.level.as_ref());
+        self.cache.self_aoe_center = row
+            .get("SelfAsAoeCenter")
+            .is_some_and(|value| value.str() == "TRUE");
+        let loss_hp = crate::catalog::game_int(row, "LoseHpPerTick", 0) as f64;
+        let loss_int = crate::catalog::game_int(row, "LoseHpInterval", 0) as f64 / 1000.0;
+        if loss_hp > 0.0 && loss_int > 0.0 {
+            self.cache.hp_loss_per_tick = loss_hp;
+            self.cache.hp_loss_interval = loss_int;
+        }
+        self.cache.target_killed_cooldown =
+            crate::catalog::game_int(row, "TargetKilledCooldownTimer", 0) as f64 / 1000.0;
+        if let Some(proj_name) = row.get("Projectile").map(crate::json::Json::str) {
+            if !proj_name.is_empty() {
+                let pdata = catalog.game_data("projectiles", proj_name, None);
+                let spd = crate::catalog::game_int(pdata, "Speed", 0);
+                if spd > 0 {
+                    self.cache.proj_speed = spd as f64 / 100.0;
+                    self.cache.proj_start_offset =
+                        crate::catalog::game_int(pdata, "StartOffset", 0) as f64 / 100.0;
+                }
+            }
+        }
+        if self.spec.has_special(Special::Burst) {
+            let raw = catalog.stats.attrs(&self.name).at("raw");
+            self.cache.burst_shots =
+                crate::stats::num(raw.at("Shots per Burst"), None).unwrap_or(1.0) as i64;
+            self.cache.burst_shot_gap =
+                crate::stats::num(raw.at("Time Between Shots"), None).unwrap_or(self.interval);
+            self.cache.burst_interval =
+                crate::stats::num(raw.at("Time Between Bursts"), None).unwrap_or(self.interval);
+        }
         let Some(level) = self.level.as_ref() else {
             return;
         };
@@ -1213,26 +1259,8 @@ impl Unit {
                 self.cache.apprentice_aura_pct = val / 100.0;
             }
         }
-        if self.name_id == Name::GrandWarden && self.team == Team::Def {
-            // Defending Grand Warden statue grants passive Life Aura HP boost to nearby
-            // defending heroes and CC troops, scaled cleanly from catalog Life Gem rows.
-            let warden_lv = match level {
-                Level::Int(lv) => *lv,
-                Level::Text(_) => 1,
-            };
-            let gem_lv = Level::Int((warden_lv / 10).clamp(1, 9));
-            let pct = catalog
-                .stats
-                .get_fragments("Life Gem", &gem_lv, &["% hp increase"], Some(50.0))
-                .unwrap_or(50.0)
-                / 100.0;
-            let cap = catalog
-                .stats
-                .get_fragments("Life Gem", &gem_lv, &["max hp increase"], Some(640.0))
-                .unwrap_or(640.0);
-            self.cache.defending_warden_aura_pct = pct;
-            self.cache.defending_warden_aura_cap = cap;
-        }
+        // Post-TH16 Hero Equipment update: defending heroes have no equipment passives or auras
+        // (Life Gem is offensive-only), so defending Grand Warden statue grants 0% Life Aura.
         if matches!(self.name_id, Name::Healer | Name::Druid) {
             let (rate_key, hero_key) = if self.name_id == Name::Healer {
                 ("Healing per Pulse", "HPP on Heroes")
@@ -1771,6 +1799,7 @@ pub struct Battle {
     pub spatial: Arc<crate::compiled::StaticSpatialGrid>,
     pub spatial_scratch: Vec<usize>,
     pub aura_dense_scratch: Vec<(f64, f64)>,
+    pub pending_due_scratch: Vec<Pending>,
     pub min_pending_at: f64,
     pub pending_seq: u64,
     pub replay: Option<crate::replay::ReplayRecorder>,

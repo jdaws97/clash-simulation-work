@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TH17 · Layout book</title>
+<style>
+*{box-sizing:border-box}
+body{background:#101b22;color:#ecf2f6;font:15px/1.45 system-ui,sans-serif;margin:0 auto;max-width:1460px;padding:22px}
+header,nav,.tools,.line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+nav,.tools{justify-content:flex-start}
+h1,h2,p{margin:0 0 10px}h1{font-size:clamp(24px,3vw,36px);letter-spacing:-1px}h2{font-size:19px}
+small,.muted{color:#aec2ce}small{font-size:13px}
+header{border-bottom:1px solid #36505d;padding-bottom:12px;margin-bottom:15px}
+strong,.tag{color:#8fe1ce}.tag{letter-spacing:2px;font-size:12px;font-weight:bold}
+button,select{font:inherit;font-size:14px;color:inherit;background:#233947;border:1px solid #3c5664;border-radius:7px;padding:7px 12px;cursor:pointer}
+button:hover,select:hover{border-color:#aaddce}button[aria-pressed=true]{background:#93e1cd;color:#12262c;border-color:#93e1cd;font-weight:700}
+main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;align-items:start}
+article{background:#192a34;border:1px solid #2e4653;border-radius:12px;padding:16px;margin-bottom:14px}
+#viewport{overflow:auto;max-height:92vh;margin-top:10px;border-radius:10px}
+svg{display:block;width:100%;background:#172831}svg text{pointer-events:none;user-select:none;font-family:system-ui,sans-serif;font-weight:650}
+#status{padding:10px;background:#253d49;min-height:42px;border-radius:0 0 8px 8px}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 3px;border-bottom:1px solid #33505f}td:first-child,th:first-child{text-align:left}th{color:#b4cdd8}
+tr[data-pick]{cursor:pointer}tr.active,tr[data-pick]:hover{color:#8fe1ce;background:#25414a}
+.warning{color:#ffc38a}summary{cursor:pointer;margin:8px 0;color:#a6ddff}
+#legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:6px;margin-top:14px}
+#legend button{text-align:left;font-size:13px;padding:5px 8px}
+@media(max-width:980px){main{grid-template-columns:1fr}body{padding:12px}#legend{grid-template-columns:repeat(2,1fr)}}
+@media print{body{padding:0}main{display:block}button,select,nav,#status{display:none}#viewport{max-height:none}svg{max-height:80vh}article{break-inside:avoid}}
+</style>
+<header><div><div class="tag">CLASH LAB &nbsp; / &nbsp; TOWN HALL 17</div><h1>Layout book</h1></div><nav id="picks"></nav></header>
+<main>
+<section>
+<div class="line"><div class="tools" id="layers"></div><div class="tools"><button id="view" aria-pressed="false">Diamond</button><button id="zoom">Zoom 2×</button><button id="clear">Clear highlight</button></div></div>
+<div id="viewport"><svg id="map" role="img" aria-label="44 by 44 tile plan" viewBox="-1.4 -1.4 46 46"></svg></div>
+<div id="status" aria-live="polite"></div>
+<details open><summary>Find a building or trap</summary><div id="legend"></div></details>
+</section>
+<aside>
+<article><div id="name" class="tag"></div><h2 id="title"></h2><p id="plan"></p><div id="changes"></div>
+<p id="cc"></p><div id="settings"></div></article>
+<article><h2>Simulator results</h2><p class="muted">War triples conceded by attacker level. Compare the results before choosing which to build.</p>
+<div id="compare"></div><p id="survival" style="margin-top:12px"></p>
+<p style="margin-top:10px"><small>Lower triple rates favor the base. The last column shows average defender trophies <span id="mix">in ranked tests across all tiers</span>. Higher is better.</small></p>
+<div id="trials"></div><div id="danger" class="warning"></div>
+<div id="probes"></div><details><summary>See every attack</summary><div id="threats"></div></details>
+</article>
+<article><h2>Build by hand</h2>
+<p>Start with walls. In square view count from the upper left at (1, 1). X increases rightward, Y downward. In diamond view start at the top and count X down-right and Y down-left. Darker grid lines mark five tiles. Tap a footprint to inspect its top-left tile and size.</p>
+<p>Add defenses and banners, then the remaining buildings. Set the modes and match the arrows on the grid. Finish with traps. KA is an air skeleton trap and KG is ground. Check the roster against your village.</p>
+<small>These are experimental layouts. <span id="budget"></span> Repeated attacks can share a plan. The results measure simulated counters and cannot predict live hold rates. TH19 uses adapted TH18 armies with higher levels and extra Clan Castle space. Squad attacks and some newer abilities are missing. Ranked assumes no Legend modifiers.</small>
+</article>
+</aside>
+</main>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id);
+const labels=data.labels||{war:'War',cwl:'CWL',ranked:'Ranked'};
+for(const key in data.picks)if(!labels[key])labels[key]=key.replace('prior','Rule ').replace('critic','ML ');
+const names={th:'TH Town Hall',cc:'CC Clan Castle',mono:'MON Monolith',scatter:'SC Scattershot',firespitter:'FS Firespitter',mgt:'MG Multi-Gear Tower',ad:'AD Air Defense',xbow:'XB X-Bow',gs:'GS Gold Storage',es:'ES Elixir Storage',ds:'DS Dark Elixir Storage',ric:'RCN Ricochet Cannon',mat:'MA Multi-Archer Tower',bt:'BT Bomb Tower',wt:'WT Wizard Tower',at:'AT Archer Tower',mortar:'MO Mortar',lab:'LAB Laboratory',barracks:'BR Barracks',dbarracks:'DB Dark Barracks',sf:'SF Spell Factory',dsf:'DF Dark Spell Factory',pethouse:'PH Pet House',smith:'BS Blacksmith',helper:'HH Helper Hut',dd:'DR Dark Elixir Drill',gm:'GM Gold Mine',ec:'EC Elixir Collector',squad:'SQ Squad Barracks',camp:'AC Army Camp',workshop:'WS Workshop',herohall:'HALL Hero Hall',inferno:'IT Inferno Tower',st:'ST Spell Tower',sweeper:'AS Air Sweeper',bh:'BH Builder’s Hut',banner:'HB Hero Banner',tesla:'HT Hidden Tesla',bob:'BO B.O.B’s Hut',giga:'GG Giga Bomb',giant:'GB Giant Bomb',bomb:'B Bomb',airbomb:'A Air Bomb',seeking:'M Seeking Air Mine',skeleton:'K Skeleton Trap',tornado:'T Tornado Trap',spring:'S Spring Trap'};
+const compass=['N','NE','E','SE','S','SW','W','NW'];
+const glyphs='↑↗→↘↓↙←↖';
+const modes={both:'Air & ground',ground:'Ground',air:'Air',eq:'Earthquake',invis:'Invisibility',single:'Single',multi:'Multi',poison:'Poison',rage:'Rage',long:'Long',short:'Short'};
+const misc='lab barracks dbarracks sf dsf pethouse smith helper dd gm ec squad camp workshop herohall bob'.split(' ');
+const colors=['#516c7e','#e5ab62','#88d0b9','#90b8da','#d4a6e4','#fc857f'];
+const avg=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
+const pct=v=>(v*100).toFixed(1)+'%';
+const table=(headers,rows)=>'<table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+const cells=xs=>xs.map(x=>'<td>'+x+'</td>').join('');
+const group=k=>['th','cc','mono','scatter','firespitter','inferno','st'].includes(k)?1:['gs','es','ds'].includes(k)?2:misc.includes(k)?0:k==='banner'?4:3;
+let pick=data.start||'cwl',layer='All',highlight='',zoom=false,diamond=false;
+function draw(){
+ const r=data.bases[data.picks[pick]],l=r.layout;
+ const arrows=Object.fromEntries(compass.map((m,i)=>[m,glyphs[(i+Number(diamond))%8]]));
+ const tiles=new Map(), counts={},settings=[];
+ $('map').setAttribute('viewBox',diamond?'-47 -3 94 72':'-1.4 -1.4 46 46');
+ let svg='<g id="field"'+(diamond?' transform="matrix(1 .72 -1 .72 0 0)"':'')+'>',hi=0;
+ const rect=(x,y,w,h,c,stroke='none',sw=0,rad=0)=>svg+='<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+rad+'" fill="'+c+'" stroke="'+stroke+'" stroke-width="'+sw+'"/>';
+ const text=(x,y,v,size,color='#10222b')=>svg+='<text '+(diamond?'transform="translate('+x+' '+y+') matrix(.50 -.50 .69 .69 0 0) translate('+(-x)+' '+(-y)+')" ':'')+'x="'+x+'" y="'+y+'" font-size="'+size+'" text-anchor="middle" dominant-baseline="central" fill="'+color+'">'+v+'</text>';
+ rect(0,0,44,44,'#203a3e');
+ for(let i=0;i<=44;i++){
+  let w=i%5===0?.066:.024,c=i%5===0?'#638484':'#3b595b';
+  rect(i-w/2,0,w,44,c);rect(0,i-w/2,44,w,c);
+  if(i<44){text(i+.5,-.63,i+1,.58,'#bfdbde');text(-.74,i+.5,i+1,.58,'#bfdbde')}
+ }
+ for(const [x,y] of l.walls){rect(x+.025,y+.025,.95,.95,'#e4ece4','#b9cbc8',.025,.12);tiles.set(x+','+y,'Wall · '+(x+1)+', '+(y+1))}
+ for(const [items,trap] of [[l.buildings,false],[l.traps,true]]) for(const b of items){
+  const {x,y,key:k,mode:m}=b,g=trap?5:group(k);
+  const size=trap?(['giga','giant'].includes(k)?2:1):['th','camp','workshop','herohall'].includes(k)?4:['inferno','st','sweeper','bh','banner','tesla','bob'].includes(k)?2:3;
+  const hero=k==='banner'?l.heroes[hi++]:'', title=hero||names[k].split(' ').slice(1).join(' ');
+  const tag=hero?hero.split(' ').map(w=>w[0]).join(''):k==='skeleton'?(m==='air'?'KA':'KG'):names[k].split(' ')[0];
+  const mode=m?(modes[m]||m):'';
+  const id=hero||k;
+  counts[id]=(counts[id]||0)+1;
+  const point=(x+1)+', '+(y+1);
+  if(hero||m)settings.push('<tr>'+cells([title,point,mode+(arrows[m]?' '+arrows[m]:'')])+'</tr>');
+  if(layer==='Walls'||(layer==='Defenses'&&(trap||g===0||g===2))||(layer==='Buildings'&&trap))continue;
+  const dim=highlight?highlight!==id:layer==='Traps'&&!trap;
+  if(dim)svg+='<g opacity="0.22">';
+  const color=trap?(k==='seeking'||k==='airbomb'||m==='air'?'#ffa8bc':'#ff885d'):colors[g];
+  rect(x+.055,y+.055,size-.11,size-.11,color,id===highlight?'#ffff6c':'#142836',id===highlight?.15:.045,trap?.36:.2);
+  const cx=x+size/2,cy=y+size/2;
+  const sub=arrows[m]||({both:'A+G',ground:'G',single:'S',multi:'M',long:'L',short:'S',eq:'EQ',invis:'INV',rage:'R',poison:'P'}[m]);
+  text(cx,cy-(sub&&size>1?.39:0),tag,size===1?(tag.length>1?.51:.64):Math.min(.85,1.38*size/tag.length));
+  if(sub&&size>1)text(cx,cy+.43,sub,arrows[m]?.92:.57);
+  if(dim)svg+='</g>';
+  for(let u=x;u<x+size;u++)for(let v=y;v<y+size;v++)tiles.set(u+','+v,[title,mode,'('+point+')',size+' × '+size,'Level '+(hero?l.hero_levels[hero]:l.levels[(trap?'trap:':'')+k])].filter(Boolean).join(' · '));
+ }
+ if(layer==='Coverage'){
+  svg+='<g pointer-events="none">';
+  for(const b of l.buildings){
+   const {key:k,mode:m}=b;
+   if(k==='st'){
+    const color={invis:'#adf8ff',rage:'#f9a1ff',poison:'#ffb264',eq:'#ffdf76'}[m];
+    const radius={invis:4.5,rage:5,poison:9,eq:9}[m];
+    svg+='<circle cx="'+(b.x+1)+'" cy="'+(b.y+1)+'" r="'+radius+'" stroke="'+color+'" fill="'+color+'" fill-opacity=".10" stroke-width=".15" '+(radius===9?'stroke-dasharray=".35 .2"':'')+'/>';
+   }
+   if(k==='firespitter'||k==='sweeper'){
+    const sweep=k==='sweeper',reach=sweep?15:16,half=sweep?52.5:75;
+    const color=sweep?'#95eaff':'#ff9968',cx=b.x+(sweep?1:1.5),cy=b.y+(sweep?1:1.5);
+    const angle=compass.indexOf(m)*45-90;
+    const end=d=>[cx+reach*Math.cos(d*Math.PI/180),cy+reach*Math.sin(d*Math.PI/180)].join(' ');
+    svg+='<path d="M '+cx+' '+cy+' L '+end(angle-half)+' A '+reach+' '+reach+' 0 0 1 '+end(angle+half)+' Z" fill="'+color+'" fill-opacity=".09" stroke="'+color+'" stroke-width=".11"/>';
+   }
+  }
+  svg+='</g>';
+ }
+ if(layer==='Opening' && r.opening){
+  const p=r.opening;
+  const ray=([x,y],[dx,dy],color)=>{
+   const length=Math.hypot(dx,dy);
+   const end=[x+70*dx/length,y+70*dy/length];
+   svg+='<line x1="'+x+'" y1="'+y+'" x2="'+end[0]+'" y2="'+end[1]+'" stroke="'+color+'" stroke-width=".24" stroke-dasharray=".72 .22"/>';
+   svg+='<circle cx="'+x+'" cy="'+y+'" r=".45" fill="'+color+'" stroke="#071318" stroke-width=".1"/>';
+  };
+  ray(p.queen,p.direction,'#94f8ff');
+  ray(p.duke,[22-p.duke[0],22-p.duke[1]],'#ffaf54');
+  for(const {center:[x,y],combined} of p.removed){
+   svg+='<circle cx="'+x+'" cy="'+y+'" r="1.46" fill="none" stroke="'+(combined?'#ffff86':'#fff')+'" stroke-width=".18"/>';
+  }
+ }
+ $('map').innerHTML=svg+'</g>';
+ $('map').onclick=e=>{
+  const pt=new DOMPoint(e.clientX,e.clientY).matrixTransform($('field').getScreenCTM().inverse());
+  const x=Math.floor(pt.x),y=Math.floor(pt.y);
+  if(x>=0&&y>=0&&x<44&&y<44)$('status').textContent=tiles.get(x+','+y)||'Empty on this layer · ('+(x+1)+', '+(y+1)+')';
+ };
+ $('status').textContent=highlight?(names[highlight]||highlight)+' × '+counts[highlight]:'325 walls  ·  '+l.buildings.length+' buildings  ·  '+l.traps.length+' traps  ·  '+r.audit.closed_compartments+' compartments';
+ $('settings').innerHTML='<details open><summary>Heroes and modes</summary>'+table(['Placement','X, Y','Setting'],settings)+'</details>';
+ $('cc').innerHTML='<strong>Clan Castle</strong><br>'+l.cc_troops.map(c=>c.count+' × '+c.name).join(' • ');
+ $('title').textContent=data.labels?.[pick]||(r.style==='split-twin-rage'?'split-core':r.style).split('-').map(w=>w[0].toUpperCase()+w.slice(1)).join(' ');
+ $('name').textContent='TH17  /  '+r.id;
+ $('plan').textContent=data.comments?.[pick]||{war:'War shortlist. Screened against the strongest same-level counters.',cwl:'CWL shortlist. Screened to reduce stars conceded against higher Town Halls.',ranked:'Ranked shortlist. Screened for defender trophies, with Town Hall survival as a tiebreaker.'}[pick]||(pick.startsWith('critic')?'Shortlisted by the neural model. ':'Shortlisted by geometry. ')+'Advanced on simulated War and CWL scores.';
+ function buttons(el,keys,caption,selected,click){
+  $(el).replaceChildren(...keys.map(k=>{const b=document.createElement('button');b.textContent=caption(k);b.setAttribute('aria-pressed',k===selected);b.onclick=()=>{click(k);if(layer==='Opening'&&!data.bases[data.picks[pick]].opening)layer='All';draw()};return b}));
+ }
+ buttons('picks',Object.keys(labels),k=>labels[k],pick,k=>{pick=k;highlight=''});
+ buttons('layers',['All','Walls','Defenses','Buildings','Traps','Coverage',...(r.opening?['Opening']:[])],k=>k,layer,k=>{layer=k;highlight=''});
+ if(layer==='Opening' && r.opening)$('status').textContent='Visible scout estimate · cyan Giant Arrow, orange Rocket Backpack. Rings mark '+r.opening.removed.length+' projected removals. Yellow needs both hits. Walking and retargeting can change the paths.';
+ if(layer==='Coverage')$('status').textContent='Approximate arcs for Sweepers (blue) and Firespitters (orange). Solid rings show Rage or Invisibility. Dashed rings show Poison or Earthquake trigger range. Compass labels use square view.';
+ if(r.focus)$('mix').textContent='against TH18 and TH19. Both formats weight Dragons 45%, Throwers 40% and RC Roots 15%';
+ buttons('legend',Object.keys(counts),k=>(names[k]||k.split(' ').map(w=>w[0]).join(' ')+' '+k)+' × '+counts[k],highlight,k=>{highlight=k===highlight?'':k;layer='All'});
+ $('compare').innerHTML=table(['Pick','TH17','TH18','TH19','Ranked'],Object.keys(labels).map(k=>{
+  const v=data.bases[data.picks[k]],war=v.war.flatMap(x=>x.per_army);
+  const rates=v.focus?.war??['th17_war','th18_dip','th19_dip'].map(t=>avg(war.filter(a=>a.tier===t).map(a=>a.three_star_rate)));
+  const trophies=v.focus?.trophies??avg(v.dip_runs??v.ranked.map(x=>x.defender_trophies));
+  return '<tr data-pick="'+k+'" class="'+(k===pick?'active':'')+'">'+cells([labels[k],...rates.map(pct),trophies.toFixed(2)])+'</tr>';
+ }));
+ document.querySelectorAll('[data-pick]').forEach(row=>row.onclick=()=>{pick=row.dataset.pick;highlight='';if(layer==='Opening'&&!data.bases[data.picks[pick]].opening)layer='All';draw()});
+ const combined=r.war[0].per_army.map(a=>{
+  const rate=mode=>avg(r[mode].map(t=>t.per_army.find(b=>b.army_id===a.army_id).three_star_rate));
+  const left=avg(r.war.map(t=>{const b=t.per_army.find(b=>b.army_id===a.army_id);return b.three_star_rate*(b.clear_margin||0)}));
+  return [a.army_id.replace(/-1$/,'').replaceAll('-',' '),rate('war'),rate('ranked'),a.tier,left];
+ }).sort((a,b)=>b[1]-a[1]||b[4]-a[4]);
+ $('threats').innerHTML=table(['Army and TH','War','Ranked'],combined.map(([id,w,t])=>'<tr>'+cells([id,pct(w),pct(t)])+'</tr>'));
+ $('survival').textContent='Ranked vs TH17 · Town Hall survived '+pct(avg(r.ranked.map(v=>v.th17_th_surv)))+' of attacks on this layout.';
+ const span=xs=>xs.map(pct).join(' / ');
+ $('budget').textContent=r.war.length+' War runs and '+r.ranked.length+' ranked runs. Each run uses '+r.war[0].per_army.length+' army builds and '+r.war[0].eval_seeds+' battles per build.';
+ $('trials').innerHTML='<p>War triples vs TH17 by run<br><strong>'+span(r.war.map(v=>v.th17_mean_3star))+'</strong></p><p>Mean stars conceded to TH18 and TH19<br><strong>'+r.war.map(v=>v.dip_avg_stars.toFixed(2)).join(' / ')+'</strong></p>';
+ $('probes').innerHTML=r.probes?'<details><summary>TH17 stress tests</summary><small>Triples in a separate set of nine battles per army and mode. These variants deliberately emphasize air attacks.</small>'+table(['Army','War','Ranked'],r.probes.map(row=>'<tr>'+cells(row)+'</tr>'))+'</details>':'';
+ if(r.focus){
+  $('survival').textContent='Ranked vs TH18 and TH19 · Town Hall survived '+pct(r.focus.survival)+' of weighted attacks.';
+  $('trials').innerHTML='<p>War triples and ranked trophies by family</p>'+table(['Family','War 17–19','Ranked 18–19'],r.focus.groups.map(([family,w,t])=>'<tr>'+cells([family,pct(w),t.toFixed(2)])+'</tr>'))+'<p>Ranked trophies by run<br><strong>'+r.focus.runs.map(t=>t.toFixed(2)).join(' / ')+'</strong></p>';
+ }
+ if(r.dip_runs){
+  $('mix').textContent='against TH18 and TH19. Each build has equal weight';
+  $('survival').textContent='Ranked vs TH18 and TH19. Town Hall survived '+pct(r.dip_survival)+' of attacks.';
+  $('trials').innerHTML+='<p>Ranked trophies by run<br><strong>'+r.dip_runs.map(t=>t.toFixed(2)).join(' / ')+'</strong></p>';
+ }
+ $('changes').innerHTML='';
+ if(r.comparison){
+  const c=r.comparison, signed=n=>n>0?'+'+n:n;
+  $('changes').innerHTML='<p>Compared with '+labels[c.control]+' across '+r.war.length+' runs</p>'+
+    '<p><strong>'+signed(c.trophy_delta.toFixed(2))+'</strong> defender trophies per ranked attack. Higher in '+c.ranked_wins+' runs.</p>'+
+    '<p><strong>'+signed(c.war_delta)+'</strong> war triples conceded. Fewer in '+c.war_wins+' runs.</p>'+
+    '<details><summary>War triples by army</summary>'+table(['Army','Original','Edit','Change'],
+    c.by_army.map(([name,a,b])=>'<tr>'+cells([name,a,b,signed(b-a)])+'</tr>'))+
+    '<small>Each army faced each layout '+(3*r.war.length*r.war[0].eval_seeds)+' times across TH17, TH18 and TH19.</small></details>';
+ }
+ const same=combined.filter(a=>a[3]==='th17_war'),worst=same[0];
+ const tied=same.filter(a=>a[1]===worst?.[1]);
+ $('danger').textContent=worst?(tied.length>1?tied.length+' TH17 builds tied at '+pct(worst[1])+' triples. Test '+worst[0]+' first.':'Test '+worst[0]+' first. It tripled in '+pct(worst[1])+' of War trials.'):'No same-level attacks in this test.';
+
+}
+$('view').onclick=()=>{diamond=!diamond;$('view').setAttribute('aria-pressed',diamond);$('view').textContent=diamond?'Square':'Diamond';draw()};
+$('clear').onclick=()=>{highlight='';layer='All';draw()};
+$('zoom').onclick=()=>{zoom=!zoom;$('map').style.width=zoom?'200%':'100%';$('zoom').textContent=zoom?'Fit grid':'Zoom 2×'};
+draw();
+</script></html>

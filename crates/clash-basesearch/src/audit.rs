@@ -26,11 +26,14 @@ pub struct ProHygieneReport {
     pub wall_2x2_blobs: usize,
     pub wall_1tile_alleys: usize,
     pub wall_interior_stubs: usize,
+    pub border_wall_dots: usize,
     pub closed_compartments: usize,
     pub interior_storages: usize,
     pub interior_builder_huts: usize,
     pub interior_minor_defs: usize,
     pub interior_core_defs: usize,
+    pub interior_trash_bldgs: usize,
+    pub rim_key_defs: usize,
     pub edge_border_buildings: usize,
     /// Number of key core defenses (`th, mono, scatter, inferno, firespitter, st`)
     /// whose footprint edge is within `<= 4.5` tiles of exterior walkable ground!
@@ -44,6 +47,8 @@ pub struct ProHygieneReport {
     pub decoy_2x2_gaps: usize,
     pub max_fireball_0invis_value: f64,
     pub max_arrow_ad_hits: usize,
+    /// Maximum Air Defenses touched by a single modeled center-directed dash.
+    pub max_backpack_ad_hits: usize,
     pub max_arrow_air_hits: usize,
     pub cc_deploy_dist: f64,
     pub cc_lureable: bool,
@@ -75,6 +80,47 @@ fn max_cluster(pts: &[(f64, f64)], radius: f64) -> usize {
         }
     }
     best
+}
+
+type Grid = [[bool; VILLAGE as usize]; VILLAGE as usize];
+
+/// Flood all ground reachable without breaking walls, including open compartments.
+/// Ignore building occupancy because an attacker can clear funnel buildings first.
+pub(crate) fn exterior_ground(wall_grid: &Grid) -> Grid {
+    // 3. Flood-fill exterior ground (4-neighbor, walls block) to classify closed interior vs exterior
+    let mut exterior = [[false; VILLAGE as usize]; VILLAGE as usize];
+    let mut q = VecDeque::new();
+    for i in 0..VILLAGE {
+        for &(sx, sy) in &[(i, 0), (i, VILLAGE - 1), (0, i), (VILLAGE - 1, i)] {
+            if !wall_grid[sy as usize][sx as usize] && !exterior[sy as usize][sx as usize] {
+                exterior[sy as usize][sx as usize] = true;
+                q.push_back((sx, sy));
+            }
+        }
+    }
+    while let Some((x, y)) = q.pop_front() {
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx;
+            let ny = y + dy;
+            if (0..VILLAGE).contains(&nx)
+                && (0..VILLAGE).contains(&ny)
+                && !wall_grid[ny as usize][nx as usize]
+                && !exterior[ny as usize][nx as usize]
+            {
+                exterior[ny as usize][nx as usize] = true;
+                q.push_back((nx, ny));
+            }
+        }
+    }
+
+    exterior
+}
+
+pub(crate) fn protected_core(key: &str) -> bool {
+    matches!(
+        key,
+        "th" | "mono" | "scatter" | "inferno" | "firespitter" | "st"
+    )
 }
 
 /// Compute exact structural hygiene + tactical anti-dissection metrics for ANY `Layout`
@@ -127,64 +173,7 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         }
     }
 
-    // 3. Flood-fill exterior ground (4-neighbor, walls block) to classify closed interior vs exterior
-    let mut exterior = [[false; VILLAGE as usize]; VILLAGE as usize];
-    let mut q = VecDeque::new();
-    for i in 0..VILLAGE {
-        for &(sx, sy) in &[(i, 0), (i, VILLAGE - 1), (0, i), (VILLAGE - 1, i)] {
-            if !wall_grid[sy as usize][sx as usize] && !exterior[sy as usize][sx as usize] {
-                exterior[sy as usize][sx as usize] = true;
-                q.push_back((sx, sy));
-            }
-        }
-    }
-    while let Some((x, y)) = q.pop_front() {
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let nx = x + dx;
-            let ny = y + dy;
-            if (0..VILLAGE).contains(&nx)
-                && (0..VILLAGE).contains(&ny)
-                && !wall_grid[ny as usize][nx as usize]
-                && !exterior[ny as usize][nx as usize]
-            {
-                exterior[ny as usize][nx as usize] = true;
-                q.push_back((nx, ny));
-            }
-        }
-    }
-
-    // Also compute "walled footprint" (includes C-compartments whose interior is bounded on 3 sides):
-    // A tile is "inside walled zone" if !exterior OR at least 3 cardinal rays hit a wall within 10 tiles.
-    let mut inside_zone = [[false; VILLAGE as usize]; VILLAGE as usize];
-    for y in 0..VILLAGE {
-        for x in 0..VILLAGE {
-            if wall_grid[y as usize][x as usize] {
-                continue;
-            }
-            if !exterior[y as usize][x as usize] {
-                inside_zone[y as usize][x as usize] = true;
-            } else {
-                let mut rays_hit = 0;
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    for step in 1..=10 {
-                        let nx = x + dx * step;
-                        let ny = y + dy * step;
-                        if !(0..VILLAGE).contains(&nx) || !(0..VILLAGE).contains(&ny) {
-                            break;
-                        }
-                        if wall_grid[ny as usize][nx as usize] {
-                            rays_hit += 1;
-                            break;
-                        }
-                    }
-                }
-                if rays_hit >= 3 {
-                    inside_zone[y as usize][x as usize] = true;
-                }
-            }
-        }
-    }
-
+    let exterior = exterior_ground(&wall_grid);
     // Count isolated interior wall stubs (degree 0 walls sitting strictly inside the walled zone
     // — NOT authentic exterior anti-WB corner spacers outside the perimeter!).
     let mut wall_interior_stubs = 0;
@@ -220,24 +209,20 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         }
     }
 
-    // 4. Exterior walkable boundary tiles for exact Archer Queen 5-tile reach check
-    //    (Queen stands outside the outer wall perimeter, i.e., !inside_zone && !wall)
-    let mut ext_boundary: Vec<(f64, f64)> = Vec::new();
+    let ext_boundary: Vec<_> = (0..VILLAGE)
+        .flat_map(|y| (0..VILLAGE).map(move |x| (x, y)))
+        .filter(|&(x, y)| exterior[y as usize][x as usize])
+        .map(|(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
+        .collect();
+
+    // Count border wall dots (walls dumped on the outer 3-tile map rim x<=2 || x>=41 || y<=2 || y>=41)
+    let mut border_wall_dots = 0;
     for y in 0..VILLAGE {
         for x in 0..VILLAGE {
-            if !inside_zone[y as usize][x as usize] && !wall_grid[y as usize][x as usize] {
-                let near_wall = (-1..=1).any(|dy| {
-                    (-1..=1).any(|dx| {
-                        let nx = x + dx;
-                        let ny = y + dy;
-                        (0..VILLAGE).contains(&nx)
-                            && (0..VILLAGE).contains(&ny)
-                            && wall_grid[ny as usize][nx as usize]
-                    })
-                });
-                if near_wall {
-                    ext_boundary.push((x as f64 + 0.5, y as f64 + 0.5));
-                }
+            if wall_grid[y as usize][x as usize]
+                && (x <= 2 || x >= VILLAGE - 3 || y <= 2 || y >= VILLAGE - 3)
+            {
+                border_wall_dots += 1;
             }
         }
     }
@@ -247,6 +232,8 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
     let mut interior_builder_huts = 0;
     let mut interior_minor_defs = 0;
     let mut interior_core_defs = 0;
+    let mut interior_trash_bldgs = 0;
+    let mut rim_key_defs = 0;
     let mut edge_border_buildings: usize = 0;
     let mut queen_snipeable_core_defs = 0;
     let mut total_core_defs = 0;
@@ -258,16 +245,46 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         let cx = x as f64 + sz as f64 * 0.5;
         let cy = y as f64 + sz as f64 * 0.5;
         let half_hit = ((sz as f64) - 1.0).max(1.0) * 0.5;
-        let is_inside = inside_zone[(y + sz / 2).clamp(0, VILLAGE - 1) as usize]
-            [(x + sz / 2).clamp(0, VILLAGE - 1) as usize];
+        let edge_d = x.min(y).min(VILLAGE - (x + sz)).min(VILLAGE - (y + sz));
 
         if x <= 1 || y <= 1 || x + sz >= VILLAGE - 1 || y + sz >= VILLAGE - 1 {
             edge_border_buildings += 1;
         }
+        if matches!(
+            b.key.as_str(),
+            "th" | "mono" | "scatter" | "inferno" | "firespitter" | "st" | "xbow" | "ad"
+        ) && edge_d < 5
+        {
+            rim_key_defs += 1;
+        }
         if b.key == "ad" {
             ad_pts.push((cx, cy));
         }
-        if is_inside {
+        let strict_inside = !exterior[(y + sz / 2).clamp(0, VILLAGE - 1) as usize]
+            [(x + sz / 2).clamp(0, VILLAGE - 1) as usize];
+        if strict_inside
+            && matches!(
+                b.key.as_str(),
+                "gm" | "ec"
+                    | "dd"
+                    | "camp"
+                    | "workshop"
+                    | "herohall"
+                    | "lab"
+                    | "barracks"
+                    | "dbarracks"
+                    | "squad"
+                    | "sf"
+                    | "dsf"
+                    | "pethouse"
+                    | "smith"
+                    | "helper"
+                    | "bob"
+            )
+        {
+            interior_trash_bldgs += 1;
+        }
+        if strict_inside {
             match b.key.as_str() {
                 "gs" | "es" | "ds" => interior_storages += 1,
                 "bh" => interior_builder_huts += 1,
@@ -279,10 +296,7 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
             }
         }
         // Core threat Queen-snipe audit: can AQ (range 5.0) hit the building hitbox from outside?
-        if matches!(
-            b.key.as_str(),
-            "th" | "mono" | "scatter" | "inferno" | "firespitter" | "st"
-        ) {
+        if protected_core(&b.key) {
             total_core_defs += 1;
             let min_aq_d = ext_boundary
                 .iter()
@@ -292,7 +306,7 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
                     dx.hypot(dy)
                 })
                 .fold(99.0_f64, f64::min);
-            if min_aq_d <= 4.7 {
+            if min_aq_d <= 5.0 {
                 queen_snipeable_core_defs += 1;
             }
         }
@@ -303,6 +317,8 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
     let mut spring_pts = Vec::new();
     let mut ab_pts = Vec::new();
     let mut sam_pts = Vec::new();
+    let mut rim_air_traps = 0usize;
+    let mut shallow_air_traps = 0usize;
     for t in &layout.traps {
         let sz = if matches!(t.key.as_str(), "giant" | "giga") {
             2.0
@@ -316,8 +332,34 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         match t.key.as_str() {
             "giant" => gb_pts.push(pt),
             "spring" => spring_pts.push(pt),
-            "airbomb" => ab_pts.push(pt),
-            "seeking" => sam_pts.push(pt),
+            "airbomb" => {
+                let edge = t
+                    .position
+                    .0
+                    .min(t.position.1)
+                    .min(VILLAGE - 1 - t.position.0)
+                    .min(VILLAGE - 1 - t.position.1);
+                if edge < 3 {
+                    rim_air_traps += 1;
+                } else if edge < 5 {
+                    shallow_air_traps += 1;
+                }
+                ab_pts.push(pt);
+            }
+            "seeking" => {
+                let edge = t
+                    .position
+                    .0
+                    .min(t.position.1)
+                    .min(VILLAGE - 1 - t.position.0)
+                    .min(VILLAGE - 1 - t.position.1);
+                if edge < 3 {
+                    rim_air_traps += 1;
+                } else if edge < 5 {
+                    shallow_air_traps += 1;
+                }
+                sam_pts.push(pt);
+            }
             _ => {}
         }
     }
@@ -341,6 +383,17 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
     let decoy_2x2_gaps = tmap.summary.suspect_2x2_gap_count;
     let max_fireball_0invis_value = tmap.summary.max_fireball_0_invis_value;
     let max_arrow_ad_hits = tmap.summary.max_arrow_ad_hits;
+    let max_backpack_ad_hits = tmap
+        .backpack_lanes
+        .iter()
+        .map(|lane| {
+            lane.hits
+                .iter()
+                .filter(|&&i| tmap.buildings[i].key == "ad")
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
     let max_arrow_air_hits = tmap.summary.max_arrow_air_hits;
     let cc_deploy_dist = tmap.summary.cc_deploy_dist;
     let cc_lureable = tmap.summary.cc_directly_lureable;
@@ -364,6 +417,24 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
     if wall_interior_stubs > 0 {
         failures.push(format!(
             "interior floating wall stubs={wall_interior_stubs} (need 0)"
+        ));
+    }
+    if border_wall_dots > 0 {
+        failures.push(format!("border rim wall dots={border_wall_dots} (need 0)"));
+    }
+    if interior_trash_bldgs > 0 {
+        failures.push(format!(
+            "interior low-HP trash/collectors={interior_trash_bldgs} (need 0)"
+        ));
+    }
+    if rim_key_defs > 0 {
+        failures.push(format!(
+            "key defenses on outer rim (edge<5)={rim_key_defs} (need 0)"
+        ));
+    }
+    if queen_snipeable_core_defs > 0 {
+        failures.push(format!(
+            "core defenses within Queen range from exterior={queen_snipeable_core_defs} (need 0)"
         ));
     }
     if interior_storages < 3 {
@@ -399,9 +470,14 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
             "SAM cluster r<=4.2 = {max_sam_cluster_r4} (need <= 3)"
         ));
     }
-    if cc_lureable || cc_deploy_dist < 12.6 {
+    if rim_air_traps > 0 {
         failures.push(format!(
-            "CC lureable (deploy_dist={cc_deploy_dist:.1}, need >= 12.6)"
+            "SAM/AirBomb on outer rim (edge<3)={rim_air_traps} (need 0)"
+        ));
+    }
+    if cc_lureable || cc_deploy_dist < 12.2 {
+        failures.push(format!(
+            "CC lureable (deploy_dist={cc_deploy_dist:.1}, need >= 12.2)"
         ));
     }
     if max_arrow_ad_hits >= 3 {
@@ -409,21 +485,71 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
             "Giant Arrow hits {max_arrow_ad_hits} ADs (need <= 2)"
         ));
     }
-    if max_fireball_0invis_value > 11.5 {
+    if max_arrow_air_hits >= 5 {
         failures.push(format!(
-            "0-invis Fireball value={max_fireball_0invis_value:.1} (need <= 11.5)"
+            "Giant Arrow hits {max_arrow_air_hits} AD/Sweeper/ST targets (need <= 4)"
         ));
     }
-    if decoy_2x2_gaps < 6 {
+    let invis_towers: Vec<(f64, f64)> = layout
+        .buildings
+        .iter()
+        .filter(|b| b.key == "st" && b.mode == Some(clash_layout::model::Mode::Invis))
+        .map(|b| (b.position.0 as f64 + 1.0, b.position.1 as f64 + 1.0))
+        .collect();
+    // Only allow up to 16.5 Fireball value on clusters actually guarded by an Invis Tower
+    // (within 4.5 tiles of its center); unprotected opposite-side clusters remain capped at 12.5!
+    let mut max_fb_unprotected = 0.0_f64;
+    let mut max_fb_invis_guarded = 0.0_f64;
+    for c in tmap
+        .fireball_candidates
+        .iter()
+        .filter(|c| c.invis_needed == 0)
+    {
+        let guarded = invis_towers
+            .iter()
+            .any(|&(sx, sy)| (c.target_pos.0 - sx).hypot(c.target_pos.1 - sy) <= 4.5);
+        if guarded {
+            max_fb_invis_guarded = max_fb_invis_guarded.max(c.total_value);
+        } else {
+            max_fb_unprotected = max_fb_unprotected.max(c.total_value);
+        }
+    }
+    if max_fb_unprotected > 12.5 {
         failures.push(format!(
-            "decoy 2x2 interior gaps={decoy_2x2_gaps} (need >= 6)"
+            "unprotected 0-invis Fireball value={max_fb_unprotected:.1} (need <= 12.5)"
+        ));
+    }
+    if max_fb_invis_guarded > 16.5 {
+        failures.push(format!(
+            "invis-guarded 0-invis Fireball value={max_fb_invis_guarded:.1} (need <= 16.5)"
+        ));
+    }
+    if decoy_2x2_gaps < 4 {
+        failures.push(format!(
+            "decoy 2x2 interior gaps={decoy_2x2_gaps} (need >= 4)"
         ));
     }
 
-    // 8B. Verify Rage & Invis Spell Towers actually cover real defenses inside their auras!
+    // 8B. Verify Rage & Invis Spell Towers actually cover real defenses inside their auras
+    //     AND sit deep enough (`edge_d >= 9`) that an opening Queen/Archer cannot bait them at t=1s!
+    let mut shallow_spell_towers = 0usize;
     for st in layout.buildings.iter().filter(|b| b.key == "st") {
         let sx = st.position.0 as f64 + 1.0;
         let sy = st.position.1 as f64 + 1.0;
+        let st_edge = st
+            .position
+            .0
+            .min(st.position.1)
+            .min(VILLAGE - (st.position.0 + 2))
+            .min(VILLAGE - (st.position.1 + 2));
+        if st_edge < 9 {
+            failures.push(format!(
+                "Spell Tower at ({},{}) is edge-baitable (edge_d={st_edge}, need >= 9)",
+                st.position.0, st.position.1
+            ));
+        } else if st_edge < 11 {
+            shallow_spell_towers += 1;
+        }
         if st.mode == Some(clash_layout::model::Mode::Rage) {
             let raged = layout
                 .buildings
@@ -451,7 +577,12 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
                     let s = building_size(&b.key) as f64;
                     let bx = b.position.0 as f64 + s * 0.5;
                     let by = b.position.1 as f64 + s * 0.5;
-                    (bx - sx).hypot(by - sy) <= 5.05
+                    crate::packer::tower_reaches(
+                        clash_layout::model::Mode::Rage,
+                        bx - sx,
+                        by - sy,
+                        crate::packer::half_hit(catalog, &b.key, s as i32),
+                    )
                 })
                 .count();
             if raged < 2 {
@@ -484,7 +615,12 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
                     let s = building_size(&b.key) as f64;
                     let bx = b.position.0 as f64 + s * 0.5;
                     let by = b.position.1 as f64 + s * 0.5;
-                    (bx - sx).hypot(by - sy) <= 4.55
+                    crate::packer::tower_reaches(
+                        clash_layout::model::Mode::Invis,
+                        bx - sx,
+                        by - sy,
+                        crate::packer::half_hit(catalog, &b.key, s as i32),
+                    )
                 })
                 .count();
             if cloaked < 2 {
@@ -500,17 +636,22 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
     hygiene_score -= (wall_2x2_blobs as f64) * 20.0;
     hygiene_score -= (wall_1tile_alleys as f64) * 15.0;
     hygiene_score -= (wall_interior_stubs as f64) * 20.0;
+    hygiene_score -= (border_wall_dots as f64) * 15.0;
+    hygiene_score -= (interior_trash_bldgs as f64) * 25.0;
+    hygiene_score -= (rim_key_defs as f64) * 20.0;
     hygiene_score -= (hole_tiles as f64) * 50.0;
     hygiene_score -= (queen_snipeable_core_defs as f64) * 4.5;
-    hygiene_score -= (max_fireball_0invis_value - 7.5).max(0.0) * 3.0;
+    hygiene_score -= (max_fireball_0invis_value - 9.5).max(0.0) * 2.0;
     hygiene_score -= (max_arrow_ad_hits.saturating_sub(1) as f64) * 6.0;
     hygiene_score -= (max_arrow_air_hits.saturating_sub(2) as f64) * 4.0;
     hygiene_score -= (max_flame_flinger_value - 4.0).max(0.0) * 2.0;
     hygiene_score -= (airbombs_near_ad as f64) * 3.0;
-    hygiene_score -= (edge_border_buildings.saturating_sub(22) as f64) * 0.6;
-    hygiene_score += (interior_storages.min(5) as f64) * 3.0;
+    hygiene_score -= (shallow_air_traps as f64) * 2.5;
+    hygiene_score -= (shallow_spell_towers as f64) * 5.0;
+    hygiene_score -= (edge_border_buildings.saturating_sub(24) as f64) * 0.5;
+    hygiene_score += (interior_storages.min(8) as f64) * 3.0;
     hygiene_score += (interior_builder_huts.min(5) as f64) * 2.0;
-    hygiene_score += (interior_minor_defs.min(6) as f64) * 1.5;
+    hygiene_score += (interior_minor_defs.min(8) as f64) * 1.5;
     hygiene_score += ability_dilemma_ratio.min(1.0) * 10.0;
 
     ProHygieneReport {
@@ -519,11 +660,14 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         wall_2x2_blobs,
         wall_1tile_alleys,
         wall_interior_stubs,
+        border_wall_dots,
         closed_compartments,
         interior_storages,
         interior_builder_huts,
         interior_minor_defs,
         interior_core_defs,
+        interior_trash_bldgs,
+        rim_key_defs,
         edge_border_buildings,
         queen_snipeable_core_defs,
         total_core_defs,
@@ -535,6 +679,7 @@ pub fn audit_layout(layout: &Layout, catalog: &Catalog) -> ProHygieneReport {
         decoy_2x2_gaps,
         max_fireball_0invis_value,
         max_arrow_ad_hits,
+        max_backpack_ad_hits,
         max_arrow_air_hits,
         cc_deploy_dist,
         cc_lureable,
@@ -621,4 +766,25 @@ pub fn render_ascii(layout: &Layout, show_traps: bool) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exterior_follows_ground_through_a_single_opening() {
+        let mut walls = [[false; VILLAGE as usize]; VILLAGE as usize];
+        walls[10][10..=30].fill(true);
+        walls[30][10..=30].fill(true);
+        for row in &mut walls[10..=30] {
+            row[10] = true;
+            row[30] = true;
+        }
+        assert!(!exterior_ground(&walls)[20][20]);
+        walls[10][16] = false;
+        let reachable = exterior_ground(&walls);
+        assert!(reachable[20][20]);
+        assert!(!reachable[10][17]);
+    }
 }

@@ -682,7 +682,7 @@ pub fn compose(
     let air = air_space as f64 > 0.5 * main_space as f64;
     let mut plan = empty_plan();
     let th = build.at("th").i64();
-    if !(16..=18).contains(&th) {
+    if !(16..=18).contains(&th) && !(th == 19 && stats.max_level("Clan Castle", 19) == Some(15)) {
         return Err(format!("Unsupported attacker Town Hall {th}"));
     }
     let evidence = match build.get("three_star") {

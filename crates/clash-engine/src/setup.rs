@@ -423,6 +423,7 @@ pub fn build_compiled(
         spatial: Arc::clone(&compiled.spatial),
         spatial_scratch: Vec::new(),
         aura_dense_scratch: Vec::new(),
+        pending_due_scratch: Vec::new(),
         min_pending_at: f64::INFINITY,
         pending_seq: 0,
         replay: None,
@@ -629,6 +630,7 @@ fn build_validated(
         spatial: Arc::new(crate::compiled::StaticSpatialGrid::default()),
         spatial_scratch: Vec::new(),
         aura_dense_scratch: Vec::new(),
+        pending_due_scratch: Vec::new(),
         min_pending_at: f64::INFINITY,
         pending_seq: 0,
         replay: None,
@@ -1374,7 +1376,8 @@ fn make_trap(battle: &Battle, placement: &Json) -> Trap {
                 get(battle, name, &level, &["Skeleton Level"], Some(1.0)) as i64;
         }
         "spring" => {
-            trap.extra.capacity = get(battle, name, &level, &["Spring Capacity"], Some(18.0))
+            trap.radius = if radius == 0.0 { 2.0 } else { radius };
+            trap.extra.capacity = get(battle, name, &level, &["Spring Capacity"], Some(18.0));
         }
         "tornado" => {
             trap.air = true;
@@ -1673,8 +1676,10 @@ fn attach_weapon(battle: &mut Battle, building: &mut Building) {
             );
             w.extra.splash_max = 420.0;
             w.extra.splash_min = 150.0;
-            // defense.py:620-633: acquisition overlaps cooldown; repeat cadence is unchanged.
-            w.extra.new_target_delay = 2.2;
+            // buildings.csv (Scattershot): AttackSpeed=3228, NewTargetAttackDelay=2200 ->
+            // first shot on a newly acquired target launches in ~1.03s (AttackSpeed - 2.2s),
+            // not a 2.2s stall on every target switch or Totem drop.
+            w.extra.new_target_delay = (w.interval - 2.2).max(0.8);
             let range = |key: &str| {
                 catalog
                     .stats

@@ -107,20 +107,14 @@ pub fn band_hit(building: &Building, band: Band, kind: &str, radius: f64) -> boo
         let off = ((building.x - x) * dy - (building.y - y) * dx).abs();
         return 0.0 < along && along < length && off <= building.half_hit + radius;
     }
-    let along = length.min(0.0_f64.max(along));
-    if building.edge_distance(x + dx * along, y + dy * along) <= radius {
-        return true;
-    }
-    for offset_x in [-building.half_hit, building.half_hit] {
-        for offset_y in [-building.half_hit, building.half_hit] {
-            let along = (building.x + offset_x - x) * dx + (building.y + offset_y - y) * dy;
-            let along = length.min(0.0_f64.max(along));
-            if building.edge_distance(x + dx * along, y + dy * along) <= radius {
-                return true;
-            }
-        }
-    }
-    false
+    clash_layout::tactical::air_opening::dash_intersects(
+        (x, y),
+        (dx, dy),
+        length,
+        (building.x, building.y),
+        building.half_hit,
+        radius,
+    )
 }
 
 fn storage(key: &str) -> bool {
@@ -269,12 +263,14 @@ impl AttackPlan {
                     let kind = effect.kind.as_str();
                     if matches!(kind, "arrow" | "dash") {
                         if band_hit(b, band.expect("line scoring band"), kind, effect.radius) {
-                            let multiplier = if kind == "arrow" && b.key == "ad" {
-                                2.0
+                            damage += if kind == "arrow" {
+                                clash_layout::tactical::air_opening::arrow_damage(
+                                    effect.damage,
+                                    b.key == "ad",
+                                )
                             } else {
-                                1.0
+                                effect.damage
                             };
-                            damage += effect.damage * multiplier;
                         }
                         continue;
                     } else if b.edge_distance(x, y) > effect.radius {
@@ -392,7 +388,23 @@ impl AttackPlan {
             "ActAsPenetratingDamage",
         );
         let point = edge_point(battle, angle, lateral);
-        let mut best: Option<Cluster> = None;
+        // Pre-collect targetable visible defenses once so the 360-angle sweep runs
+        // without allocating 360 ScoreKeys or polluting battle.cluster_cache.
+        let defenses: Vec<(BuildingId, f64)> = battle
+            .visible_buildings()
+            .filter(|b| {
+                b.is_defense
+                    && (battle.building_targetable(b.id)
+                        || damage_spell_targetable(battle, b, "dash"))
+                    && !self.snipe_claimed.contains(&b.id)
+                    && b.hp > 1e-9
+            })
+            .map(|b| (b.id, threat(&b.key, 1.0)))
+            .collect();
+        if defenses.is_empty() {
+            return point;
+        }
+        let mut best: Option<(f64, f64, f64)> = None;
         for index in 0..360 {
             let (x, y) = if index == 0 {
                 point
@@ -407,22 +419,16 @@ impl AttackPlan {
                 continue;
             }
             let (dx, dy, length, radius) = heroes::dash_geometry(battle, x, y, (1.0, 0.0));
-            let effect = [ClusterEffect::new("dash", radius, damage)];
-            let candidate = self.defense_cluster(
-                battle,
-                &effect,
-                None,
-                None,
-                Some(&[(x, y)]),
-                0,
-                Some((x, y, dx, dy, length)),
-                None,
-                None,
-            );
-            if let Some(candidate) = candidate {
-                if best.is_none_or(|best| candidate.2 > best.2) {
-                    best = Some(candidate);
+            let band = (x, y, dx, dy, length);
+            let mut score = 0.0;
+            for &(id, w) in &defenses {
+                let b = battle.building(id);
+                if band_hit(b, band, "dash", radius) {
+                    score += w * 1.0_f64.min(damage / b.hp);
                 }
+            }
+            if score > 0.0 && best.is_none_or(|b| score > b.2) {
+                best = Some((x, y, score));
             }
         }
         best.map_or(point, |best| (best.0, best.1))
@@ -1364,7 +1370,7 @@ impl AttackPlan {
                 (
                     "arrow",
                     f64::INFINITY,
-                    game_float(data, "PenetratingRadius") / 100.0,
+                    clash_layout::tactical::air_opening::ARROW_RADIUS,
                     game_float(data, "Damage"),
                 )
             }
@@ -1383,7 +1389,7 @@ impl AttackPlan {
                 (
                     "dash",
                     game_float(data, "MovementOverrideDistance"),
-                    game_float(data, "ActAsPenetratingRadius") / 100.0,
+                    clash_layout::tactical::air_opening::BACKPACK_RADIUS,
                     game_float(data, "ActAsPenetratingDamage"),
                 )
             }
@@ -1885,10 +1891,14 @@ impl AttackPlan {
                         {
                             continue;
                         }
-                        let mut hit_damage = dealt;
-                        if kind == "arrow" && defense.key == "ad" {
-                            hit_damage *= 2.0;
-                        }
+                        let hit_damage = if kind == "arrow" {
+                            clash_layout::tactical::air_opening::arrow_damage(
+                                dealt,
+                                defense.key == "ad",
+                            )
+                        } else {
+                            dealt
+                        };
                         let probability = 1.0_f64.min(hit_damage / defense.hp) * (1.0 - loss);
                         hits.push((id, hit_damage));
                         // Score every building hit by multi-target Giant Arrow / Fireball /
@@ -2338,18 +2348,16 @@ pub fn invis_behind_target_point(
     let pred_x = hero.x + ux * walk;
     let pred_y = hero.y + uy * walk;
 
-    let max_safe = (invis_radius - 0.55).max(0.5);
-    let mut offset = (invis_radius - 0.75).clamp(1.0, max_safe);
-    let mut ix = (pred_x - ux * offset).clamp(0.6, world - 0.6);
-    let mut iy = (pred_y - uy * offset).clamp(0.6, world - 0.6);
-
-    // If the target building edge would still be clipped, back up to the tightest safe margin.
-    if target.edge_distance(ix, iy) <= invis_radius + 0.15 {
-        offset = (invis_radius - 0.35).clamp(1.0, (invis_radius - 0.25).max(0.5));
-        ix = (pred_x - ux * offset).clamp(0.6, world - 0.6);
-        iy = (pred_y - uy * offset).clamp(0.6, world - 0.6);
-    }
-    (ix, iy)
+    // The field pulses at the current position. A fixed radius-minus-0.75
+    // offset exposes the hero as soon as she steps to her next defense.
+    // Back off only enough to leave the target visible. Keep a small
+    // clearance for diagonal approaches and clamp at the map border.
+    let offset = (invis_radius + 0.2 - target.edge_distance(pred_x, pred_y))
+        .clamp(0.0, (invis_radius - 0.5).max(0.0));
+    (
+        (pred_x - ux * offset).clamp(0.6, world - 0.6),
+        (pred_y - uy * offset).clamp(0.6, world - 0.6),
+    )
 }
 
 /// Check whether a unit is currently inside an active visible Tornado Trap vortex.
@@ -2976,7 +2984,14 @@ pub fn predictive_warden_tome_reason(battle: &Battle, warden_ref: UnitRef) -> Op
     // 2. Imminent Town Hall destruction / Giga death bomb & poison over cluster.
     if let Some(th_id) = battle.th {
         let th = battle.building(th_id);
-        if th.alive && (th.weapon.is_some() || battle.town_hall >= 12) {
+        // Mirror defense::on_destroy. TH17 moved its blast to a
+        // separate Giga Bomb, handled above only when the fuse is visible.
+        if th.alive
+            && th
+                .weapon
+                .as_ref()
+                .is_some_and(|w| w.kind == Tag::GigaInferno && w.extra.death > 0.0)
+        {
             let th_frac = th.hp / th.max_hp.max(1.0);
             let being_attacked = battle
                 .attackers_pool()

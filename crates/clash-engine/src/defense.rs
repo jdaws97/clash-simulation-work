@@ -1079,13 +1079,14 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         Tag::Splash => {
             let unit = battle.unit(target);
             let (tx, ty) = (unit.x, unit.y);
+            let is_totem = unit.name_id == Name::Totem;
             let air = if w_same_type {
-                unit.flying
+                unit.flying || is_totem
             } else {
                 matches!(w_targets, Tag::Air | Tag::Both)
             };
             let ground = if w_same_type {
-                !unit.flying
+                !unit.flying || is_totem
             } else {
                 matches!(w_targets, Tag::Ground | Tag::Both)
             };
@@ -1139,6 +1140,7 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
         Tag::Scatter => {
             // defense.py:1175-1196: track the primary and resolve the cone at impact.
             let unit = battle.unit(target);
+            let is_totem = unit.name_id == Name::Totem;
             let flight = 0.0_f64.max(dist(bx, by, unit.x, unit.y) - w_cache.proj_offset)
                 / w_cache.proj_speed;
             let mut pending = Pending::new(
@@ -1147,8 +1149,8 @@ pub fn act_once(battle: &mut Battle, owner: BuildingId) {
                 unit.y,
                 0.0,
                 damage,
-                unit.flying,
-                !unit.flying,
+                unit.flying || is_totem,
+                !unit.flying || is_totem,
                 "scatter",
             );
             pending.extra.scatter = Some(owner);
@@ -1525,14 +1527,14 @@ pub fn cake(battle: &mut Battle, owner: BuildingId, damage_rage: f64) {
     // https://clashofclans.fandom.com/wiki/Cake-A-Pult
     weapon_mut(battle, owner).target = Some(target);
     let unit = battle.unit(target);
-    let (x, y, flying) = (unit.x, unit.y, unit.flying);
+    let (x, y, flying, is_totem) = (unit.x, unit.y, unit.flying, unit.name_id == Name::Totem);
     battle.splash_units(
         x,
         y,
         w_splash,
         w_damage * damage_rage,
-        flying,
-        !flying,
+        flying || is_totem,
+        !flying || is_totem,
         SplashUnitsOptions::default(),
     );
     // The target may move in a damage callback; Python reads it again here.
@@ -1593,12 +1595,17 @@ pub fn scatter(
     let (bx, by) = battle.entity_position(EntityRef::Building(owner));
     let (tx, ty) = battle.entity_position(EntityRef::Unit(target));
     let angle = geom::py_atan2(ty - by, tx - bx);
+    let target_is_totem = battle.unit(target).name_id == Name::Totem;
+    let target_flying = battle.unit(target).flying;
     let mut near = std::mem::take(&mut battle.defense_scratch);
     ordered_attackers_near_into(battle, tx, ty, 5.0, &mut near);
     for &reference in &near {
         let unit = battle.unit(reference);
+        // characters.csv (Totem): TargetableByGroundAndAir=TRUE; projectiles.csv
+        // (Ice Breaker Ammo1): HitSpellInheritAffectType=TRUE -> hitting a Totem
+        // splashes both air and ground troops inside the 90-degree cone.
         if reference == target
-            || (unit.name_id != Name::Totem && unit.flying != battle.unit(target).flying)
+            || (!target_is_totem && unit.name_id != Name::Totem && unit.flying != target_flying)
             || !unit.alive
             || unit.underground
         {
@@ -1779,8 +1786,12 @@ pub fn sweeper(battle: &mut Battle, owner: BuildingId) {
         if !unit.flying || unit.name_id == Name::Totem {
             continue;
         }
+        let distance = dist(unit.x, unit.y, bx, by);
+        if distance < w_min_range {
+            continue;
+        }
         if sweeper_in_cone(unit.x - bx, unit.y - by, aim) {
-            let flight = 0.0_f64.max(dist(unit.x, unit.y, bx, by) - 1.25) / 6.0;
+            let flight = 0.0_f64.max(distance - 1.25) / 6.0;
             let mut pending = Pending::new(
                 battle.t + flight,
                 bx,
@@ -1827,14 +1838,9 @@ pub fn spell_tower(battle: &mut Battle, owner: BuildingId) {
     let w_mode = weapon(battle, owner).mode.clone();
     let t = battle.t;
     let (unit, since) = if w_mode.as_deref() == Some("invis") {
-        let triggers: Vec<_> = weapon(battle, owner)
-            .extra
-            .hit_triggers
-            .iter()
-            .copied()
-            .filter(|(unit, _)| battle.unit(*unit).alive)
-            .collect();
-        weapon_mut(battle, owner).extra.hit_triggers = triggers.clone().into();
+        // Once a protected building is hit, the Invis Tower fuse stays armed even if the
+        // triggering scout troop (e.g. Balloon / Sneaky Goblin) dies during the 1.2s delay.
+        let triggers = &weapon(battle, owner).extra.hit_triggers;
         let Some(&(mut unit, mut since)) = triggers.first() else {
             return;
         };
@@ -1933,7 +1939,13 @@ pub fn builders_tick(battle: &mut Battle) {
     if battle.builders.is_empty() {
         return;
     }
-    let mut groups: Vec<(BuildingId, Vec<(usize, f64)>)> = Vec::new();
+    const STACK_CAP: usize = 8;
+    let use_stack = battle.builders.len() <= STACK_CAP;
+    let mut stack_targets = [BuildingId(0); STACK_CAP];
+    let mut stack_members = [[(0usize, 0.0_f64); STACK_CAP]; STACK_CAP];
+    let mut stack_counts = [0usize; STACK_CAP];
+    let mut stack_groups = 0usize;
+    let mut heap_groups: Vec<(BuildingId, Vec<(usize, f64)>)> = Vec::new();
     let t = battle.t;
     for index in 0..battle.builders.len() {
         let (
@@ -2021,22 +2033,54 @@ pub fn builders_tick(battle: &mut Battle) {
         let slow = if t < slow_until { repair_slow } else { 1.0 };
         let actual = &mut battle.builders[index];
         actual.cooldown = (actual.cooldown - battle.dt * slow).max(-battle.dt);
-        if let Some((_, builders)) = groups.iter_mut().find(|(id, _)| *id == target) {
+        if use_stack {
+            if let Some(pos) = stack_targets[..stack_groups]
+                .iter()
+                .position(|&id| id == target)
+            {
+                let c = stack_counts[pos];
+                stack_members[pos][c] = (index, boost);
+                stack_counts[pos] = c + 1;
+            } else {
+                stack_targets[stack_groups] = target;
+                stack_members[stack_groups][0] = (index, boost);
+                stack_counts[stack_groups] = 1;
+                stack_groups += 1;
+            }
+        } else if let Some((_, builders)) = heap_groups.iter_mut().find(|(id, _)| *id == target) {
             builders.push((index, boost));
         } else {
-            groups.push((target, vec![(index, boost)]));
+            heap_groups.push((target, vec![(index, boost)]));
         }
     }
-    for (target, builders) in groups {
-        let weights = [1.0, 1.0, 0.9, 0.9, 0.7];
-        // defense.py:1253-1259: marginal weights follow battle.builders order.
-        for (position, (index, boost)) in builders.into_iter().enumerate() {
-            let amount = battle.builders[index].repair_per_hit * boost;
-            let efficiency = weights[position.min(weights.len() - 1)];
-            if battle.builders[index].cooldown <= 0.0 {
-                let target = battle.building_mut(target);
-                target.hp = target.max_hp.min(target.hp + amount * efficiency);
-                battle.builders[index].cooldown += 0.75;
+    let weights = [1.0, 1.0, 0.9, 0.9, 0.7];
+    if use_stack {
+        for g in 0..stack_groups {
+            let target = stack_targets[g];
+            // defense.py:1253-1259: marginal weights follow battle.builders order.
+            for (position, &(index, boost)) in
+                stack_members[g][..stack_counts[g]].iter().enumerate()
+            {
+                let amount = battle.builders[index].repair_per_hit * boost;
+                let efficiency = weights[position.min(weights.len() - 1)];
+                if battle.builders[index].cooldown <= 0.0 {
+                    let target = battle.building_mut(target);
+                    target.hp = target.max_hp.min(target.hp + amount * efficiency);
+                    battle.builders[index].cooldown += 0.75;
+                }
+            }
+        }
+    } else {
+        for (target, builders) in heap_groups {
+            // defense.py:1253-1259: marginal weights follow battle.builders order.
+            for (position, (index, boost)) in builders.into_iter().enumerate() {
+                let amount = battle.builders[index].repair_per_hit * boost;
+                let efficiency = weights[position.min(weights.len() - 1)];
+                if battle.builders[index].cooldown <= 0.0 {
+                    let target = battle.building_mut(target);
+                    target.hp = target.max_hp.min(target.hp + amount * efficiency);
+                    battle.builders[index].cooldown += 0.75;
+                }
             }
         }
     }
@@ -2454,9 +2498,12 @@ pub fn firespitter_impact(battle: &mut Battle, pending: Pending) {
         .extra
         .firespitter_ray
         .expect("Firespitter ray payload");
-    let mut path: Vec<(f64, usize, UnitRef)> = Vec::new();
+    let air_r = battle.params.air_radius;
+    let ground_r = battle.params.ground_radius;
+    let mut best0: Option<(f64, usize, UnitRef)> = None;
+    let mut best1: Option<(f64, usize, UnitRef)> = None;
     let mut near = std::mem::take(&mut battle.defense_scratch);
-    ordered_attackers_near_into(battle, bx, by, max_along, &mut near);
+    ordered_attackers_near_into(battle, bx, by, max_along + 0.8, &mut near);
     for &reference in &near {
         let unit = battle.unit(reference);
         if !unit.indirect_targetable(battle) {
@@ -2467,20 +2514,27 @@ pub fn firespitter_impact(battle: &mut Battle, pending: Pending) {
         if !(0.4 <= along && along <= max_along) {
             continue;
         }
-        if ((unit.x - bx) * uy - (unit.y - by) * ux).abs() > 0.4 {
+        // projectiles.csv (GatlingGunAmmo): PenetratingHitBoxWidth=40 (0.4 tiles total ->
+        // 0.2 tile half-width) plus unit collision radius so moving air/ground bodies are hit faithfully.
+        let half_width = 0.2 + if unit.flying { air_r } else { ground_r };
+        if ((unit.x - bx) * uy - (unit.y - by) * ux).abs() > half_width {
             continue;
         }
-        path.push((along, unit.id.0, reference));
+        let cand = (along, unit.id.0, reference);
+        let better = |a: (f64, usize, UnitRef), b: (f64, usize, UnitRef)| {
+            a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+        };
+        if best0.is_none_or(|b0| better(cand, b0)) {
+            best1 = best0;
+            best0 = Some(cand);
+        } else if best1.is_none_or(|b1| better(cand, b1)) {
+            best1 = Some(cand);
+        }
     }
     near.clear();
     battle.defense_scratch = near;
-    path.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .expect("finite path distance")
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    for &(_, _, reference) in path.iter().take(2) {
-        battle.hit_unit(reference, pending.damage, None, "normal", None);
+    for slot in [best0, best1].into_iter().flatten() {
+        battle.hit_unit(slot.2, pending.damage, None, "normal", None);
     }
 }
 

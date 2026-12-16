@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use clash_data::{catalog::Catalog, stats::Level};
 use clash_layout::model::{BuildingPlacement, Layout, Mode};
 use clash_layout::rules::BaseRules;
 
@@ -76,36 +77,29 @@ pub struct PackGrid {
 
 impl PackGrid {
     pub fn from_skeleton(skel: &WallSkeleton) -> Self {
-        let mut occupied = skel.grid;
-        let _ = &mut occupied;
-
-        // Compute Euclidean-approximated distance from exterior non-interior tiles
-        // (excluding tiles inside rooms) so core buildings maximize Queen-reach standoff!
-        let mut ext_tiles: Vec<(i32, i32)> = Vec::new();
-        for y in 0..VILLAGE {
-            for x in 0..VILLAGE {
-                if !skel.interior[y as usize][x as usize] && !skel.grid[y as usize][x as usize] {
-                    // Only boundary exterior tiles adjacent to walls/rooms matter for speed
-                    let near_wall =
-                        (-1..=1).any(|dy| (-1..=1).any(|dx| skel.is_wall(x + dx, y + dy)));
-                    if near_wall {
-                        ext_tiles.push((x, y));
-                    }
-                }
-            }
-        }
+        let occupied = skel.grid;
+        let exterior = crate::audit::exterior_ground(&skel.grid);
+        // Squared Euclidean distance to a reachable tile. A building's nearest
+        // footprint tile is its closest hitbox point on this grid.
         let mut ext_dist = [[0.0_f64; VILLAGE as usize]; VILLAGE as usize];
+        let boundary: Vec<_> = (0..VILLAGE)
+            .flat_map(|y| (0..VILLAGE).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                exterior[y as usize][x as usize]
+                    && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(dx, dy)| skel.is_wall(x + dx, y + dy))
+            })
+            .collect();
         for y in 0..VILLAGE {
             for x in 0..VILLAGE {
-                if skel.interior[y as usize][x as usize] {
-                    let mut best = 99.0_f64;
-                    for &(ex, ey) in &ext_tiles {
-                        let d = ((x - ex) as f64).hypot((y - ey) as f64);
-                        if d < best {
-                            best = d;
-                        }
-                    }
-                    ext_dist[y as usize][x as usize] = best;
+                if !exterior[y as usize][x as usize] && !skel.is_wall(x, y) {
+                    let d2 = boundary
+                        .iter()
+                        .map(|&(ex, ey)| (x - ex).pow(2) + (y - ey).pow(2))
+                        .min()
+                        .unwrap_or(0);
+                    ext_dist[y as usize][x as usize] = f64::from(d2).sqrt();
                 }
             }
         }
@@ -191,6 +185,15 @@ impl PackGrid {
                 if !skel.interior[(y + dy) as usize][(x + dx) as usize] {
                     return false;
                 }
+                if let Some(rid) = skel.room_id[(y + dy) as usize][(x + dx) as usize] {
+                    if skel
+                        .rooms
+                        .iter()
+                        .any(|r| r.id == rid && r.role == RoomRole::Deadzone)
+                    {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -240,7 +243,7 @@ impl PackGrid {
         idx
     }
 
-    /// Mean exterior standoff distance across a footprint (higher = safer from Archer Queen!)
+    /// Minimum exterior standoff distance across a footprint (higher = safer from Archer Queen!)
     pub fn footprint_ext_dist(&self, x: i32, y: i32, size: i32) -> f64 {
         let mut min_d = 99.0_f64;
         for dy in 0..size {
@@ -293,28 +296,36 @@ impl PackGrid {
         w
     }
 
-    /// Penalty for Giant Arrow collinearity with existing ADs / Sweepers / Spell Towers.
+    /// Penalty for Giant Arrow & Dragon Duke Rocket Backpack collinearity with existing ADs / Sweepers / Spell Towers.
     pub fn arrow_collinearity_penalty(&self, cx: f64, cy: f64) -> f64 {
         let targets: Vec<(f64, f64, f64)> = self
             .buildings
             .iter()
             .filter_map(|b| {
                 let w = match b.key {
-                    "ad" => 2.5,
-                    "sweeper" | "st" => 1.8,
+                    "ad" => 2.8,
+                    "sweeper" => 2.6,
+                    "st" => 2.4,
                     _ => return None,
                 };
                 Some((b.cx(), b.cy(), w))
             })
             .collect();
         let mut pen = 0.0;
-        // Axis-aligned (cardinal) Giant Arrow rays are the easiest for humans to line up!
+        // Axis-aligned (cardinal) AND 45-degree diagonal Giant Arrow / Rocket Backpack rays are
+        // the #1 killer of Air Sweepers and Spell Towers at t=1..6s!
         for &(tx, ty, tw) in &targets {
-            if (tx - cx).abs() <= 1.8 || (ty - cy).abs() <= 1.8 {
-                pen += tw * 6.0;
+            let adx = (tx - cx).abs();
+            let ady = (ty - cy).abs();
+            if adx <= 2.0 || ady <= 2.0 {
+                pen += tw * 8.0;
+            }
+            // 45-degree corner diagonal shot (from (1,1)/(42,1)/(1,42)/(42,42) Queen/Duke opener!)
+            if (adx - ady).abs() <= 2.2 {
+                pen += tw * 6.5;
             }
         }
-        // Check 3-point collinearity with any existing pair of air targets!
+        // Check 3-point collinearity with any existing pair of air/spell targets!
         for i in 0..targets.len() {
             for j in (i + 1)..targets.len() {
                 let (x1, y1, w1) = targets[i];
@@ -326,8 +337,8 @@ impl PackGrid {
                     continue;
                 }
                 let perp = ((cx - x1) * dy - (cy - y1) * dx).abs() / len;
-                if perp <= 1.75 {
-                    pen += (w1 + w2) * 14.0;
+                if perp <= 2.75 {
+                    pen += (w1 + w2) * 36.0;
                 }
             }
         }
@@ -358,11 +369,14 @@ where
         };
         for y in room.y0..=(room.y1 - size + 1) {
             for x in room.x0..=(room.x1 - size + 1) {
-                if !pack.fits_inside_room(skel, rid, x, y, size) {
+                if !pack.fits_inside_room(skel, rid, x, y, size)
+                    || (crate::audit::protected_core(key)
+                        && pack.footprint_ext_dist(x, y, size) <= 5.0)
+                {
                     continue;
                 }
                 let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
-                let rim_pen = if is_key_def && edge < 3 { -250.0 } else { 0.0 };
+                let rim_pen = if is_key_def && edge < 6 { -400.0 } else { 0.0 };
                 let s = score_fn(pack, skel, rid, x, y) + rim_pen + rng.next_f64() * 0.15;
                 if best.is_none_or(|(bs, _, _)| s > bs) {
                     best = Some((s, x, y));
@@ -394,11 +408,13 @@ where
     let mut best: Option<(f64, i32, i32)> = None;
     for y in 2..(VILLAGE - size - 1) {
         for x in 2..(VILLAGE - size - 1) {
-            if !pack.fits_interior_any(skel, x, y, size) {
+            if !pack.fits_interior_any(skel, x, y, size)
+                || (crate::audit::protected_core(key) && pack.footprint_ext_dist(x, y, size) <= 5.0)
+            {
                 continue;
             }
             let edge = x.min(y).min(VILLAGE - (x + size)).min(VILLAGE - (y + size));
-            let rim_pen = if is_key_def && edge < 3 { -250.0 } else { 0.0 };
+            let rim_pen = if is_key_def && edge < 6 { -400.0 } else { 0.0 };
             let s = score_fn(pack, skel, x, y) + rim_pen + rng.next_f64() * 0.15;
             if best.is_none_or(|(bs, _, _)| s > bs) {
                 best = Some((s, x, y));
@@ -469,63 +485,208 @@ where
     None
 }
 
-/// Auto-select Firespitter cardinal facing (`N | E | S | W`) to sweep across the densest
-/// nearby threat/entry approaches (toward the base center or flanking TH/Killbox paths).
-fn best_firespitter_dir(cx: f64, cy: f64, th: (f64, f64), kb: (f64, f64), idx: usize) -> Mode {
-    let target = if idx == 0 { th } else { kb };
-    // Point perpendicular/across the TH or Killbox approach, or toward base center if on flank
-    let dx = (22.0 * 0.45 + target.0 * 0.55) - cx;
-    let dy = (22.0 * 0.45 + target.1 * 0.55) - cy;
-    if dx.abs() >= dy.abs() {
-        if dx >= 0.0 {
-            Mode::E
-        } else {
-            Mode::W
+/// Jointly orient four directional defenses against approaches to the TH
+/// and the Monolith. Estimate support on each route after losing the nearest
+/// AD (an opener), then favor the weakest routes. This is a placement prior,
+/// never a substitute for battle outcomes. Explicit mutations stay pinned.
+fn aim_defenses(pack: &mut PackGrid, g: &BaseGenome, th: (f64, f64), mono: (f64, f64)) {
+    const DIRS: [Mode; 8] = [
+        Mode::E,
+        Mode::SE,
+        Mode::S,
+        Mode::SW,
+        Mode::W,
+        Mode::NW,
+        Mode::N,
+        Mode::NE,
+    ];
+    let indices: Vec<_> = ["firespitter", "sweeper"]
+        .into_iter()
+        .flat_map(|key| {
+            pack.buildings
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, b)| (b.key == key).then_some(i))
+        })
+        .collect();
+    if indices.len() != 4 {
+        return;
+    }
+    let mut support = [0.0_f64; 32];
+    let mut cover = [[[0.0; 32]; 8]; 4];
+    for (k, target) in [th, mono].into_iter().enumerate() {
+        for side in 0..16 {
+            let a = std::f64::consts::TAU * side as f64 / 16.0;
+            let (x, y) = (22.0 + 22.0 * a.cos(), 22.0 + 22.0 * a.sin());
+            let lane = 16 * k + side;
+            let lost_ad = pack
+                .buildings
+                .iter()
+                .filter(|b| b.key == "ad")
+                .min_by(|a, b| a.dist(x, y).total_cmp(&b.dist(x, y)));
+            for step in 1..=8 {
+                let t = step as f64 / 9.0;
+                let (px, py) = (x + t * (target.0 - x), y + t * (target.1 - y));
+                for b in &pack.buildings {
+                    let radius = match b.key {
+                        "ad" if !lost_ad.is_some_and(|ad| std::ptr::eq(ad, b)) => 10.0,
+                        "xbow" if b.mode == Some(Mode::Both) => 11.5,
+                        "mat" => 10.0,
+                        "mono" => 11.0,
+                        "inferno" => 9.0,
+                        _ => continue,
+                    };
+                    if b.dist(px, py) <= radius {
+                        support[lane] += 1.0;
+                    }
+                }
+                for (i, &idx) in indices.iter().enumerate() {
+                    let b = &pack.buildings[idx];
+                    let d = b.dist(px, py);
+                    let sweep = i >= 2;
+                    if d > if sweep { 15.0 } else { 16.0 } || d < 1.0 {
+                        continue;
+                    }
+                    let angle = (py - b.cy()).atan2(px - b.cx());
+                    for dir in (0..8).step_by(if sweep { 1 } else { 2 }) {
+                        let bearing = dir as f64 * std::f64::consts::FRAC_PI_4;
+                        let cutoff = if sweep { 52.5_f64 } else { 75.0_f64 };
+                        if (angle - bearing).cos() >= cutoff.to_radians().cos() {
+                            // Sweeping towards the entry delays the push.
+                            let headwind = ((x - target.0) * bearing.cos()
+                                + (y - target.1) * bearing.sin())
+                                / (x - target.0).hypot(y - target.1);
+                            cover[i][dir][lane] +=
+                                if sweep { 2.0 * headwind.max(0.0) } else { 1.0 };
+                        }
+                    }
+                }
+            }
         }
-    } else if dy >= 0.0 {
-        Mode::S
-    } else {
-        Mode::N
+    }
+    let pins = [
+        g.firespitter_dirs[0],
+        g.firespitter_dirs[1],
+        g.sweeper_dirs[0],
+        g.sweeper_dirs[1],
+    ];
+    let mut best = f64::NEG_INFINITY;
+    for n in 0..1024 {
+        let dirs = [(n % 4) * 2, ((n / 4) % 4) * 2, (n / 16) % 8, n / 128];
+        if pins
+            .iter()
+            .zip(dirs)
+            .any(|(p, d)| p.is_some_and(|m| m != DIRS[d]))
+        {
+            continue;
+        }
+        let mut weak = f64::INFINITY;
+        let mut sum = 0.0;
+        for (lane, &initial) in support.iter().enumerate() {
+            let v = initial
+                + cover[0][dirs[0]][lane]
+                + cover[1][dirs[1]][lane]
+                + cover[2][dirs[2]][lane]
+                + cover[3][dirs[3]][lane];
+            weak = weak.min(v);
+            sum += v.sqrt();
+        }
+        let score = weak + 0.2 * sum;
+        if score > best {
+            best = score;
+            for (&idx, d) in indices.iter().zip(dirs) {
+                pack.buildings[idx].mode = Some(DIRS[d]);
+            }
+        }
     }
 }
 
-/// Auto-select Air Sweeper 8-way facing to cover opposite air arcs protecting TH & Killbox.
-fn best_sweeper_dir(cx: f64, cy: f64, other_dir: Option<Mode>, th: (f64, f64)) -> Mode {
-    let dirs: [(Mode, f64, f64); 8] = [
-        (Mode::E, 1.0, 0.0),
-        (Mode::SE, 0.707, 0.707),
-        (Mode::S, 0.0, 1.0),
-        (Mode::SW, -0.707, 0.707),
-        (Mode::W, -1.0, 0.0),
-        (Mode::NW, -0.707, -0.707),
-        (Mode::N, 0.0, -1.0),
-        (Mode::NE, 0.707, -0.707),
-    ];
-    let out_x = cx - 22.0;
-    let out_y = cy - 22.0;
-    let th_dx = th.0 - cx;
-    let th_dy = th.1 - cy;
-    let mut best = Mode::N;
-    let mut best_s = f64::NEG_INFINITY;
-    for &(m, ux, uy) in &dirs {
-        // Point slightly outward from center and guarding the TH/core flank
-        let mut s = (out_x * ux + out_y * uy) * 0.4 + (th_dx * ux + th_dy * uy) * 0.25;
-        if let Some(od) = other_dir {
-            let (ox, oy) = dirs
-                .iter()
-                .find(|(dm, _, _)| *dm == od)
-                .map(|&(_, x, y)| (x, y))
-                .unwrap_or((1.0, 0.0));
-            // Strongly prefer opposite / orthogonal coverage from the other Sweeper!
-            let dot = ux * ox + uy * oy;
-            s -= dot * 12.0;
+/// Match the simulator: Rage reaches the hitbox, invisibility tests the centre.
+/// The latter may conceal attackers as well, so never assume a guaranteed hold.
+pub(crate) fn tower_reaches(mode: Mode, dx: f64, dy: f64, half_hit: f64) -> bool {
+    match mode {
+        Mode::Rage => {
+            (dx.abs() - half_hit)
+                .max(0.0)
+                .hypot((dy.abs() - half_hit).max(0.0))
+                <= 5.0
         }
-        if s > best_s {
-            best_s = s;
-            best = m;
-        }
+        Mode::Invis => dx.hypot(dy) <= 4.5,
+        _ => false,
     }
-    best
+}
+
+pub(crate) fn half_hit(catalog: &Catalog, key: &str, size: i32) -> f64 {
+    catalog
+        .building_types
+        .iter()
+        .find(|(k, _)| k == key)
+        .filter(|(_, b)| catalog.stats.registry.get(&b.name).is_some())
+        .and_then(|(_, b)| catalog.stats.attrs(&b.name).get("hitbox"))
+        .and_then(|v| v.opt_f64())
+        .filter(|&x| x > 0.0)
+        .unwrap_or((size - 1).max(1) as f64)
+        * 0.5
+}
+
+// Placement prior, not combat damage. Budget three active beams for a multi,
+// mid-ramp for single, direct shots only for TH and Monolith. Half the
+// incoming lanes are air, so ground-only and air-only weapons get half credit.
+fn tower_dps(catalog: &Catalog, b: &PlacedBldg) -> f64 {
+    let Some((_, bt)) = catalog.building_types.iter().find(|(k, _)| k == b.key) else {
+        return 0.0;
+    };
+    if b.key == "th" {
+        let ia = catalog.setup.at("inferno_artillery");
+        return ia.at("targets").f64() * ia.at("damage").f64() / ia.at("interval").f64();
+    }
+    if !matches!(
+        b.key,
+        "mono"
+            | "inferno"
+            | "xbow"
+            | "ad"
+            | "mat"
+            | "ric"
+            | "scatter"
+            | "firespitter"
+            | "mgt"
+            | "bt"
+            | "wt"
+            | "at"
+            | "bh"
+            | "tesla"
+            | "cannon"
+            | "mortar"
+    ) {
+        return 0.0;
+    }
+    let Some(level) = catalog.stats.max_level(&bt.name, 17) else {
+        return 0.0;
+    };
+    let stat = |cols: &[&str]| {
+        catalog
+            .stats
+            .get(&bt.name, &Level::Int(level), cols, Some(0.0))
+            .unwrap_or_default()
+    };
+    let dps = stat(&["dps", "Damage per Second"]);
+    match b.key {
+        "inferno" if b.mode == Some(Mode::Multi) => 3.0 * stat(&["Damage per Second per Target"]),
+        "inferno" => stat(&["Damage per Second / After 1.5s"]),
+        "mat" => 3.0 * stat(&["Damage per Second per Archer"]),
+        "ad" | "ric" | "bt" | "cannon" | "mortar" => 0.5 * dps,
+        "xbow" if b.mode == Some(Mode::Ground) => 0.5 * dps,
+        _ => dps,
+    }
+}
+
+#[test]
+fn tower_boundary_depends_on_spell() {
+    assert!(tower_reaches(Mode::Rage, 6.0, 1.0, 1.0));
+    assert!(!tower_reaches(Mode::Rage, 6.0, 1.1, 1.0));
+    assert!(tower_reaches(Mode::Invis, 4.5, 0.0, 1.5));
+    assert!(!tower_reaches(Mode::Invis, 4.5, 0.5, 1.5));
 }
 
 /// Pack all TH17 buildings (except Hidden Teslas, which are placed with deceptive traps!)
@@ -534,6 +695,8 @@ pub fn pack_th17_buildings(
     skel: &WallSkeleton,
     genome: &BaseGenome,
     rng: &mut Rng64,
+    catalog: &Catalog,
+    squad_barracks: bool,
 ) -> Result<PackGrid, String> {
     let mut pack = PackGrid::from_skeleton(skel);
 
@@ -556,102 +719,191 @@ pub fn pack_th17_buildings(
     let cc_rooms = rooms_of(RoomRole::CentralCc);
     let flank_rooms = rooms_of(RoomRole::HeavyFlank);
     let outer_rooms = rooms_of(RoomRole::OuterWing);
+    let st_modes = genome.spell_towers.modes();
+    let is_split_twin = matches!(
+        genome.style,
+        crate::genome::ArchStyle::SplitTwinRage
+            | crate::genome::ArchStyle::DoubleIslandChannel
+            | crate::genome::ArchStyle::AsymmetricAntiTwoBox
+    );
+    let is_invis_fortress = matches!(
+        genome.style,
+        crate::genome::ArchStyle::AntiDipFortress
+            | crate::genome::ArchStyle::DiamondMoat
+            | crate::genome::ArchStyle::SplitTwinRage
+            | crate::genome::ArchStyle::DoubleIslandChannel
+            | crate::genome::ArchStyle::AsymmetricAntiTwoBox
+    ) || (genome.style == crate::genome::ArchStyle::TeaserBox
+        && st_modes.contains(&Mode::Invis));
+    let is_anti_totem_spread = genome.style == crate::genome::ArchStyle::AntiTotemSpread;
+    let fb_scale = if is_anti_totem_spread {
+        1.75 // Strict >= 6.2t dispersion so a 5.0t Totem Spell distracts <= 2-3 air defenses!
+    } else if is_invis_fortress {
+        0.30
+    } else {
+        0.85
+    };
 
     // -------------------------------------------------------------------------
     // STAGE 1: Core Anchors — Town Hall, Unlureable CC, Monolith
     // -------------------------------------------------------------------------
 
+    if genome.routes {
+        for (i, a) in crate::skeleton::anchors(genome).into_iter().enumerate() {
+            let (x, y) = a.position(genome);
+            if !pack.fits_interior_any(skel, x, y, a.size)
+                || (crate::audit::protected_core(a.key)
+                    && pack.footprint_ext_dist(x, y, a.size) <= 5.0)
+            {
+                return Err(format!("blocked or exposed route anchor {}", a.key));
+            }
+            let mode = if a.key == "st" {
+                Some(st_modes[i - 7])
+            } else {
+                None
+            };
+            pack.place(skel, a.key, a.size, x, y, mode, true);
+        }
+    }
+
     // 1A. Town Hall (4x4) — deep inside TownHall room (max Queen standoff!)
-    let th_idx = place_in_rooms(
-        &mut pack,
-        skel,
-        &th_rooms,
-        "th",
-        4,
-        None,
-        true,
-        rng,
-        |p, _, _, x, y| {
-            let ed = p.footprint_ext_dist(x, y, 4);
-            let cx = x as f64 + 2.0;
-            let cy = y as f64 + 2.0;
-            let center_pull = -((cx - 22.0).hypot(cy - 22.0)) * 0.4;
-            ed * 12.0 + center_pull
-        },
-    )
-    .or_else(|| {
-        place_interior_fallback(&mut pack, skel, "th", 4, None, true, rng, |p, _, x, y| {
-            p.footprint_ext_dist(x, y, 4) * 10.0
+    let th_idx = pack
+        .buildings
+        .iter()
+        .position(|b| b.key == "th")
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &th_rooms,
+                "th",
+                4,
+                None,
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let ed = p.footprint_ext_dist(x, y, 4);
+                    let cx = x as f64 + 2.0;
+                    let cy = y as f64 + 2.0;
+                    let center_pull = -((cx - 22.0).hypot(cy - 22.0)) * 0.4;
+                    ed * 12.0 + center_pull
+                },
+            )
+            .or_else(|| {
+                place_interior_fallback(&mut pack, skel, "th", 4, None, true, rng, |p, _, x, y| {
+                    p.footprint_ext_dist(x, y, 4) * 10.0
+                })
+            })
         })
-    })
-    .ok_or_else(|| "failed to place Town Hall inside skeleton".to_owned())?;
+        .ok_or_else(|| "failed to place Town Hall inside skeleton".to_owned())?;
     let th_pos = (pack.buildings[th_idx].cx(), pack.buildings[th_idx].cy());
 
     // 1B. Clan Castle (3x3) — strictly deep/central (unlureable, >= 13.5t from deploy edge!)
-    let mut cc_cands = cc_rooms.clone();
-    cc_cands.extend_from_slice(&flank_rooms);
-    let cc_idx = place_in_rooms(
-        &mut pack,
-        skel,
-        &cc_cands,
-        "cc",
-        3,
-        None,
-        true,
-        rng,
-        |p, _, _, x, y| {
-            let cx = x as f64 + 1.5;
-            let cy = y as f64 + 1.5;
-            let d_center = (cx - 22.0).hypot(cy - 22.0);
-            let d_th = (cx - th_pos.0).hypot(cy - th_pos.1);
-            let ed = p.footprint_ext_dist(x, y, 3);
-            // Deep central unlureable + anti-Fireball separation from TH (> 6.5t)
-            let fb_sep = if d_th >= 6.8 {
-                14.0
-            } else {
-                -15.0 * (6.8 - d_th)
-            };
-            ed * 10.0 - d_center * 3.5 + fb_sep
-        },
-    )
-    .or_else(|| {
-        place_interior_fallback(&mut pack, skel, "cc", 3, None, true, rng, |p, _, x, y| {
-            let cx = x as f64 + 1.5;
-            let cy = y as f64 + 1.5;
-            p.footprint_ext_dist(x, y, 3) * 8.0 - (cx - 22.0).hypot(cy - 22.0) * 3.0
+    let (cc_primary, cc_fb_min) = if cc_rooms.is_empty() {
+        (th_rooms.clone(), 4.2)
+    } else {
+        (cc_rooms.clone(), 6.8)
+    };
+    let cc_idx = pack
+        .buildings
+        .iter()
+        .position(|b| b.key == "cc")
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &cc_primary,
+                "cc",
+                3,
+                None,
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    let d_center = (cx - 22.0).hypot(cy - 22.0);
+                    let d_th = (cx - th_pos.0).hypot(cy - th_pos.1);
+                    let ed = p.footprint_ext_dist(x, y, 3);
+                    // Deep central unlureable + anti-Fireball separation from TH
+                    let fb_sep = if d_th >= cc_fb_min {
+                        14.0
+                    } else {
+                        -15.0 * (cc_fb_min - d_th)
+                    };
+                    ed * 10.0 - d_center * 3.5 + fb_sep
+                },
+            )
+            .or_else(|| {
+                place_in_rooms(
+                    &mut pack,
+                    skel,
+                    &flank_rooms,
+                    "cc",
+                    3,
+                    None,
+                    true,
+                    rng,
+                    |p, _, _, x, y| {
+                        let cx = x as f64 + 1.5;
+                        let cy = y as f64 + 1.5;
+                        p.footprint_ext_dist(x, y, 3) * 10.0 - (cx - 22.0).hypot(cy - 22.0) * 3.5
+                    },
+                )
+            })
+            .or_else(|| {
+                place_interior_fallback(&mut pack, skel, "cc", 3, None, true, rng, |p, _, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    p.footprint_ext_dist(x, y, 3) * 8.0 - (cx - 22.0).hypot(cy - 22.0) * 3.0
+                })
+            })
         })
-    })
-    .ok_or_else(|| "failed to place Clan Castle".to_owned())?;
+        .ok_or_else(|| "failed to place Clan Castle".to_owned())?;
     let cc_pos = (pack.buildings[cc_idx].cx(), pack.buildings[cc_idx].cy());
 
     // 1C. Monolith (3x3) — inside Killbox room, maximally separated from TH (Two-Stage Tome Dilemma!)
-    let mono_idx = place_in_rooms(
-        &mut pack,
-        skel,
-        &kb_rooms,
-        "mono",
-        3,
-        None,
-        true,
-        rng,
-        |p, _, _, x, y| {
-            let cx = x as f64 + 1.5;
-            let cy = y as f64 + 1.5;
-            let ed = p.footprint_ext_dist(x, y, 3);
-            let d_th = (cx - th_pos.0).hypot(cy - th_pos.1);
-            let d_cc = (cx - cc_pos.0).hypot(cy - cc_pos.1);
-            let sep = if d_cc >= 6.5 { 8.0 } else { -10.0 };
-            ed * 14.0 + d_th.min(20.0) * 1.4 + sep
-        },
-    )
-    .or_else(|| {
-        place_interior_fallback(&mut pack, skel, "mono", 3, None, true, rng, |p, _, x, y| {
-            let cx = x as f64 + 1.5;
-            let cy = y as f64 + 1.5;
-            p.footprint_ext_dist(x, y, 3) * 12.0 + (cx - th_pos.0).hypot(cy - th_pos.1)
+    let mono_idx = pack
+        .buildings
+        .iter()
+        .position(|b| b.key == "mono")
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &kb_rooms,
+                "mono",
+                3,
+                None,
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    let ed = p.footprint_ext_dist(x, y, 3);
+                    let d_th = (cx - th_pos.0).hypot(cy - th_pos.1);
+                    let d_cc = (cx - cc_pos.0).hypot(cy - cc_pos.1);
+                    let sep = if d_cc >= 6.5 { 8.0 } else { -10.0 };
+                    ed * 14.0 + d_th.min(20.0) * 1.4 + sep
+                },
+            )
+            .or_else(|| {
+                place_interior_fallback(
+                    &mut pack,
+                    skel,
+                    "mono",
+                    3,
+                    None,
+                    true,
+                    rng,
+                    |p, _, x, y| {
+                        let cx = x as f64 + 1.5;
+                        let cy = y as f64 + 1.5;
+                        p.footprint_ext_dist(x, y, 3) * 12.0 + (cx - th_pos.0).hypot(cy - th_pos.1)
+                    },
+                )
+            })
         })
-    })
-    .ok_or_else(|| "failed to place Monolith".to_owned())?;
+        .ok_or_else(|| "failed to place Monolith".to_owned())?;
     let mono_pos = (pack.buildings[mono_idx].cx(), pack.buildings[mono_idx].cy());
 
     // -------------------------------------------------------------------------
@@ -661,15 +913,32 @@ pub fn pack_th17_buildings(
     //  towers genuinely cluster 3-5+ heavy defenses inside their 5.0t / 4.5t auras!)
     // -------------------------------------------------------------------------
 
-    // 2B. Scattershots x2 (3x3) — spread on opposite flanks from each other and from TH/Mono!
-    let mut scatter_rooms = flank_rooms.clone();
-    scatter_rooms.extend_from_slice(&kb_rooms);
-    scatter_rooms.extend_from_slice(&cc_rooms);
-    for _ in 0..2 {
+    // 2B. Scattershots x2 (3x3) — on Fortress/Invis-Core, Scatter #0 anchors the Central Core
+    //     right beside TH + Firespitter + Rage/Invis, while Scatter #1 anchors Monolith/Flank!
+    let mut scatter_rooms = if is_invis_fortress {
+        let mut r = th_rooms.clone();
+        r.extend_from_slice(&flank_rooms);
+        r.extend_from_slice(&kb_rooms);
+        r.extend_from_slice(&cc_rooms);
+        r
+    } else {
+        let mut r = flank_rooms.clone();
+        r.extend_from_slice(&kb_rooms);
+        r.extend_from_slice(&cc_rooms);
+        r
+    };
+    for si in 0..2 {
+        let preferred = if is_invis_fortress && si == 0 {
+            &th_rooms
+        } else if is_split_twin && si == 1 && !kb_rooms.is_empty() {
+            &kb_rooms
+        } else {
+            &scatter_rooms
+        };
         let _ = place_in_rooms(
             &mut pack,
             skel,
-            &scatter_rooms,
+            preferred,
             "scatter",
             3,
             None,
@@ -679,7 +948,7 @@ pub fn pack_th17_buildings(
                 let cx = x as f64 + 1.5;
                 let cy = y as f64 + 1.5;
                 let ed = p.footprint_ext_dist(x, y, 3);
-                let fb = p.fireball_neighbors(cx, cy);
+                let fb = p.fireball_neighbors(cx, cy) * fb_scale;
                 let gap = p.min_bldg_gap(x, y, 3, true);
                 let other_scat: f64 = p
                     .buildings
@@ -687,9 +956,35 @@ pub fn pack_th17_buildings(
                     .filter(|b| b.key == "scatter")
                     .map(|b| b.dist(cx, cy).min(18.0))
                     .sum();
-                ed * 13.0 - fb * 8.5 + other_scat * 1.6 + if gap >= 2 { 8.0 } else { -12.0 }
+                let th_pull = if is_invis_fortress && si == 0 {
+                    -(cx - th_pos.0).hypot(cy - th_pos.1) * 2.2
+                } else {
+                    0.0
+                };
+                ed * 13.0 - fb * 8.5
+                    + other_scat * 1.6
+                    + th_pull
+                    + if gap >= 1 { 7.0 } else { -10.0 }
             },
         )
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &scatter_rooms,
+                "scatter",
+                3,
+                None,
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    p.footprint_ext_dist(x, y, 3) * 11.0
+                        - p.fireball_neighbors(cx, cy) * 6.0 * fb_scale
+                },
+            )
+        })
         .or_else(|| {
             place_interior_fallback(
                 &mut pack,
@@ -702,21 +997,38 @@ pub fn pack_th17_buildings(
                 |p, _, x, y| {
                     let cx = x as f64 + 1.5;
                     let cy = y as f64 + 1.5;
-                    p.footprint_ext_dist(x, y, 3) * 10.0 - p.fireball_neighbors(cx, cy) * 6.0
+                    p.footprint_ext_dist(x, y, 3) * 10.0
+                        - p.fireball_neighbors(cx, cy) * 6.0 * fb_scale
                 },
             )
         });
     }
+    let _ = &mut scatter_rooms;
 
-    // 2C. Firespitters x2 (3x3) — deep central/flank crossfire sweeping main push corridors!
-    let mut fs_rooms = cc_rooms.clone();
-    fs_rooms.extend_from_slice(&flank_rooms);
-    fs_rooms.extend_from_slice(&kb_rooms);
+    // 2C. Firespitters x2 (3x3) — on Fortress, anchor #0 inside the Central Island beside TH+Rage!
+    let mut fs_rooms = if is_invis_fortress {
+        let mut r = th_rooms.clone();
+        r.extend_from_slice(&cc_rooms);
+        r.extend_from_slice(&flank_rooms);
+        r
+    } else {
+        let mut r = cc_rooms.clone();
+        r.extend_from_slice(&flank_rooms);
+        r.extend_from_slice(&kb_rooms);
+        r
+    };
     for i in 0..2 {
+        let preferred = if is_invis_fortress && i == 0 {
+            &th_rooms
+        } else if is_split_twin && i == 1 && !kb_rooms.is_empty() {
+            &kb_rooms
+        } else {
+            &fs_rooms
+        };
         let idx_opt = place_in_rooms(
             &mut pack,
             skel,
-            &fs_rooms,
+            preferred,
             "firespitter",
             3,
             Some(Mode::N),
@@ -726,7 +1038,7 @@ pub fn pack_th17_buildings(
                 let cx = x as f64 + 1.5;
                 let cy = y as f64 + 1.5;
                 let ed = p.footprint_ext_dist(x, y, 3);
-                let fb = p.fireball_neighbors(cx, cy);
+                let fb = p.fireball_neighbors(cx, cy) * fb_scale;
                 let gap = p.min_bldg_gap(x, y, 3, true);
                 let other_fs: f64 = p
                     .buildings
@@ -734,9 +1046,35 @@ pub fn pack_th17_buildings(
                     .filter(|b| b.key == "firespitter")
                     .map(|b| b.dist(cx, cy).min(16.0))
                     .sum();
-                ed * 13.0 - fb * 8.0 + other_fs * 1.4 + if gap >= 2 { 7.0 } else { -12.0 }
+                let core_pull = if is_invis_fortress && i == 0 {
+                    -(cx - th_pos.0).hypot(cy - th_pos.1) * 2.5
+                } else {
+                    0.0
+                };
+                ed * 13.0 - fb * 7.5
+                    + other_fs * 1.4
+                    + core_pull
+                    + if gap >= 1 { 6.0 } else { -10.0 }
             },
         )
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &fs_rooms,
+                "firespitter",
+                3,
+                Some(Mode::N),
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let cx = x as f64 + 1.5;
+                    let cy = y as f64 + 1.5;
+                    p.footprint_ext_dist(x, y, 3) * 10.0
+                        - p.fireball_neighbors(cx, cy) * 6.0 * fb_scale
+                },
+            )
+        })
         .or_else(|| {
             place_interior_fallback(
                 &mut pack,
@@ -749,34 +1087,47 @@ pub fn pack_th17_buildings(
                 |p, _, x, y| {
                     let cx = x as f64 + 1.5;
                     let cy = y as f64 + 1.5;
-                    p.footprint_ext_dist(x, y, 3) * 10.0 - p.fireball_neighbors(cx, cy) * 6.0
+                    p.footprint_ext_dist(x, y, 3) * 10.0
+                        - p.fireball_neighbors(cx, cy) * 6.0 * fb_scale
                 },
             )
         });
-        if let Some(bi) = idx_opt {
-            let cx = pack.buildings[bi].cx();
-            let cy = pack.buildings[bi].cy();
-            let dir = genome.firespitter_dirs[i]
-                .unwrap_or_else(|| best_firespitter_dir(cx, cy, th_pos, mono_pos, i));
-            pack.buildings[bi].mode = Some(dir);
-        }
+        idx_opt.ok_or_else(|| "no directional defense slot".to_owned())?;
     }
+    let _ = &mut fs_rooms;
 
-    // 2D. Inferno Towers x3 (2x2) — spread across 3 distinct compartments (Anti-Fireball!)
-    let mut inf_rooms = flank_rooms.clone();
-    inf_rooms.extend_from_slice(&kb_rooms);
-    inf_rooms.extend_from_slice(&cc_rooms);
-    inf_rooms.extend_from_slice(&th_rooms);
+    // 2D. Inferno Towers x3 (2x2) — on Fortress, put Inferno #0 (Multi!) right inside the TH core!
+    let inf_rooms = if is_invis_fortress {
+        let mut r = th_rooms.clone();
+        r.extend_from_slice(&flank_rooms);
+        r.extend_from_slice(&kb_rooms);
+        r.extend_from_slice(&cc_rooms);
+        r
+    } else {
+        let mut r = flank_rooms.clone();
+        r.extend_from_slice(&kb_rooms);
+        r.extend_from_slice(&cc_rooms);
+        r.extend_from_slice(&th_rooms);
+        r
+    };
     for i in 0..3 {
-        let mode = if (i as u8) < genome.inferno_singles {
+        // Assign Multi first to slot #0 so the Central Fortress Island gets Multi-Inferno against Totem Dragons!
+        let mode = if (i as u8) >= 3_u8.saturating_sub(genome.inferno_singles) {
             Mode::Single
         } else {
             Mode::Multi
         };
+        let preferred = if is_invis_fortress && i == 0 {
+            &th_rooms
+        } else if is_split_twin && i == 1 && !kb_rooms.is_empty() {
+            &kb_rooms
+        } else {
+            &inf_rooms
+        };
         let _ = place_in_rooms(
             &mut pack,
             skel,
-            &inf_rooms,
+            preferred,
             "inferno",
             2,
             Some(mode),
@@ -786,7 +1137,7 @@ pub fn pack_th17_buildings(
                 let cx = x as f64 + 1.0;
                 let cy = y as f64 + 1.0;
                 let ed = p.footprint_ext_dist(x, y, 2);
-                let fb = p.fireball_neighbors(cx, cy);
+                let fb = p.fireball_neighbors(cx, cy) * fb_scale;
                 let gap = p.min_bldg_gap(x, y, 2, true);
                 let same_room_inf = p
                     .buildings
@@ -798,12 +1149,36 @@ pub fn pack_th17_buildings(
                     .filter(|b| b.key == "inferno")
                     .map(|b| b.dist(cx, cy).min(16.0))
                     .sum();
+                let th_pull = if is_invis_fortress && i == 0 {
+                    -(cx - th_pos.0).hypot(cy - th_pos.1) * 2.0
+                } else {
+                    0.0
+                };
                 ed * 12.0 - fb * 8.0
                     + other_inf * 1.2
-                    + if same_room_inf { -24.0 } else { 8.0 }
-                    + if gap >= 2 { 7.0 } else { -10.0 }
+                    + th_pull
+                    + if same_room_inf { -18.0 } else { 8.0 }
+                    + if gap >= 1 { 6.0 } else { -8.0 }
             },
         )
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &inf_rooms,
+                "inferno",
+                2,
+                Some(mode),
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let cx = x as f64 + 1.0;
+                    let cy = y as f64 + 1.0;
+                    p.footprint_ext_dist(x, y, 2) * 10.0
+                        - p.fireball_neighbors(cx, cy) * 6.0 * fb_scale
+                },
+            )
+        })
         .or_else(|| {
             place_interior_fallback(
                 &mut pack,
@@ -905,7 +1280,7 @@ pub fn pack_th17_buildings(
     // 3A. Air Defenses x4 (3x3) — one per quadrant, strictly anti-Giant-Arrow collinear!
     let mut ad_rooms = all_non_dead.clone();
     rng.shuffle(&mut ad_rooms);
-    for _ in 0..4 {
+    for _ in pack.buildings.iter().filter(|b| b.key == "ad").count()..4 {
         let _ = place_in_rooms(
             &mut pack,
             skel,
@@ -953,8 +1328,7 @@ pub fn pack_th17_buildings(
     }
 
     // 3B. Air Sweepers x2 (2x2) — deep inside core/flanks, non-collinear with ADs, opposite arcs!
-    let mut prev_sweeper_dir = None;
-    for i in 0..2 {
+    for _ in 0..2 {
         let idx_opt = place_in_rooms(
             &mut pack,
             skel,
@@ -976,7 +1350,7 @@ pub fn pack_th17_buildings(
                     .filter(|b| b.key == "sweeper")
                     .map(|b| b.dist(cx, cy).min(14.0))
                     .sum::<f64>();
-                ed * 7.0 - d_center * 1.4 - arrow * 2.0 + other_sw * 1.2
+                ed * 7.5 - d_center * 1.4 - arrow * 3.8 + other_sw * 1.2
             },
         )
         .or_else(|| {
@@ -991,14 +1365,7 @@ pub fn pack_th17_buildings(
                 |p, _, x, y| p.footprint_ext_dist(x, y, 2) * 5.0,
             )
         });
-        if let Some(bi) = idx_opt {
-            let cx = pack.buildings[bi].cx();
-            let cy = pack.buildings[bi].cy();
-            let dir = genome.sweeper_dirs[i]
-                .unwrap_or_else(|| best_sweeper_dir(cx, cy, prev_sweeper_dir, th_pos));
-            pack.buildings[bi].mode = Some(dir);
-            prev_sweeper_dir = Some(dir);
-        }
+        idx_opt.ok_or_else(|| "no directional defense slot".to_owned())?;
     }
 
     // 3C. X-Bows x4 (3x3) — spread across compartments covering flanks + Flame Flinger denial!
@@ -1059,7 +1426,7 @@ pub fn pack_th17_buildings(
     // -------------------------------------------------------------------------
     let interior_storage_keys: [&'static str; 9] =
         ["ds", "gs", "es", "gs", "es", "gs", "es", "gs", "es"];
-    let target_int_stor = genome.interior_storages.clamp(3, 5);
+    let target_int_stor = genome.interior_storages.clamp(4, 9);
     let mut placed_int_stor = 0usize;
     let mut exterior_storages: Vec<&'static str> = Vec::new();
     for &skey in &interior_storage_keys {
@@ -1161,17 +1528,41 @@ pub fn pack_th17_buildings(
     }
 
     // -------------------------------------------------------------------------
-    // STAGE 5B: Spell Towers x2 (2x2) — placed AFTER all major defenses so:
-    //   - Rage Spell Tower (5.0t aura) genuinely clusters 3-5+ heavy defenses!
-    //   - Invis Spell Tower (4.5t aura) cloaks TH / Monolith + 2+ core defenses!
-    //   - Poison / EQ Spell Tower (9.0t trigger) locks down the TH/Monolith/CC killzone!
-    // -------------------------------------------------------------------------
-    let st_modes = genome.spell_towers.modes();
-    for (i, &st_mode) in st_modes.iter().enumerate() {
+    // Recompute the available DPS once per layout, outside the slot loop.
+    let coverage: Vec<_> = pack
+        .buildings
+        .iter()
+        .map(|b| (half_hit(catalog, b.key, b.size), tower_dps(catalog, b)))
+        .collect();
+    let is_double_invis = st_modes == [Mode::Invis, Mode::Invis];
+    let is_ring_donut = genome.style == crate::genome::ArchStyle::HollowRingDonut;
+    for (i, &st_mode) in st_modes
+        .iter()
+        .enumerate()
+        .skip(pack.buildings.iter().filter(|b| b.key == "st").count())
+    {
+        let st_cands = if (matches!(
+            genome.style,
+            crate::genome::ArchStyle::AntiDipFortress | crate::genome::ArchStyle::DiamondMoat
+        ) && (i == 0 || is_double_invis))
+            || ((is_split_twin || is_anti_totem_spread) && i == 0 && !th_rooms.is_empty())
+        {
+            &th_rooms
+        } else if (is_split_twin || is_anti_totem_spread) && i == 1 && !kb_rooms.is_empty() {
+            &kb_rooms
+        } else if is_ring_donut && !cc_rooms.is_empty() {
+            if i == 0 || is_double_invis {
+                &cc_rooms
+            } else {
+                &all_non_dead
+            }
+        } else {
+            &all_non_dead
+        };
         let _ = place_in_rooms(
             &mut pack,
             skel,
-            &all_non_dead,
+            st_cands,
             "st",
             2,
             Some(st_mode),
@@ -1181,13 +1572,31 @@ pub fn pack_th17_buildings(
                 let cx = x as f64 + 1.0;
                 let cy = y as f64 + 1.0;
                 let ed = p.footprint_ext_dist(x, y, 2);
+                let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
+                // Edge depth is a structural filter. Cast timing is tested in battle.
+                let bait_pen = if map_edge < 9 {
+                    -10_000.0 - (9 - map_edge) as f64 * 1_000.0
+                } else if map_edge < 11 {
+                    -(11 - map_edge) as f64 * 55.0
+                } else {
+                    18.0
+                };
                 let other_st_pen: f64 = p
                     .buildings
                     .iter()
                     .filter(|b| b.key == "st")
                     .map(|b| {
                         let d = b.dist(cx, cy);
-                        if d < 6.5 {
+                        if is_double_invis {
+                            // Sequential Double-Invis core (like r18a & r18b!): ideal 3.2..=6.5t apart!
+                            if d < 2.8 {
+                                -35.0
+                            } else if d <= 6.8 {
+                                12.0
+                            } else {
+                                -2.5 * (d - 6.8)
+                            }
+                        } else if d < 6.5 {
                             -45.0
                         } else if d < 9.0 {
                             -10.0
@@ -1196,67 +1605,76 @@ pub fn pack_th17_buildings(
                         }
                     })
                     .sum();
-                let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * 0.4;
+                let arrow_mult = if st_mode == Mode::Invis { 4.2 } else { 2.8 };
+                let arrow_pen = p.arrow_collinearity_penalty(cx, cy) * arrow_mult;
 
                 match st_mode {
-                    Mode::Rage => {
-                        // Rage Tower boosts ALL friendly defenses within 5.0t by +90% DPS!
-                        let mut rage_val = 0.0_f64;
-                        let mut rage_cnt = 0usize;
-                        for b in &p.buildings {
-                            let d = b.dist(cx, cy);
-                            if d > 4.95 {
+                    Mode::Rage | Mode::Invis => {
+                        let mut value = 0.0;
+                        let mut count = 0;
+                        for (b, &(half, dps)) in p.buildings.iter().zip(&coverage) {
+                            let audit_eligible = if st_mode == Mode::Invis {
+                                matches!(
+                                    b.key,
+                                    "th" | "cc"
+                                        | "mono"
+                                        | "scatter"
+                                        | "inferno"
+                                        | "firespitter"
+                                        | "mgt"
+                                        | "xbow"
+                                        | "ric"
+                                        | "mat"
+                                        | "ad"
+                                        | "crafting"
+                                )
+                            } else {
+                                matches!(
+                                    b.key,
+                                    "th" | "mono"
+                                        | "scatter"
+                                        | "inferno"
+                                        | "firespitter"
+                                        | "mgt"
+                                        | "xbow"
+                                        | "ric"
+                                        | "mat"
+                                        | "ad"
+                                        | "bt"
+                                        | "wt"
+                                        | "at"
+                                        | "crafting"
+                                )
+                            };
+                            if !audit_eligible
+                                || !tower_reaches(st_mode, b.cx() - cx, b.cy() - cy, half)
+                            {
                                 continue;
                             }
-                            let w = match b.key {
-                                "th" | "mono" => 15.0,
-                                "scatter" | "firespitter" | "inferno" | "mgt" | "crafting" => 12.0,
-                                "xbow" | "ric" | "mat" | "ad" => 8.5,
-                                "bt" | "wt" | "at" => 3.5,
-                                _ => 0.0,
+                            count += 1;
+                            let shared = p.buildings.iter().any(|prev| {
+                                prev.key == "st"
+                                    && prev.mode == Some(st_mode)
+                                    && tower_reaches(
+                                        st_mode,
+                                        b.cx() - prev.cx(),
+                                        b.cy() - prev.cy(),
+                                        half,
+                                    )
+                            });
+                            let eff_dps = if b.key == "cc" { 240.0 } else { dps };
+                            let effect = if st_mode == Mode::Rage {
+                                0.6 * eff_dps
+                            } else {
+                                eff_dps
                             };
-                            if w > 0.0 {
-                                rage_val += w;
-                                rage_cnt += 1;
+                            value += effect * if shared { 0.15 } else { 1.0 };
+                            if st_mode == Mode::Invis && b.key == "th" && !shared {
+                                value += 650.0;
                             }
                         }
-                        let cluster_bonus = match rage_cnt {
-                            0..=1 => -80.0,
-                            2 => 4.0,
-                            3 => 28.0,
-                            4 => 42.0,
-                            _ => 50.0,
-                        };
-                        ed * 7.0 + rage_val + cluster_bonus + other_st_pen - arrow_pen
-                    }
-                    Mode::Invis => {
-                        // Invis Tower (4.5t radius) must cloak TH/Mono + >= 1-2 core defenses!
-                        let mut inv_val = 0.0_f64;
-                        let mut inv_cnt = 0usize;
-                        for b in &p.buildings {
-                            let d = b.dist(cx, cy);
-                            if d > 4.45 {
-                                continue;
-                            }
-                            let w = match b.key {
-                                "th" => 18.0,
-                                "mono" => 16.0,
-                                "scatter" | "firespitter" | "inferno" | "cc" => 11.0,
-                                "xbow" | "mgt" | "crafting" | "ric" | "mat" => 6.5,
-                                _ => 0.0,
-                            };
-                            if w > 0.0 {
-                                inv_val += w;
-                                inv_cnt += 1;
-                            }
-                        }
-                        let cloak_bonus = match inv_cnt {
-                            0..=1 => -70.0,
-                            2 => 18.0,
-                            3 => 30.0,
-                            _ => 34.0,
-                        };
-                        ed * 8.0 + inv_val + cloak_bonus + other_st_pen - arrow_pen
+                        let sparse = if count < 2 { 500.0 } else { 0.0 };
+                        ed * 5.0 + bait_pen + value / 10.0 - sparse + other_st_pen - arrow_pen
                     }
                     _ => {
                         // Poison / EQ (9.0t trigger): guard TH/Monolith/CC killbox or central choke!
@@ -1271,11 +1689,29 @@ pub fn pack_th17_buildings(
                         let cc_bonus = if d_cc <= 7.0 { 6.0 } else { 0.0 };
                         let gap = p.min_bldg_gap(x, y, 2, true);
                         let gap_score = if gap >= 1 { 5.0 } else { -6.0 };
-                        ed * 10.0 + range_score + cc_bonus + gap_score + other_st_pen - arrow_pen
+                        ed * 10.0 + bait_pen + range_score + cc_bonus + gap_score + other_st_pen
+                            - arrow_pen
                     }
                 }
             },
         )
+        .or_else(|| {
+            place_in_rooms(
+                &mut pack,
+                skel,
+                &all_non_dead,
+                "st",
+                2,
+                Some(st_mode),
+                true,
+                rng,
+                |p, _, _, x, y| {
+                    let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
+                    let pen = if map_edge < 9 { -10_000.0 } else { 0.0 };
+                    p.footprint_ext_dist(x, y, 2) * 8.0 + pen
+                },
+            )
+        })
         .or_else(|| {
             place_interior_fallback(
                 &mut pack,
@@ -1285,7 +1721,11 @@ pub fn pack_th17_buildings(
                 Some(st_mode),
                 true,
                 rng,
-                |p, _, x, y| p.footprint_ext_dist(x, y, 2) * 8.0,
+                |p, _, x, y| {
+                    let map_edge = x.min(y).min(VILLAGE - (x + 2)).min(VILLAGE - (y + 2));
+                    let pen = if map_edge < 9 { -10_000.0 } else { 0.0 };
+                    p.footprint_ext_dist(x, y, 2) * 8.0 + pen
+                },
             )
         });
     }
@@ -1311,15 +1751,21 @@ pub fn pack_th17_buildings(
                     .filter(|b| b.key == "banner")
                     .map(|b| b.dist(cx, cy))
                     .fold(15.0_f64, f64::min);
-                // Put 1-2 banners guarding TH/Killbox/CC approaches
-                let anchor_bonus = if i == 0 {
-                    -(cx - th_pos.0).hypot(cy - th_pos.1) * 0.4
-                } else if i == 1 {
-                    -(cx - mono_pos.0).hypot(cy - mono_pos.1) * 0.4
+                // Stack 2 Totem-immune defending heroes around the TH killzone (#0, #2) and
+                // 2 around the Monolith killzone (#1, #3), spaced 3.5..=7t so 1 Freeze can't clip both!
+                let target = if i % 2 == 0 { th_pos } else { mono_pos };
+                let d_anc = (cx - target.0).hypot(cy - target.1);
+                let anchor_bonus = if (3.2..=6.8).contains(&d_anc) {
+                    14.0 - (d_anc - 4.8).abs() * 2.2
                 } else {
-                    0.0
+                    -d_anc * 1.1
                 };
-                ed * 4.0 + min_hb.min(12.0) * 1.4 + anchor_bonus
+                let sep_bonus = if min_hb < 3.4 {
+                    -18.0
+                } else {
+                    min_hb.min(10.0) * 1.1
+                };
+                ed * 4.5 + sep_bonus + anchor_bonus
             },
         )
         .or_else(|| {
@@ -1387,13 +1833,25 @@ pub fn pack_th17_buildings(
     // -------------------------------------------------------------------------
     let minor_interior_list: [&'static str; 9] =
         ["bt", "bt", "wt", "at", "wt", "at", "wt", "wt", "wt"];
-    let target_int_minor = genome.interior_minor_defs.clamp(3, 8);
+    let target_int_minor = genome.interior_minor_defs.clamp(4, 9);
     let mut placed_int_minor = 0usize;
     let mut exterior_minors: Vec<&'static str> = Vec::new();
     let mut minor_rooms = outer_rooms.clone();
     minor_rooms.extend_from_slice(&flank_rooms);
-    minor_rooms.extend_from_slice(&kb_rooms);
-    minor_rooms.extend_from_slice(&th_rooms);
+    if !is_split_twin {
+        minor_rooms.extend_from_slice(&kb_rooms);
+    }
+    // On VIP-core styles, keep WT/AT/BT OUT of the VIP Killbox Islands!
+    if !matches!(
+        genome.style,
+        crate::genome::ArchStyle::AntiDipFortress
+            | crate::genome::ArchStyle::DiamondMoat
+            | crate::genome::ArchStyle::SplitTwinRage
+            | crate::genome::ArchStyle::DoubleIslandChannel
+            | crate::genome::ArchStyle::AsymmetricAntiTwoBox
+    ) {
+        minor_rooms.extend_from_slice(&th_rooms);
+    }
 
     for &mkey in &minor_interior_list {
         if placed_int_minor < target_int_minor {
@@ -1511,11 +1969,11 @@ pub fn pack_th17_buildings(
             min_big.min(14.0) * 1.1
         })
         .or_else(|| {
-            // Fallback anywhere on 44x44 map if exterior ring is super tight
+            // Strict EXTERIOR fallback (NEVER dump Camps/Hero Hall/Workshop inside walls!)
             let mut best = None;
             for y in 0..=(VILLAGE - 4) {
                 for x in 0..=(VILLAGE - 4) {
-                    if pack.fits(x, y, 4) {
+                    if pack.fits_exterior(skel, x, y, 4) {
                         let wd = pack.wall_dist[y as usize][x as usize];
                         let s = -(wd as f64);
                         if best.is_none_or(|(bs, _, _)| s > bs) {
@@ -1547,6 +2005,9 @@ pub fn pack_th17_buildings(
         small_trash.push(("gm", 3));
         small_trash.push(("ec", 3));
     }
+    if squad_barracks {
+        small_trash.push(("squad", 3));
+    }
     small_trash.push(("bob", 2));
 
     // Track angular sector density (12 sectors) so trash forms a cohesive continuous ring!
@@ -1570,11 +2031,11 @@ pub fn pack_th17_buildings(
             gap_s - (sector_counts[sec] as f64) * 3.0
         })
         .or_else(|| {
-            // Fallback anywhere free on map
+            // Strict EXTERIOR fallback (NEVER dump Gold Mines/Collectors/Drills/Helper Hut inside walls!)
             let mut best = None;
             for y in 0..=(VILLAGE - tsize) {
                 for x in 0..=(VILLAGE - tsize) {
-                    if pack.fits(x, y, tsize) {
+                    if pack.fits_exterior(skel, x, y, tsize) {
                         let s = -(pack.wall_dist[y as usize][x as usize] as f64);
                         if best.is_none_or(|(bs, _, _)| s > bs) {
                             best = Some((s, x, y));
@@ -1594,6 +2055,7 @@ pub fn pack_th17_buildings(
         }
     }
 
+    aim_defenses(&mut pack, genome, th_pos, mono_pos);
     Ok(pack)
 }
 

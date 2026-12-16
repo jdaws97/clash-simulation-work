@@ -688,6 +688,50 @@ impl Catalog {
         Ok(Self::from_json(&value, &path.display().to_string()))
     }
 
+    /// November 2026 inventory overlay for base search. Keep the pinned replay
+    /// catalog unchanged for historical fixtures. https://cocwiki.com/buildings/squad-barracks
+    pub fn add_squad_barracks(&mut self) {
+        const NAME: &str = "Squad Barracks";
+        if self.stats.registry.get(NAME).is_some() {
+            return;
+        }
+        use crate::wire::{num, obj, string};
+        let mut registry = self.stats.registry.clone();
+        let Json::Obj(records) = &mut registry else {
+            unreachable!()
+        };
+        let levels = (1..=12)
+            .map(|level| {
+                obj([
+                    ("level", num(level as f64)),
+                    ("required_townhall", num((level + 7) as f64)),
+                    ("hitpoints", num((440 + 60 * level) as f64)),
+                    ("dps", num(0.0)),
+                ])
+            })
+            .collect();
+        records.push((
+            NAME.into(),
+            obj([
+                ("name", string(NAME)),
+                ("kind", string("building")),
+                ("attrs", Json::Obj(vec![])),
+                ("levels", Json::Arr(levels)),
+            ]),
+        ));
+        self.stats = Stats::new(registry);
+        let mut building = self
+            .building_types
+            .iter()
+            .find(|(key, _)| key == "dbarracks")
+            .expect("Dark Barracks")
+            .1
+            .clone();
+        building.key = "squad".into();
+        building.name = NAME.into();
+        self.building_types.push((building.key.clone(), building));
+    }
+
     /// Load `catalog.json` and append verified TH19 offense levels (`required_town_hall = 19`)
     /// from `data/source/th19-offense-2026-12.json` (extracted from live `ClashKingAssets`).
     ///
@@ -705,6 +749,24 @@ impl Catalog {
             .map_err(|error| format!("{}: {error}", overlay_path.display()))?;
         let ov = json::parse(&ov_text)
             .map_err(|error| format!("{}: {error}", overlay_path.display()))?;
+
+        // A cloned wiki row can override the normalized requirement on lookup.
+        fn normalize_upgrade(row: &mut Json, name: &str) {
+            if let Json::Obj(fields) = row {
+                if let Some((_, Json::Obj(wiki))) = fields.iter_mut().find(|(k, _)| k == "wiki") {
+                    for (k, v) in wiki {
+                        match k.as_str() {
+                            "Town Hall Level Required" => *v = Json::Num(19.0),
+                            "Laboratory Level Required" => *v = Json::Num(17.0),
+                            "Hero Hall Level Required" => *v = Json::Num(13.0),
+                            // https://cocwiki.com/spells/totem-spell
+                            "Totem Hitpoints" if name == "Totem Spell" => *v = Json::Num(14000.0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
 
         // Collect (name, new_level, hp, dps) entries from heroes & troops sections.
         let mut unit_upgrades: Vec<(String, i64, f64, f64)> = Vec::new();
@@ -738,6 +800,42 @@ impl Catalog {
             if let Some((_, Json::Obj(ref mut registry))) =
                 root_map.iter_mut().find(|(k, _)| k == "registry")
             {
+                // Production caps for compiling TH19 armies before planning.
+                // https://supercell.com/en/games/clashofclans/blog/release-notes/the-clash-of-titans-update-is-rolling-out/
+                for (name, level, caps) in [
+                    ("Laboratory", 17, vec![]),
+                    ("Hero Hall", 13, vec![("Hero Slots", 4)]),
+                    (
+                        "Clan Castle",
+                        15,
+                        vec![
+                            ("Troop Capacity", 60),
+                            ("Spell Capacity", 4),
+                            ("Laboratory Level Cap", 17),
+                        ],
+                    ),
+                ] {
+                    let Some((_, Json::Obj(record))) = registry.iter_mut().find(|(k, _)| k == name)
+                    else {
+                        return Err(format!("missing {name}"));
+                    };
+                    let Some((_, Json::Arr(levels))) =
+                        record.iter_mut().find(|(k, _)| k == "levels")
+                    else {
+                        return Err(format!("missing levels for {name}"));
+                    };
+                    if !levels.iter().any(|row| row.at("level").i64() == level) {
+                        let mut row = vec![
+                            ("level".into(), Json::Num(level as f64)),
+                            ("required_townhall".into(), Json::Num(19.0)),
+                        ];
+                        row.extend(
+                            caps.into_iter()
+                                .map(|(k, v)| (k.into(), Json::Num(v as f64))),
+                        );
+                        levels.push(Json::Obj(row));
+                    }
+                }
                 for (name, new_lv, hp, dps) in &unit_upgrades {
                     if let Some((_, Json::Obj(ref mut rec))) =
                         registry.iter_mut().find(|(k, _)| k == name)
@@ -762,20 +860,21 @@ impl Catalog {
                                                 "dps" | "damage_per_second" => {
                                                     *v = Json::Num(dps.abs());
                                                 }
-                                                "required_town_hall"
+                                                "required_townhall"
                                                 | "town_hall_level_required" => {
                                                     *v = Json::Num(19.0);
                                                 }
                                                 _ => {}
                                             }
                                         }
-                                        if !m.iter().any(|(k, _)| k == "required_town_hall") {
+                                        if !m.iter().any(|(k, _)| k == "required_townhall") {
                                             m.push((
-                                                "required_town_hall".to_owned(),
+                                                "required_townhall".to_owned(),
                                                 Json::Num(19.0),
                                             ));
                                         }
                                     }
+                                    normalize_upgrade(&mut next, name);
                                     levels.push(next);
                                     prev_unit_levels.push((
                                         name.clone(),
@@ -812,20 +911,21 @@ impl Catalog {
                                                 "damage" | "total_damage" if *dmg != 0.0 => {
                                                     *v = Json::Num(dmg.abs());
                                                 }
-                                                "required_town_hall"
+                                                "required_townhall"
                                                 | "town_hall_level_required" => {
                                                     *v = Json::Num(19.0);
                                                 }
                                                 _ => {}
                                             }
                                         }
-                                        if !m.iter().any(|(k, _)| k == "required_town_hall") {
+                                        if !m.iter().any(|(k, _)| k == "required_townhall") {
                                             m.push((
-                                                "required_town_hall".to_owned(),
+                                                "required_townhall".to_owned(),
                                                 Json::Num(19.0),
                                             ));
                                         }
                                     }
+                                    normalize_upgrade(&mut next, name);
                                     levels.push(next);
                                     prev_spell_levels.push((name.clone(), old_lv, *new_lv));
                                 }
@@ -863,7 +963,7 @@ impl Catalog {
                                 match k.as_str() {
                                     "hp" => *v = Json::Num(*hp),
                                     "dps" if *dps > 0.0 => *v = Json::Num(*dps),
-                                    "dpa" if *dps > 0.0 => {
+                                    "dmg" if *dps > 0.0 => {
                                         if let Some(dpa) = v.opt_f64() {
                                             *v = Json::Num(dpa * ratio);
                                         }
@@ -873,6 +973,90 @@ impl Catalog {
                             }
                         }
                         unit_nums.push((new_key, cloned));
+                    }
+                }
+                // Also upgrade summoned child units & upgraded spell entities in `unit_numbers`
+                // so TH19 troops/spells that spawn children (e.g. Meteor Golem -> Meteormite|4,
+                // Ruin Witch -> Ruin Knight|5, Super Yeti -> Electromite|9, Totem Spell|5, Bat|9)
+                // resolve cleanly with proportionally scaled HP/DPS!
+                const CHILD_SUMMONS: &[(&str, &str)] = &[
+                    ("Meteor Golem", "Meteormite"),
+                    ("Ruin Witch", "Ruin Knight"),
+                    ("Super Yeti", "Electromite"),
+                    ("Yeti", "Yetimite"),
+                    ("Lava Hound", "Lava Pup"),
+                    ("Ice Hound", "Ice Pup"),
+                    ("Golem", "Golemite"),
+                    ("Druid", "Bear"),
+                    ("Super Witch", "Big Boy"),
+                    ("Witch", "Skeleton"),
+                    ("Super Hog Rider", "Super Hog"),
+                    ("Super Hog Rider", "Super Rider"),
+                ];
+                for &(parent, child) in CHILD_SUMMONS {
+                    if let Some((_, old_lv, new_lv, new_hp, new_dps)) =
+                        prev_unit_levels.iter().find(|(n, _, _, _, _)| n == parent)
+                    {
+                        let p_old_key = format!("{parent}|{old_lv}");
+                        let (hp_ratio, dps_ratio) = unit_nums
+                            .iter()
+                            .find(|(k, _)| k == &p_old_key)
+                            .map(|(_, v)| {
+                                let ohp = v.get("hp").and_then(Json::opt_f64).unwrap_or(0.0);
+                                let odps = v.get("dps").and_then(Json::opt_f64).unwrap_or(0.0);
+                                (
+                                    if ohp > 0.0 && *new_hp > 0.0 {
+                                        *new_hp / ohp
+                                    } else {
+                                        1.0
+                                    },
+                                    if odps > 0.0 && *new_dps > 0.0 {
+                                        *new_dps / odps
+                                    } else {
+                                        1.0
+                                    },
+                                )
+                            })
+                            .unwrap_or((1.0, 1.0));
+                        let c_old_key = format!("{child}|{old_lv}");
+                        let c_new_key = format!("{child}|{new_lv}");
+                        if !unit_nums.iter().any(|(k, _)| k == &c_new_key) {
+                            if let Some((_, mut cloned)) =
+                                unit_nums.iter().find(|(k, _)| k == &c_old_key).cloned()
+                            {
+                                if let Json::Obj(ref mut m) = cloned {
+                                    for (k, v) in m.iter_mut() {
+                                        if let Some(num) = v.opt_f64() {
+                                            match k.as_str() {
+                                                "hp" => *v = Json::Num(num * hp_ratio),
+                                                "dps" | "dmg" => *v = Json::Num(num * dps_ratio),
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                unit_nums.push((c_new_key, cloned));
+                            }
+                        }
+                    }
+                }
+                for (sname, old_lv, new_lv) in &prev_spell_levels {
+                    for entity_name in [
+                        sname.as_str(),
+                        if sname == "Bat Spell" { "Bat" } else { "" },
+                    ] {
+                        if entity_name.is_empty() {
+                            continue;
+                        }
+                        let old_key = format!("{entity_name}|{old_lv}");
+                        let new_key = format!("{entity_name}|{new_lv}");
+                        if !unit_nums.iter().any(|(k, _)| k == &new_key) {
+                            if let Some((_, cloned)) =
+                                unit_nums.iter().find(|(k, _)| k == &old_key).cloned()
+                            {
+                                unit_nums.push((new_key, cloned));
+                            }
+                        }
                     }
                 }
             }
@@ -1184,6 +1368,18 @@ mod th19_overlay_tests {
 
         assert_eq!(cat.stats.max_level("Barbarian King", 19), Some(115));
         assert_eq!(cat.stats.max_level("Archer Queen", 19), Some(115));
+        assert_eq!(cat.stats.max_level("Dragon", 18), Some(13));
+        assert_eq!(
+            cat.stats.required_town_hall("Dragon", &Level::Int(14)),
+            19.0
+        );
+        let dragon = cat.numbers("Dragon", &Level::Int(14));
+        assert!((dragon.dmg - 450.0 * dragon.interval).abs() < 1e-6);
+        assert_eq!(
+            cat.stats
+                .get("Totem Spell", &Level::Int(5), &["Totem Hitpoints"], None),
+            Some(14000.0)
+        );
         assert_eq!(cat.stats.max_level("Dragon", 19), Some(14));
         assert_eq!(cat.stats.max_level("Thrower", 19), Some(5));
         assert_eq!(cat.stats.max_level("Totem Spell", 19), Some(5));

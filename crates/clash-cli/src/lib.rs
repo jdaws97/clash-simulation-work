@@ -56,12 +56,12 @@ pub fn run(mut arguments: Vec<OsString>) -> Result<(), String> {
     match command {
         Some("--help" | "-h" | "help") | None => {
             println!(concat!(
-                "Clash Lab v3 — Competitive TH17 War/CWL Base Architect & Red-Team Simulator\n\n",
+                "Clash Lab v5 — Competitive TH17 War/CWL & Ranked Base Architect\n\n",
                 "Core Commands:\n",
-                "  clash th17 <generate|mutate|batch-eval|audit|eval|dossier>\n",
-                "  clash layout <admit|rules>            Validate and inspect base layouts\n",
-                "  clash run|trace|jobs|bench-runner     Run deterministic battle simulations\n",
-                "  clash dataimport <...>                Import static game catalog data\n",
+                "  clash th17 <generate|mutate|batch-eval|polish|probe|audit|eval|dossier>\n",
+                "  clash layout <import-rules|check|roundtrip>  Validate and inspect base layouts\n",
+                "  clash trace-job|jobs|bench-runner            Run deterministic battle jobs\n",
+                "  clash dataimport <...>                       Import static game catalog data\n",
             ));
             Ok(())
         }
@@ -79,7 +79,7 @@ pub fn run(mut arguments: Vec<OsString>) -> Result<(), String> {
             arguments.remove(0);
             clash_dataimport::cli(&text_arguments(arguments)?)
         }
-        Some("run" | "trace" | "jobs" | "bench-runner" | "trace-job") => {
+        Some("jobs" | "bench-runner" | "trace-job") => {
             let cmd = command.unwrap().to_owned();
             arguments.remove(0);
             let paths: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
@@ -100,8 +100,4 @@ pub fn entry(arguments: Vec<OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-pub fn main_exit() -> ExitCode {
-    entry(std::env::args_os().skip(1).collect())
 }

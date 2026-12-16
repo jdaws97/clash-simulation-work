@@ -8,6 +8,7 @@ pub mod mutate;
 pub mod packer;
 pub mod redteam;
 pub mod skeleton;
+pub mod surgery;
 pub mod tensor;
 pub mod traps;
 
@@ -110,7 +111,13 @@ pub fn build_th17_base(
     let structural_walls = skel.wall_count;
 
     let mut slot_rng = Rng64::new(genome.slot_seed);
-    let mut pack = pack_th17_buildings(&skel, genome, &mut slot_rng)?;
+    let mut pack = pack_th17_buildings(
+        &skel,
+        genome,
+        &mut slot_rng,
+        &catalog,
+        rules.town_halls[&17].buildings.contains_key("squad"),
+    )?;
 
     // Repair any interior spawn holes by relocating exterior non-core buildings directly over
     // the largest remaining hole cluster (NOT floating wall dots, NOT Hidden Teslas!).
@@ -129,6 +136,8 @@ pub fn build_th17_base(
                     .count()
             })
             .unwrap();
+        // ONLY use high-HP storages or minor defenses (`wt/at/bt`) to patch any rare interior hole —
+        // NEVER pull Gold Mines, Collectors, Drills, Helper Hut, OR outer anti-FF Mortars inside walls!
         let cand_idx = pack
             .buildings
             .iter()
@@ -137,26 +146,7 @@ pub fn build_th17_base(
             .find(|(_, b)| {
                 b.room_id.is_none()
                     && !b.is_core
-                    && matches!(
-                        b.key,
-                        "gs" | "es"
-                            | "ds"
-                            | "wt"
-                            | "at"
-                            | "bt"
-                            | "gm"
-                            | "ec"
-                            | "dd"
-                            | "bob"
-                            | "lab"
-                            | "barracks"
-                            | "dbarracks"
-                            | "sf"
-                            | "dsf"
-                            | "smith"
-                            | "pethouse"
-                            | "helper"
-                    )
+                    && matches!(b.key, "gs" | "es" | "ds" | "wt" | "at" | "bt")
             })
             .map(|(i, _)| i);
         let Some(bi) = cand_idx else {
@@ -254,6 +244,9 @@ pub fn build_th17_base(
         format!("admission rejected: {}", issues.join("; "))
     })?;
     let audit = audit_layout(admitted.layout(), &catalog);
+    if genome.routes && audit.max_backpack_ad_hits > 1 {
+        return Err("Route design exposes multiple Air Defenses to one Backpack lane".into());
+    }
 
     Ok(BuiltTh17Base {
         genome: genome.clone(),
@@ -333,6 +326,69 @@ pub fn layout_fingerprint(layout: &clash_layout::model::Layout) -> u64 {
     h
 }
 
+/// Strictly visible-only 64-bit FNV-1a fingerprint of a layout (walls, non-Tesla buildings
+/// and their modes, visible TH17+ Giga Bomb, and visible defending heroes). Excludes Hidden
+/// Teslas, hidden traps, and Clan Castle contents so `VisiblePlanCache` can skip Stage-1
+/// scouting with zero approximation whenever only hidden defense layers change.
+pub fn visible_layout_fingerprint(layout: &clash_layout::model::Layout) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    mix(&layout.town_hall.to_le_bytes());
+    let mut walls: Vec<(i32, i32)> = layout.walls.iter().map(|w| w.position).collect();
+    walls.sort_unstable();
+    for (x, y) in walls {
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+    }
+
+    let mut bldgs: Vec<(&str, i32, i32, &str)> = layout
+        .buildings
+        .iter()
+        .filter(|b| b.key != "tesla")
+        .map(|b| {
+            (
+                b.key.as_str(),
+                b.position.0,
+                b.position.1,
+                b.mode.map_or("", |m| m.as_str()),
+            )
+        })
+        .collect();
+    bldgs.sort_unstable();
+    for (k, x, y, m) in bldgs {
+        mix(k.as_bytes());
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+        mix(m.as_bytes());
+    }
+
+    let mut gigas: Vec<(i32, i32)> = layout
+        .traps
+        .iter()
+        .filter(|t| t.key == "giga")
+        .map(|t| t.position)
+        .collect();
+    gigas.sort_unstable();
+    for (x, y) in gigas {
+        mix(b"giga");
+        mix(&x.to_le_bytes());
+        mix(&y.to_le_bytes());
+    }
+
+    for hero in &layout.setup.heroes {
+        mix(hero.hero.as_bytes());
+    }
+    h
+}
+
 /// Generate a hygiene-passing TH17 base of the given architectural style, retrying seeds cleanly.
 pub fn generate_clean_th17_base(
     style: ArchStyle,
@@ -354,32 +410,20 @@ pub fn generate_clean_th17_base_with_opts(
     catalog: Arc<Catalog>,
 ) -> Result<BuiltTh17Base, String> {
     let mut rng = Rng64::new(seed);
-    let mut best: Option<BuiltTh17Base> = None;
     let mut last_err = String::new();
-    for _ in 0..32 {
+    for _ in 0..128 {
         let genome =
             BaseGenome::random_with_opts(style, include_crafting, allow_eq_tower, &mut rng);
         match build_th17_base(&genome, rules, Arc::clone(&catalog), None) {
-            Ok(built) => {
-                if built.audit.passed {
-                    return Ok(built);
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| built.audit.hygiene_score > b.audit.hygiene_score)
-                {
-                    best = Some(built);
-                }
-            }
+            Ok(built) if built.audit.passed => return Ok(built),
+            Ok(built) => last_err = built.audit.failures.join(", "),
             Err(e) => last_err = e,
         }
     }
-    best.ok_or_else(|| {
-        format!(
-            "failed to generate valid TH17 base for {} (last_err: {last_err})",
-            style.slug()
-        )
-    })
+    Err(format!(
+        "no clean TH17 base for {} after 128 attempts: {last_err}",
+        style.slug()
+    ))
 }
 
 #[cfg(test)]
@@ -395,30 +439,151 @@ mod tests {
     use crate::audit::render_ascii;
     use crate::tensor::{encode_layout_tensors, FULL_CHANNELS, SCALAR_DIM, SIDE};
 
-    fn load_data() -> (BaseRules, Arc<Catalog>) {
+    pub(super) fn load_data() -> (BaseRules, Arc<Catalog>) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
             .to_path_buf();
-        let catalog = Arc::new(Catalog::load(&root.join("data/generated/catalog.json")).unwrap());
-        let rules = BaseRules::load(&root.join("data/generated/base_rules.json")).unwrap();
-        (rules, catalog)
+        let mut catalog = Catalog::load(&root.join("data/generated/catalog.json")).unwrap();
+        catalog.add_squad_barracks();
+        let mut rules = BaseRules::load(&root.join("data/generated/base_rules.json")).unwrap();
+        rules
+            .town_halls
+            .get_mut(&17)
+            .unwrap()
+            .buildings
+            .insert("squad".into(), 1);
+        (rules, Arc::new(catalog))
     }
 
     #[test]
-    fn all_five_th17_styles_admit_pass_hygiene_and_encode_tensors() {
+    fn gates_are_local_and_old_genomes_replay() {
+        let mut rng = Rng64::new(719);
+        for _ in 0..48 {
+            let mut g = BaseGenome::random(ArchStyle::Procedural, false, &mut rng);
+            g.open_mouth_mask = g.partition_salt.take().unwrap();
+            let before = build_skeleton(&g);
+            let mut c = BaseGenome::from_json(&g.to_json()).unwrap();
+            c.separate_openings();
+            assert_eq!(build_skeleton(&c).grid, before.grid);
+            for bit in 0..5 {
+                c.open_mouth_mask = 1 << bit;
+                c.channel_width = 2;
+                let narrow = build_skeleton(&c);
+                c.channel_width = 3;
+                let wide = build_skeleton(&c);
+                assert_eq!(before.room_id, wide.room_id);
+                assert!(before.wall_count.abs_diff(wide.wall_count) <= 3);
+                assert_eq!(
+                    narrow.rooms.iter().filter(|r| r.has_open_mouth).count(),
+                    wide.rooms.iter().filter(|r| r.has_open_mouth).count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn route_anchors_are_reserved_in_every_orientation() {
+        let mut rng = Rng64::new(441201);
+        for i in 0..96 {
+            let mut g = BaseGenome::random(ArchStyle::Procedural, false, &mut rng);
+            g.rotation = (i % 4) as u8;
+            g.mirror_x = i % 8 >= 4;
+            g.routes = true;
+            g.open_mouth_mask = 1;
+            let sk = build_skeleton(&g);
+            assert_eq!(
+                sk.rooms.iter().map(|r| r.mouth_tiles.len()).sum::<usize>(),
+                g.channel_width as usize
+            );
+            assert!(sk.wall_count <= 325);
+            let mut occupied = std::collections::BTreeSet::new();
+            for a in skeleton::anchors(&g) {
+                let (x, y) = a.position(&g);
+                for u in x..x + a.size {
+                    for v in y..y + a.size {
+                        assert!(occupied.insert((u, v)), "overlapping anchor {}", a.key);
+                        assert!(sk.interior[v as usize][u as usize] && !sk.is_wall(u, v));
+                    }
+                }
+            }
+            let roundtrip = BaseGenome::from_json(&g.to_json()).unwrap();
+            assert!(roundtrip.routes);
+            assert_eq!(sk.grid, build_skeleton(&roundtrip).grid);
+        }
+    }
+
+    #[test]
+    fn route_build_protects_at_least_one_ad_from_a_paired_opening() {
+        let (rules, catalog) = load_data();
+        let mut rng = Rng64::new(291983);
+        for _ in 0..100 {
+            let mut g = BaseGenome::random(ArchStyle::Procedural, false, &mut rng);
+            g.routes = true;
+            g.open_mouth_mask = 1;
+            let Ok(built) = build_th17_base(&g, &rules, catalog.clone(), None) else {
+                continue;
+            };
+            if !built.audit.passed {
+                continue;
+            }
+            let layout = built.admitted.layout();
+            let map = clash_layout::tactical::TacticalMap::analyze(layout, &catalog).unwrap();
+            assert_eq!(layout.walls.len(), 325);
+            assert!(built.audit.max_arrow_ad_hits <= 2);
+            assert_eq!(built.audit.max_backpack_ad_hits, 1);
+            let opening = map.strongest_air_opening().unwrap();
+            assert!(
+                opening
+                    .removed
+                    .iter()
+                    .filter(|&&i| map.buildings[i].key == "ad")
+                    .count()
+                    <= 3
+            );
+            return;
+        }
+        panic!("No qualifying TH17 route layout");
+    }
+
+    #[test]
+    fn procedural_seeds_change_room_sizes_with_other_settings_frozen() {
+        let mut rng = Rng64::new(71452);
+        let mut genome = BaseGenome::random(ArchStyle::Procedural, false, &mut rng);
+        let mut shapes = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            genome.divider_mask = rng.next_u64() as u16;
+            let skeleton = build_skeleton(&genome);
+            let mut areas = vec![0usize; skeleton.rooms.len()];
+            for &id in skeleton.room_id.iter().flatten().flatten() {
+                areas[id] += 1;
+            }
+            areas.sort_unstable();
+            shapes.insert(areas);
+        }
+        assert!(shapes.len() > 16, "room areas collapsed to a few templates");
+    }
+
+    #[test]
+    fn all_th17_styles_admit_pass_hygiene_and_encode_tensors() {
         let (rules, catalog) = load_data();
         for (i, &style) in ArchStyle::ALL.iter().enumerate() {
             let built = generate_clean_th17_base(
                 style,
-                true,
+                false,
                 2026_1205 + i as u64 * 97,
                 &rules,
                 Arc::clone(&catalog),
             )
             .unwrap_or_else(|e| panic!("style {} failed: {e}", style.slug()));
+            let layout = built.admitted.layout();
+            assert_eq!(
+                layout.buildings.iter().filter(|b| b.key == "squad").count(),
+                1
+            );
+            assert!(!layout.buildings.iter().any(|b| b.key == "crafting"));
             let a = &built.audit;
             println!(
                 "\n=== {} (struct_walls={} total={}) ===\n\
@@ -455,6 +620,7 @@ mod tests {
                 a.failures,
                 render_ascii(built.admitted.layout(), true),
             );
+            assert_eq!(a.queen_snipeable_core_defs, 0);
             assert_eq!(a.wall_count, 325);
             assert_eq!(a.hole_tiles, 0);
             assert_eq!(a.wall_2x2_blobs, 0);
@@ -481,6 +647,83 @@ mod tests {
                     "trap/tesla channel {trap_ch} was unexpectedly all zeros!"
                 );
             }
+
+            // Channel 27 (exterior deployable) must be populated & disjoint from walls/interior,
+            // and Channel 28 (interior non-wall) must be strictly disjoint from Channel 0 (walls).
+            let wall_plane = &tensor[0..SIDE * SIDE];
+            let ext_plane = &tensor[27 * SIDE * SIDE..28 * SIDE * SIDE];
+            let int_plane = &tensor[28 * SIDE * SIDE..29 * SIDE * SIDE];
+            assert!(
+                ext_plane.iter().sum::<f32>() > 20.0,
+                "channel 27 (exterior deployable) too sparse for {}",
+                style.slug()
+            );
+            assert!(
+                int_plane.iter().sum::<f32>() > 100.0,
+                "channel 28 (interior) too sparse for {}",
+                style.slug()
+            );
+            for idx in 0..SIDE * SIDE {
+                assert!(
+                    !(wall_plane[idx] > 0.5 && int_plane[idx] > 0.5),
+                    "channel 28 leaked a wall tile at {idx}"
+                );
+                assert!(
+                    !(wall_plane[idx] > 0.5 && ext_plane[idx] > 0.5),
+                    "channel 27 leaked onto a wall tile at {idx}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn visible_layout_fingerprint_ignores_hidden_layers_only() {
+        let (rules, catalog) = load_data();
+        let built = generate_clean_th17_base(
+            ArchStyle::DiamondMoat,
+            false,
+            2026_1212,
+            &rules,
+            Arc::clone(&catalog),
+        )
+        .expect("build base");
+        let base = built.admitted.layout();
+        let vis0 = visible_layout_fingerprint(base);
+        let full0 = layout_fingerprint(base);
+
+        // Mutating hidden layers (non-Giga traps, Hidden Teslas, CC troops) must keep
+        // visible_fp identical while changing full_fp.
+        let mut hidden_mod = base.clone();
+        if let Some(t) = hidden_mod.traps.iter_mut().find(|t| t.key != "giga") {
+            t.position = (t.position.0 ^ 1, t.position.1);
+        }
+        if let Some(tes) = hidden_mod.buildings.iter_mut().find(|b| b.key == "tesla") {
+            tes.position = (tes.position.0 ^ 1, tes.position.1);
+        }
+        if let Some(cc) = hidden_mod.setup.cc_troops.first_mut() {
+            cc.count += 1;
+        }
+        assert_eq!(visible_layout_fingerprint(&hidden_mod), vis0);
+        assert_ne!(layout_fingerprint(&hidden_mod), full0);
+
+        // Mutating the visible TH17 Giga Bomb must change BOTH fingerprints.
+        let mut giga_mod = base.clone();
+        if let Some(g) = giga_mod.traps.iter_mut().find(|t| t.key == "giga") {
+            g.position = (g.position.0 ^ 1, g.position.1);
+            assert_ne!(visible_layout_fingerprint(&giga_mod), vis0);
+            assert_ne!(layout_fingerprint(&giga_mod), full0);
+        }
+
+        // Mutating a visible building mode must change BOTH fingerprints.
+        let mut vis_mod = base.clone();
+        if let Some(st) = vis_mod.buildings.iter_mut().find(|b| b.key == "st") {
+            st.mode = Some(if st.mode == Some(clash_layout::model::Mode::Rage) {
+                clash_layout::model::Mode::Invis
+            } else {
+                clash_layout::model::Mode::Rage
+            });
+        }
+        assert_ne!(visible_layout_fingerprint(&vis_mod), vis0);
+        assert_ne!(layout_fingerprint(&vis_mod), full0);
     }
 }

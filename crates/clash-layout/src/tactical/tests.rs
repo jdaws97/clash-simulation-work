@@ -135,6 +135,12 @@ fn strict_visible_only_invariance() {
     assert!(map_orig.buildings.iter().all(|b| b.key != "tesla"));
     assert!(map_mut.buildings.iter().all(|b| b.key != "tesla"));
 
+    let a = map_orig.strongest_air_opening().expect("visible combo");
+    let b = map_mut.strongest_air_opening().expect("visible combo");
+    assert_eq!(
+        (a.ray, a.duke, &a.removed, a.hp_removed),
+        (b.ray, b.duke, &b.removed, b.hp_removed)
+    );
     let json_orig = json::encode(&map_orig.to_overlay_json());
     let json_mut = json::encode(&map_mut.to_overlay_json());
     assert_eq!(
@@ -308,6 +314,13 @@ fn giant_arrow_exact_shootable_rays() {
     );
     let best = &map_aligned.giant_arrow_rays[0];
     assert!(best.ad_hits >= 2 && best.sweeper_hits >= 1);
+    assert_eq!(
+        best.killed_buildings
+            .iter()
+            .filter(|&&i| map_aligned.buildings[i].key == "ad")
+            .count(),
+        2
+    );
     // Deploy position MUST be legally exterior-deployable.
     assert!(
         map_aligned.topology.is_exterior_deployable(
@@ -768,4 +781,37 @@ fn upgraded_dilemma_hero_patrols_rc_risk_and_core_log_launcher() {
             > m_open.rc_charge_corridors[0].single_target_risk + 1.0,
         "Hero patrol + CC proximity must raise RC corridor interrupt risk"
     );
+}
+
+#[test]
+fn paired_opening_counts_only_incremental_damage_and_opposite_flanks() {
+    let mut base = empty_layout(17);
+    for (id, key, x, y) in [
+        ("camp", "camp", 5, 20),
+        ("ad", "ad", 12, 20),
+        ("st", "st", 21, 21),
+    ] {
+        base.buildings.push(make_building(id, key, x, y, None));
+    }
+    let mut map = TacticalMap::analyze(&base, shared_catalog()).unwrap();
+    let ray = map
+        .giant_arrow_rays
+        .iter()
+        .position(|ray| ray.hit_buildings.contains(&1) && ray.hit_buildings.contains(&2))
+        .unwrap();
+    let pos = map.giant_arrow_rays[ray].deploy_pos;
+    let opposite = (44. - pos.0, 44. - pos.1);
+    map.backpack_lanes = vec![super::air_opening::BackpackLane {
+        deploy: opposite,
+        hits: vec![1, 2],
+    }];
+    map.buildings[1].hp = 1950.;
+    map.buildings[2].hp = 3200.;
+    map.opening_damage = (1500., 2150.);
+    let p = map.paired_opening(ray, None, true).unwrap();
+    assert_eq!(p.removed, vec![1, 2]);
+    assert_eq!(p.combined, vec![2]);
+    assert_eq!(p.hp_removed, 5150.);
+    map.backpack_lanes[0].deploy = pos;
+    assert!(map.paired_opening(ray, None, true).is_none());
 }

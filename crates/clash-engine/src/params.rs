@@ -96,6 +96,8 @@ macro_rules! registry {
             $(pub $name: $kind,)+
             pub new_target_delays: FastMap<String, f64>,
             pub execution: ExecutionProfile,
+            /// Independent timing stream. Never consume game RNG for tap delays.
+            pub execution_seed: u64,
         }
 
         impl Default for Params {
@@ -104,6 +106,7 @@ macro_rules! registry {
                     $($name: $default,)+
                     new_target_delays: FastMap::default(),
                     execution: ExecutionProfile::default(),
+                    execution_seed: 0,
                 }
             }
         }
@@ -161,6 +164,8 @@ macro_rules! registry {
 }
 
 registry! {
+    arrow_building_damage: bool = true, "diagnostic", "flag", "Apply Giant Arrow damage to buildings (disable only for paired probes)";
+    backpack_building_damage: bool = true, "diagnostic", "flag", "Apply Rocket Backpack damage to buildings (disable only for paired probes)";
     target_list: bool = true, "game-data", "flag", "Rule-of-3 target-list pathing (v2 default ON)";
     warden_spatial: bool = true, "game-data", "flag", "Spatial Warden/Apprentice grouping (v2 default ON)";
     defender_separation: bool = true, "game-data", "flag", "Separate defenders using the same collision rule (v2 default ON)";
@@ -259,6 +264,7 @@ impl Params {
     /// Precedence: registry < catalog env < process file < job env < job params.
     pub fn resolve(catalog: &Catalog, env: &Json, job: &Json) -> Result<Self, String> {
         let mut params = Self {
+            execution_seed: job.get("seed").map_or(0, |v| v.i64() as u64),
             new_target_delays: catalog.new_target_delays.clone(),
             poison_ramp: catalog.poison_ramp,
             warden_radius: catalog.warden_weights.at("vision_radius").f64(),

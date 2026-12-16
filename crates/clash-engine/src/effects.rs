@@ -105,6 +105,9 @@ pub fn health_aura(unit: &mut Unit, percentage: f64, cap: f64) {
 
 // effects.py:77-105: only hero equipment can receive death housing.
 pub fn record_death(battle: &mut Battle, victim: UnitRef) {
+    if !battle.has_crown {
+        return;
+    }
     let unit = battle.unit(victim);
     if unit.team != Team::Atk
         || matches!(unit.kind, Tag::Siege | Tag::SiegeIdle)

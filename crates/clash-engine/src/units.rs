@@ -643,10 +643,18 @@ fn pre_tick_effect(battle: &mut Battle, unit: UnitRef) -> bool {
     }
     // units.py:pre_tick: discrete losses include every skipped interval.
     if let Some(mut at) = battle.unit(unit).extra.hp_loss_at {
-        let u = battle.unit(unit);
-        let row = battle.catalog.game_unit_data(&u.name, u.level.as_ref());
-        let loss = game_required_int(row, "LoseHpPerTick") as f64;
-        let interval = game_required_int(row, "LoseHpInterval") as f64 / 1000.0;
+        let (loss, interval) = {
+            let u = battle.unit(unit);
+            if u.cache.hp_loss_interval > 0.0 {
+                (u.cache.hp_loss_per_tick, u.cache.hp_loss_interval)
+            } else {
+                let row = battle.catalog.game_unit_data(&u.name, u.level.as_ref());
+                (
+                    game_required_int(row, "LoseHpPerTick") as f64,
+                    game_required_int(row, "LoseHpInterval") as f64 / 1000.0,
+                )
+            }
+        };
         while t >= at || isclose(t, at) {
             let u = battle.unit_mut(unit);
             u.hp -= loss;
@@ -1971,15 +1979,14 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
     let landing;
     let is_sky_wagon = battle.unit(unit).name_id == Name::SkyWagon;
     if is_sky_wagon {
-        // B5: schedule Sky Wagon barrel impact and troop/CC spawn after projectile flight
-        // instead of instant teleportation (6.0 tiles/s matches CommandTower Barrel CSV Speed=600).
-        let (ux, uy) = {
-            let u = battle.unit(unit);
-            (u.x, u.y)
-        };
-        let flight = (geom::dist(ux, uy, x, y) / 6.0).max(0.2);
-        let at = battle.t + flight;
+        if let Some(tel) = &mut battle.telemetry {
+            tel.data.wagon_launches.push(battle.t);
+        }
+        // projectiles.csv (CommandTower Barrel1..4): FixedTravelTime = 2200 ms,
+        // staggered troop emergence matching Troop Launcher's spawn cadence.
+        let at = battle.t + 2.2;
         landing = Some(at);
+        let mut spawn_idx = 0_usize;
         for (name, column) in [
             ("Minion", "Minions"),
             ("Balloon", "Balloon"),
@@ -1991,7 +1998,17 @@ pub fn launch_barrel(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
                 unit_stat(battle, unit, &[&format!("Troop Levels / {column}")], None) as i64;
             for _ in 0..count {
                 let u = battle.unit(unit);
-                let mut pending = Pending::new(at, x, y, 0.0, 0.0, false, false, &u.name);
+                let mut pending = Pending::new(
+                    at + spawn_idx as f64 * 0.15,
+                    x,
+                    y,
+                    0.0,
+                    0.0,
+                    false,
+                    false,
+                    &u.name,
+                );
+                spawn_idx += 1;
                 pending.team = unit.team;
                 pending.extra.summon = Some((
                     name.to_owned(),
@@ -2352,15 +2369,25 @@ pub fn pushback_windup(battle: &mut Battle, unit: UnitRef) {
     {
         return;
     }
-    // units.py:pushback_windup: only the Electro Dragon's charge is evidenced.
-    if u.name != "Electro Dragon" {
+    // Air Sweeper pushback out of range interrupts and resets attack windup for all
+    // flying attackers (Electro Dragon full charge, Dragon arrival windup, other flyers 0.5x interval).
+    if !u.flying {
         return;
     }
-    let delay = new_target_delays(battle)
-        .get(&u.name)
-        .copied()
-        .unwrap_or(u.interval);
-    battle.unit_mut(unit).extra.pushback_windup = delay;
+    let delay = if u.name_id == Name::ElectroDragon {
+        new_target_delays(battle)
+            .get(&u.name)
+            .copied()
+            .unwrap_or(u.interval)
+    } else if u.name_id == Name::Dragon {
+        battle.params.dragon_arrival_windup
+    } else if let Some(&explicit) = new_target_delays(battle).get(&u.name) {
+        explicit
+    } else {
+        (u.interval * 0.5).max(0.35)
+    };
+    battle.unit_mut(unit).extra.pushback_windup =
+        battle.unit(unit).extra.pushback_windup.max(delay);
 }
 
 // units.py:1693-1704: retain the numeric kill delay for the next arrival.
@@ -2369,17 +2396,20 @@ pub fn target_killed_cooldown(battle: &mut Battle, unit: UnitRef, target: Entity
         return;
     }
     let u = battle.unit(unit);
-    let row = if u.spec.has_special(Special::RoyalRampage)
+    let delay = if u.spec.has_special(Special::RoyalRampage)
         && unit.team == Team::Atk
         && duke_alone(battle, unit)
     {
-        battle
+        let row = battle
             .catalog
-            .game_data("special_abilities", "DragonDukeRageWhenAlone", None)
+            .game_data("special_abilities", "DragonDukeRageWhenAlone", None);
+        game_int(row, "TargetKilledCooldownTimer", 0) as f64 / 1000.0
+    } else if u.cache.populated {
+        u.cache.target_killed_cooldown
     } else {
-        battle.catalog.game_unit_data(&u.name, u.level.as_ref())
+        let row = battle.catalog.game_unit_data(&u.name, u.level.as_ref());
+        game_int(row, "TargetKilledCooldownTimer", 0) as f64 / 1000.0
     };
-    let delay = game_int(row, "TargetKilledCooldownTimer", 0) as f64 / 1000.0;
     if delay > 0.0 {
         let u = battle.unit_mut(unit);
         u.cooldown = delay;
@@ -2389,11 +2419,11 @@ pub fn target_killed_cooldown(battle: &mut Battle, unit: UnitRef, target: Entity
 
 // units.py:304-306,1522,2389-2391: all burst resets read the same shot count.
 fn burst_shots(battle: &Battle, unit: UnitRef) -> i64 {
-    let raw = battle
-        .catalog
-        .stats
-        .attrs(&battle.unit(unit).name)
-        .at("raw");
+    let u = battle.unit(unit);
+    if u.cache.populated && u.cache.burst_shots > 0 {
+        return u.cache.burst_shots;
+    }
+    let raw = battle.catalog.stats.attrs(&u.name).at("raw");
     crate::stats::num(raw.at("Shots per Burst"), None).expect("burst shot count") as i64
 }
 
@@ -2406,16 +2436,21 @@ pub fn attack_interval(battle: &mut Battle, unit: UnitRef) -> f64 {
         return battle.unit(unit).interval;
     }
     battle.unit_mut(unit).extra.burst_left -= 1;
-    if battle.unit(unit).extra.burst_left > 0 {
-        let raw = battle
-            .catalog
-            .stats
-            .attrs(&battle.unit(unit).name)
-            .at("raw");
+    let u = battle.unit(unit);
+    if u.extra.burst_left > 0 {
+        if u.cache.populated && u.cache.burst_shot_gap > 0.0 {
+            return u.cache.burst_shot_gap;
+        }
+        let raw = battle.catalog.stats.attrs(&u.name).at("raw");
         return crate::stats::num(raw.at("Time Between Shots"), None).expect("burst shot interval");
     }
     let shots = burst_shots(battle, unit);
+    let cached_interval = battle.unit(unit).cache.burst_interval;
+    let populated = battle.unit(unit).cache.populated;
     battle.unit_mut(unit).extra.burst_left = shots;
+    if populated && cached_interval > 0.0 {
+        return cached_interval;
+    }
     let raw = battle
         .catalog
         .stats
@@ -3004,8 +3039,12 @@ fn chain_hit(
     battle.add_pending(pending);
 }
 
+#[inline]
 fn self_aoe_center(battle: &Battle, unit: UnitRef) -> bool {
     let u = battle.unit(unit);
+    if u.cache.populated {
+        return u.cache.self_aoe_center;
+    }
     battle
         .catalog
         .game_unit_data(&u.name, u.level.as_ref())
@@ -3096,7 +3135,14 @@ fn projectile_data<'a>(battle: &'a Battle, unit: &Unit, noble_iron: bool) -> &'a
         .game_data("projectiles", projectile.unwrap_or(""), None)
 }
 
+#[inline]
 pub fn projectile_speed(battle: &Battle, unit: &Unit, noble_iron: bool) -> Option<f64> {
+    if unit.cache.populated
+        && !noble_iron
+        && !(unit.name_id == Name::SuperMinion && unit.extra.long_shots > 0)
+    {
+        return (unit.cache.proj_speed > 0.0).then_some(unit.cache.proj_speed);
+    }
     let speed = game_int(projectile_data(battle, unit, noble_iron), "Speed", 0);
     (speed > 0).then_some(speed as f64 / 100.0)
 }
@@ -3120,14 +3166,22 @@ pub fn launch_projectile(
     let length = geom::dist(u.x, u.y, x, y);
     let denominator = if length == 0.0 { 1.0 } else { length };
     let (dx, dy) = ((x - u.x) / denominator, (y - u.y) / denominator);
-    let projectile = if rocket {
-        battle
-            .catalog
-            .game_data("projectiles", "RocketSpearProjectile", None)
+    let start_offset = if !rocket
+        && !noble_iron
+        && u.cache.populated
+        && !(u.name_id == Name::SuperMinion && u.extra.long_shots > 0)
+    {
+        u.cache.proj_start_offset
     } else {
-        projectile_data(battle, u, noble_iron)
+        let projectile = if rocket {
+            battle
+                .catalog
+                .game_data("projectiles", "RocketSpearProjectile", None)
+        } else {
+            projectile_data(battle, u, noble_iron)
+        };
+        game_int(projectile, "StartOffset", 0) as f64 / 100.0
     };
-    let start_offset = game_int(projectile, "StartOffset", 0) as f64 / 100.0;
     let flight = 0.0_f64.max(length - start_offset) / speed;
     let mut mode = "single";
     let mut track = Some(target);
@@ -3370,7 +3424,7 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
         pending.radius,
         pending.damage,
         true,
-        None,
+        pending.extra.primary,
     );
     if mode == "meteor" {
         spawn_meteormite(
@@ -3464,6 +3518,9 @@ pub fn projectile_impact(battle: &mut Battle, mut pending: Pending) {
 
 // units.py:1834-1924: the attack decorator is required for direct callers too.
 pub fn strike(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
+    if battle.telemetry.is_some() {
+        crate::telemetry::air::AirCombat::strike(battle, unit, target);
+    }
     effects::damage_source(battle, Some(EntityRef::Unit(unit)), Tag::Attack, |battle| {
         strike_effect(battle, unit, target);
     });
@@ -3531,6 +3588,35 @@ fn strike_effect(battle: &mut Battle, unit: UnitRef, target: EntityRef) {
         battle.unit_mut(unit).extra.long_shots -= 1;
     }
     if speed.is_some() {
+        return;
+    }
+    // Dragon's flame breath has no separate projectile CSV row, so schedule its ~0.35-0.5s
+    // breath travel/animation impact as Pending (matching Baby Dragon's 4.75 tiles/s, 0.8 offset)
+    // so clumped Dragons exhibit real CoC overkill instead of 0-ms telepathic target-splitting.
+    if battle.unit(unit).name_id == Name::Dragon {
+        let u = battle.unit(unit);
+        let (tx, ty) = battle.entity_position(target);
+        let length = geom::dist(u.x, u.y, tx, ty);
+        let flight = ((length - 0.8).max(0.0) / 4.75).max(0.35);
+        let mut pending = Pending::new(
+            battle.t + flight,
+            tx,
+            ty,
+            sp.splash,
+            damage,
+            u.hits_air,
+            u.hits_ground,
+            u.source.clone(),
+        );
+        pending.team = if unit.team == Team::Atk {
+            Team::Def
+        } else {
+            Team::Atk
+        };
+        pending.extra.troop_impact = Some("area".to_owned());
+        pending.extra.primary = Some(target);
+        pending.actor = Some(EntityRef::Unit(unit));
+        battle.add_pending(pending);
         return;
     }
     if SPATIAL_TROOPS.contains(&battle.unit(unit).name_id)
@@ -4434,6 +4520,66 @@ mod stage2_patch_tests {
     }
 
     #[test]
+    fn air_siege_can_take_a_lock_during_tome_and_lose_immunity_outside() {
+        for name in ["Sky Wagon", "Battle Blimp"] {
+            let mut battle = build_layout(
+                r#"{"buildings":[{"key":"ad","x":20,"y":20}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"ad":14}}"#,
+                r#"{"$type":"Stage","drops":[],"ticks":[],"town_hall":18,"strength":1,"loadouts":{},"revives_left":0}"#,
+            );
+            let ad = BuildingId(0);
+            let x = battle.building(ad).x;
+            let y = battle.building(ad).y;
+            let warden = battle.spawn(
+                "Grand Warden",
+                Team::Atk,
+                x - 11.,
+                y,
+                SpawnOptions {
+                    kind: Tag::Hero,
+                    ..Default::default()
+                },
+            );
+            battle.unit_mut(warden).extra.tome_until = 7.2;
+            battle.t = 1.;
+            let siege = battle.spawn(
+                name,
+                Team::Atk,
+                x - 4.,
+                y,
+                SpawnOptions {
+                    kind: Tag::Siege,
+                    ..Default::default()
+                },
+            );
+            battle.telemetry = Some(crate::telemetry::TelemetryRecorder::new(&battle));
+            assert!(crate::effects::invulnerable(battle.unit(siege), battle.t));
+            battle.t = 2.;
+            battle.rebuild_buckets();
+            crate::defense::act(&mut battle, ad);
+            assert_eq!(
+                battle.building(ad).weapon.as_ref().unwrap().target,
+                Some(siege)
+            );
+            battle.unit_mut(warden).x -= 5.;
+            battle.t = 2.9;
+            battle.rebuild_buckets();
+            assert_eq!(
+                battle.hit_unit(siege, 100., Some("trap:seeking"), "trap", None),
+                0.
+            );
+            battle.t = 3.;
+            battle.rebuild_buckets();
+            assert_eq!(
+                battle.hit_unit(siege, 100., Some("trap:seeking"), "trap", None),
+                100.
+            );
+            let tel = battle.telemetry.unwrap().data;
+            assert_eq!(tel.siege_trap_damage, 100.);
+            assert!(tel.siege_tome_blocked_raw >= 100.);
+        }
+    }
+
+    #[test]
     fn b5_sky_wagon_barrel_uses_flight_delay_and_no_ground_heal() {
         let mut battle = build_layout(
             r#"{"buildings":[{"key":"cannon","x":20,"y":20}],"walls":[],"traps":[],"heroes":[],"cc_troops":[],"levels":{"cannon":15}}"#,
@@ -4466,8 +4612,8 @@ mod stage2_patch_tests {
         assert_eq!(battle.attackers.len(), count_before);
         assert_eq!(battle.building(BuildingId(0)).hp, hp_before);
         assert!(!battle.pending.is_empty());
-        // Advance past barrel flight (~5.0..6.5 tiles / 6.0 tiles/s < 1.5s)
-        for _ in 0..20 {
+        // Advance past barrel flight (CSV CommandTower Barrel FixedTravelTime = 2.2s)
+        for _ in 0..25 {
             battle.t += battle.dt;
             battle.resolve_pending();
         }
@@ -4503,13 +4649,13 @@ mod stage2_patch_tests {
             by + 0.35,
             SpawnOptions::default(),
         );
-        // Too far behind (+1.5 > +1.0) and too wide laterally (0.45 > 0.4)
+        // Too far behind (+1.5 > +1.0) and too wide laterally (0.85 > 0.4 + air_radius 0.35)
         let too_far = battle.spawn("Dragon", Team::Atk, bx + 6.5, by, SpawnOptions::default());
         let too_wide = battle.spawn(
             "Dragon",
             Team::Atk,
             bx + 5.5,
-            by + 0.45,
+            by + 0.85,
             SpawnOptions::default(),
         );
         battle.refresh_buckets();
@@ -4665,6 +4811,56 @@ mod stage2_patch_tests {
             battle.unit(barb).aura_bonus > 0.0,
             "1-HS Barbarian fits in remaining 14 HS"
         );
+    }
+
+    #[test]
+    fn rage_gem_reserves_housing_until_departing_dragons_lose_the_boost() {
+        let mut battle = crate::test_support::battle();
+        let warden = battle.spawn(
+            "Grand Warden",
+            Team::Atk,
+            10.,
+            10.,
+            SpawnOptions {
+                kind: Tag::Hero,
+                ..Default::default()
+            },
+        );
+        let mut kit = crate::heroes::Kit::new("Grand Warden");
+        kit.rage_gem = 0.5;
+        battle.unit_mut(warden).kit = Some(kit);
+        let dragons: Vec<_> = (0..13)
+            .map(|_| battle.spawn("Dragon", Team::Atk, 11., 10., Default::default()))
+            .collect();
+        battle.rebuild_buckets();
+        let leaving = dragons[0];
+        assert_eq!(battle.unit(leaving).aura_dmg, 1.5);
+        battle.unit_mut(leaving).x = 25.;
+        let arriving = battle.spawn("Dragon", Team::Atk, 11., 10., Default::default());
+        battle.t = 0.3;
+        battle.rebuild_buckets();
+        assert_eq!(battle.unit(leaving).aura_dmg, 1.5);
+        assert_eq!(
+            battle.unit(arriving).aura_dmg,
+            1.,
+            "a fourteenth Dragon would bring the active total to 280"
+        );
+        battle.t = 1.2;
+        battle.rebuild_buckets();
+        assert_eq!(battle.unit(leaving).aura_dmg, 1.);
+        assert_eq!(battle.unit(arriving).aura_dmg, 1.5);
+        let late = battle.spawn("Barbarian", Team::Atk, 11., 10., Default::default());
+        battle.kill(arriving);
+        battle.t = 1.3;
+        battle.rebuild_buckets();
+        assert_eq!(
+            battle.unit(late).aura_dmg,
+            1.,
+            "rebuilding the spatial index must not cause an extra pulse"
+        );
+        battle.t = 1.5;
+        battle.rebuild_buckets();
+        assert_eq!(battle.unit(late).aura_dmg, 1.5);
     }
 
     #[test]

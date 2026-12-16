@@ -1,25 +1,35 @@
-//! Clean Wall-First Planar Compartment Skeleton Builder (Exact 325 Walls, Zero Junk).
+//! v4 Pro CWL Compact Wall-First Planar Compartment Skeleton Builder (Exact 325 Walls).
 //!
-//! Architectural invariants enforced BY CONSTRUCTION:
-//! 1. Every wall sits on a clean 4-connected compartment boundary (orthogonal segments
-//!    or 4-connected 45-degree staircases — never diagonal leaks!).
-//! 2. ZERO 2x2 solid wall blobs (`####`).
-//! 3. ZERO accidental 1-tile parallel double-wall alleys (`#.#`).
-//! 4. ZERO interior floating wall scraps or comb teeth (`# # # #`).
-//! 5. Natural structural wall count targets 305..=325 via clean compartment geometry;
-//!    small residuals (0..=20 walls) become authentic pro outer anti-WB corner spacers
-//!    placed >= 2 tiles outside key outer wall junctions (just like `real-l1x` & `rb02`).
-
-use std::collections::VecDeque;
+//! Designed from real Champs 1 TH17/TH18 War & CWL anti-dip geometry (`r18a`, `r18b`, `r18c`, `r18d`):
+//! 1. **Compact Walled Core (`~28x28` to `~32x32` inside `[6..=37] x [6..=37]`)**:
+//!    Leaves a full 5-7 tile exterior perimeter on ALL FOUR sides so 100% of low-HP trash
+//!    (Gold Mines, Elixir Collectors, Drills, Army Camps, Lab, Barracks, Hero Hall, Workshop)
+//!    sits STRICTLY OUTSIDE the walls — ZERO collectors dumped inside walls!
+//! 2. **ZERO 3-tile border-strip skirts** and **ZERO floating border wall dots (`x<=2 || x>=41`)**!
+//! 3. **5 Distinct Pro Anti-Dip Architectures**:
+//!    - `AntiDipFortress`: Compact Double-Invis/Rage Ring Fortress with 2-tile deadzone moat
+//!      around a massive central killbox island (like `r18b`)!
+//!    - `AsymmetricDiamond`: 45-degree chamfered pro diamond with isolated TH & Monolith islands
+//!      and deep central Firespitter/CC crossfire (like `r18d`)!
+//!    - `DoubleIslandChannel`: Two Queen-unreachable core islands split by an open 2-tile pathing
+//!      channel, wrapped in tight defense bastions!
+//!    - `TeaserBox`: Crisp 30x30 orthogonal pro War box with central TH+SpellTower hub
+//!      and 8-10 clean interlocking compartments (like `r18a`)!
+//!    - `OffsetLabyrinth`: Staggered brick-bond compartments eliminating 4-way SWB junctions
+//!      with intentional open C-mouth traps (like `r18c`)!
+//! 4. **ZERO 2x2 wall blobs, ZERO 1-tile double-wall alleys, ZERO interior floating wall stubs**,
+//!    and exact 325 walls completed cleanly via interior sub-walls or tight anti-SWB wall hooks!
 
 use crate::genome::{ArchStyle, BaseGenome, VILLAGE, WALL_BUDGET_TH17};
 use crate::Rng64;
+mod routes;
+pub(crate) use routes::anchors;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomRole {
-    /// Town Hall wing / island (offset or semi-isolated)
+    /// Town Hall wing / island (central fortress or offset Queen-unreachable bastion)
     TownHall,
-    /// Primary secondary killbox (Monolith + Scatter + Rage/Invis) — opposite TH for Tome dilemma
+    /// Primary secondary killbox (Monolith + Scatter + Rage/Invis)
     Killbox,
     /// Central Clan Castle + Firespitter crossfire hub (unlureable!)
     CentralCc,
@@ -27,7 +37,7 @@ pub enum RoomRole {
     HeavyFlank,
     /// Outer / mid defense wing (Ricochet / MAT / MGT / Minor defenses + interior Storage)
     OuterWing,
-    /// Intentional deadzone / pathing channel (kept clear of buildings or minimal bait)
+    /// Intentional 2-tile deadzone / pathing moat (0 spawn holes by geometry, splits troop pathing!)
     Deadzone,
 }
 
@@ -42,7 +52,6 @@ pub struct RoomSpec {
     pub y1: i32,
     pub center: (f64, f64),
     pub tiles: Vec<(i32, i32)>,
-    /// True if this room has an intentional open mouth (C-compartment)
     pub has_open_mouth: bool,
     pub mouth_tiles: Vec<(i32, i32)>,
 }
@@ -50,16 +59,10 @@ pub struct RoomSpec {
 #[derive(Clone, Debug)]
 pub struct WallSkeleton {
     pub grid: [[bool; VILLAGE as usize]; VILLAGE as usize],
-    /// Distance to nearest exterior tile (`0` = outside walls, `1` = wall or interior).
-    /// More specifically: `interior[y][x] == true` iff `(x, y)` is strictly inside the
-    /// walled footprint (either enclosed or inside a C-compartment interior region).
     pub interior: [[bool; VILLAGE as usize]; VILLAGE as usize],
-    /// Room index per tile (`None` if exterior or wall).
     pub room_id: [[Option<usize>; VILLAGE as usize]; VILLAGE as usize],
     pub rooms: Vec<RoomSpec>,
     pub wall_count: usize,
-    /// Candidate exterior anti-WB spacer anchors (outside outer corners/junctions)
-    pub outer_spacer_candidates: Vec<(i32, i32)>,
 }
 
 impl WallSkeleton {
@@ -97,7 +100,6 @@ impl WallSkeleton {
         }
     }
 
-    /// True if setting `(x, y)` to a wall would form any 2x2 solid wall block.
     pub fn would_make_2x2(&self, x: i32, y: i32) -> bool {
         for dy in -1..=0 {
             for dx in -1..=0 {
@@ -124,34 +126,33 @@ impl WallSkeleton {
         false
     }
 
-    /// True if `(x, y)` would create a 1-tile parallel double-wall alley
-    /// (i.e. empty tile at distance 1 sandwiched between parallel wall runs).
+    /// Exact match with `audit.rs` 1-tile parallel double-wall alley detector!
+    /// Checks whether setting `(x, y)` to a wall would create ANY 1-tile alley empty tile
+    /// in the 3x3 neighborhood around `(x, y)`.
     pub fn would_make_1tile_alley(&self, x: i32, y: i32) -> bool {
-        // Horizontal parallel check: wall at (x, y-2) with empty (x, y-1) and neighbors along x
-        for sign in [-1_i32, 1] {
-            let gap_y = y + sign;
-            let far_y = y + 2 * sign;
-            if (0..VILLAGE).contains(&far_y)
-                && !self.is_wall(x, gap_y)
-                && self.is_wall(x, far_y)
-                && ((self.is_wall(x - 1, far_y)
-                    && (self.is_wall(x - 1, y) || !self.is_wall(x - 1, gap_y)))
-                    || (self.is_wall(x + 1, far_y)
-                        && (self.is_wall(x + 1, y) || !self.is_wall(x + 1, gap_y))))
-            {
-                return true;
+        let wall_at = |qx: i32, qy: i32| -> bool {
+            if qx == x && qy == y {
+                true
+            } else {
+                self.is_wall(qx, qy)
             }
-            let gap_x = x + sign;
-            let far_x = x + 2 * sign;
-            if (0..VILLAGE).contains(&far_x)
-                && !self.is_wall(gap_x, y)
-                && self.is_wall(far_x, y)
-                && ((self.is_wall(far_x, y - 1)
-                    && (self.is_wall(x, y - 1) || !self.is_wall(gap_x, y - 1)))
-                    || (self.is_wall(far_x, y + 1)
-                        && (self.is_wall(x, y + 1) || !self.is_wall(gap_x, y + 1))))
-            {
-                return true;
+        };
+        for ey in (y - 1).max(1)..=(y + 1).min(VILLAGE - 2) {
+            for ex in (x - 1).max(1)..=(x + 1).min(VILLAGE - 2) {
+                if wall_at(ex, ey) {
+                    continue;
+                }
+                let h_alley = wall_at(ex, ey - 1)
+                    && wall_at(ex, ey + 1)
+                    && ((wall_at(ex - 1, ey - 1) && wall_at(ex - 1, ey + 1))
+                        || (wall_at(ex + 1, ey - 1) && wall_at(ex + 1, ey + 1)));
+                let v_alley = wall_at(ex - 1, ey)
+                    && wall_at(ex + 1, ey)
+                    && ((wall_at(ex - 1, ey - 1) && wall_at(ex + 1, ey - 1))
+                        || (wall_at(ex - 1, ey + 1) && wall_at(ex + 1, ey + 1)));
+                if h_alley || v_alley {
+                    return true;
+                }
             }
         }
         false
@@ -168,9 +169,6 @@ impl WallSkeleton {
     }
 }
 
-/// A planar compartment box defined by its interior rectangle `[x0..=x1] x [y0..=y1]`,
-/// surrounded by walls on `[x0-1..=x1+1]` and `[y0-1..=y1+1]` (sharing walls cleanly
-/// whenever two rooms sit at `x1 + 2 == next.x0` or `y1 + 2 == next.y0`).
 #[derive(Clone, Debug)]
 struct RectRoomDef {
     role: RoomRole,
@@ -178,12 +176,10 @@ struct RectRoomDef {
     y0: i32,
     x1: i32,
     y1: i32,
-    /// Optional 45-degree corner chamfers (depth in tiles: 0 = sharp corner, 2..4 = chamfer)
     chamfer_nw: i32,
     chamfer_ne: i32,
     chamfer_sw: i32,
     chamfer_se: i32,
-    /// Optional open mouth on one side: `(side: 0=N,1=E,2=S,3=W, offset_from_start, width)`
     open_mouth: Option<(u8, i32, i32)>,
 }
 
@@ -216,7 +212,6 @@ impl RectRoomDef {
         self
     }
 
-    /// True if `(x, y)` is strictly inside this room (respecting corner chamfers).
     fn contains_interior(&self, x: i32, y: i32) -> bool {
         if x < self.x0 || x > self.x1 || y < self.y0 || y > self.y1 {
             return false;
@@ -237,7 +232,6 @@ impl RectRoomDef {
     }
 }
 
-/// Apply D4 transform (`mirror_x` then `rotation` * 90 deg clockwise) to a tile on the 44x44 grid.
 #[inline]
 pub fn d4_tile(x: i32, y: i32, rotation: u8, mirror_x: bool) -> (i32, i32) {
     let mut tx = if mirror_x { VILLAGE - 1 - x } else { x };
@@ -251,330 +245,818 @@ pub fn d4_tile(x: i32, y: i32, rotation: u8, mirror_x: bool) -> (i32, i32) {
     (tx, ty)
 }
 
-/// Build the exact compartment specification for each of the 5 competitive TH17 War/CWL styles.
-///
-/// Every coordinate is carefully engineered in canonical orientation inside `[6..=37] x [6..=37]`
-/// so that:
-/// - Adjacent rooms share a single 1-tile wall (`next.x0 = prev.x1 + 2`) -> ZERO double walls,
-///   ZERO 1-tile alleys, ZERO 2x2 blobs!
-/// - Core rooms (`TownHall`, `Killbox`, `CentralCc`) are sized `8..11` tiles wide so key defenses
-///   can sit `>= 4.5-5.0` tiles behind outer wall faces (Archer Queen standoff discipline!).
-/// - Total structural wall count naturally lands around `295..=322` walls BEFORE subtle finishing!
+/// Recursive spatial partitioning with an explicit wall budget. Each cut
+/// creates either a shared wall or two walls bounding a two-tile empty lane.
+/// Role assignment follows geometry, so no lists of room coordinates, fixed
+/// adjacency graphs or required room counts are involved.
+fn procedural_rooms(g: &BaseGenome) -> Vec<RectRoomDef> {
+    let seed = (u64::from(g.divider_mask) << 16)
+        | u64::from(g.partition_salt.unwrap_or(g.open_mouth_mask));
+    let mut rng = Rng64::new(seed);
+    let (w, h) = (31 + g.core_w_delta, 31 + g.core_h_delta);
+    let (x, y) = ((44 - w) / 2, (44 - h) / 2);
+    let mut rooms = vec![RectRoomDef::new(
+        RoomRole::HeavyFlank,
+        x,
+        y,
+        x + w - 1,
+        y + h - 1,
+    )];
+    let mut budget = 325 - 2 * (w + h) - 4;
+    let mut cuts = Vec::new();
+    loop {
+        cuts.clear();
+        for (idx, r) in rooms.iter().enumerate() {
+            if r.role == RoomRole::Deadzone {
+                continue;
+            }
+            for vertical in [true, false] {
+                let (length, span) = if vertical {
+                    (r.x1 - r.x0 + 1, r.y1 - r.y0 + 1)
+                } else {
+                    (r.y1 - r.y0 + 1, r.x1 - r.x0 + 1)
+                };
+                if span > budget || length < 11 {
+                    continue;
+                }
+                // Prefer splitting large rooms on their longer axis. Varying
+                // the cut position staggers junctions across neighboring rooms.
+                let utility = (length * length * span) as f64 * (0.45 + rng.next_f64());
+                cuts.push((utility, idx, vertical, length, span));
+            }
+        }
+        let Some((_, idx, vertical, length, span)) =
+            cuts.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0))
+        else {
+            break;
+        };
+        let lane = length >= 16 && span <= 22 && 2 * span <= budget && rng.chance(0.32);
+        let gap = if lane { 4 } else { 1 };
+        let margin = 5.max(length / 4);
+        let first = rng.range_i32(margin, length - gap - margin);
+        let r = rooms.swap_remove(idx);
+        let mut part = |lo, hi, role| {
+            rooms.push(if vertical {
+                RectRoomDef::new(role, r.x0 + lo, r.y0, r.x0 + hi, r.y1)
+            } else {
+                RectRoomDef::new(role, r.x0, r.y0 + lo, r.x1, r.y0 + hi)
+            });
+        };
+        part(0, first - 1, RoomRole::HeavyFlank);
+        if lane {
+            part(first + 1, first + 2, RoomRole::Deadzone);
+        }
+        part(first + gap, length - 1, RoomRole::HeavyFlank);
+        budget -= if lane { 2 * span } else { span };
+    }
+    let center = |r: &RectRoomDef| {
+        (
+            (r.x0 + r.x1 + 1) as f64 * 0.5,
+            (r.y0 + r.y1 + 1) as f64 * 0.5,
+        )
+    };
+    let mut anchors = Vec::new();
+    for (idx, r) in rooms.iter_mut().enumerate() {
+        if r.role == RoomRole::Deadzone {
+            continue;
+        }
+        let (cx, cy) = center(r);
+        let dist = (cx - 22.0).hypot(cy - 22.0);
+        if dist > 13.0 {
+            r.role = RoomRole::OuterWing;
+        }
+        if r.x0 == x && r.y0 == y {
+            r.chamfer_nw = rng.range_i32(0, 3);
+        }
+        if r.x1 == x + w - 1 && r.y0 == y {
+            r.chamfer_ne = rng.range_i32(0, 3);
+        }
+        if r.x0 == x && r.y1 == y + h - 1 {
+            r.chamfer_sw = rng.range_i32(0, 3);
+        }
+        if r.x1 == x + w - 1 && r.y1 == y + h - 1 {
+            r.chamfer_se = rng.range_i32(0, 3);
+        }
+        anchors.push((idx, cx, cy, dist));
+    }
+    anchors.sort_by(|a, b| a.3.total_cmp(&b.3));
+    let cc = anchors.remove(0);
+    rooms[cc.0].role = RoomRole::CentralCc;
+    // Choose among inner anchors. Keep the two high-value objectives apart.
+    let th = anchors.remove(rng.next_usize(anchors.len().min(5)));
+    rooms[th.0].role = RoomRole::TownHall;
+    let value = |&(_, cx, cy, d): &(usize, f64, f64, f64)| {
+        (cx - th.1).hypot(cy - th.2) - 2.0 * (d - 10.0).max(0.0)
+    };
+    if let Some(k) = anchors.iter().max_by(|a, b| value(a).total_cmp(&value(b))) {
+        rooms[k.0].role = RoomRole::Killbox;
+    }
+    rooms
+}
+
+/// Build compact, pro-grade compartment graphs STRICTLY inside `[6..=37] x [6..=37]`
+/// (outer walls at `5..=38`, leaving 5-7 full tiles on every side for the exterior trash ring!).
+/// Every room is sized for real defenses + high-HP storages — ZERO wasted space for collectors,
+/// ZERO 3-tile border strips, and natural structural walls of `~295..=325`!
 fn canonical_rooms(genome: &BaseGenome) -> Vec<RectRoomDef> {
     let dw = genome.core_w_delta.clamp(-1, 1);
     let dh = genome.core_h_delta.clamp(-1, 1);
-    let cw = genome.channel_width.clamp(2, 3);
     let m = genome.open_mouth_mask;
     let d = genome.divider_mask;
 
     match genome.style {
-        // 1. ASYMMETRIC DIAMOND (9 clean compartments inside [7..=36], ~275-305 structural walls):
-        // Champs 1 45-degree chamfered TH17 anti-3 diamond:
-        // - Offset NW Town Hall bastion (Queen-unreachable interior!)
-        // - Central Unlureable CC + Firespitter crossfire core
-        // - Diagonally opposite SE Monolith + Scatter + Rage Killbox (Two-Stage Tome Dilemma!)
-        // - Compact enough for 0 spawn holes while wide enough for 2-tile trap pockets & AQ standoff!
-        ArchStyle::AsymmetricDiamond => {
-            let x0 = 7;
-            let x1 = 14;
-            let x2 = 21 + dw;
-            let x3 = 28 + dw;
-            let x4 = 36;
-
-            let y0 = 7;
-            let y1 = 14;
-            let y2 = 21 + dh;
-            let y3 = 28 + dh;
-            let y4 = 36;
+        ArchStyle::Procedural => {
+            let mut rooms = if genome.routes {
+                routes::solve(genome)
+            } else {
+                procedural_rooms(genome)
+            };
+            if genome.partition_salt.is_some() {
+                routes::open_gates(&mut rooms, genome);
+            }
+            rooms
+        }
+        // =====================================================================
+        // 1. ANTI-DIP RING FORTRESS (inspired by `r18b`):
+        //    - Concentrated Central Fortress Core (`12x12`: TH + 2x ST + 2x Firespitters + X-Bows/Scatters!)
+        //    - Full 2-tile-wide surrounding DEADZONE MOAT (0 spawn holes by geometry!)
+        //    - 12 tight outer-ring defense bastions inside `[7..=36]` -> 0 empty rooms, ~305-322 walls!
+        // =====================================================================
+        ArchStyle::AntiDipFortress => {
+            let cx0 = 16 + dw;
+            let cx1 = 27 + dw;
+            let cy0 = 16 + dh;
+            let cy1 = 27 + dh;
+            let west_x1 = cx0 - 5; // 11+dw
+            let east_x0 = cx1 + 5; // 32+dw
+            let north_y1 = cy0 - 5; // 11+dh
+            let south_y0 = cy1 + 5; // 32+dh
 
             let mut rooms = vec![
-                // 0: NW Town Hall Diamond Core
-                RectRoomDef::new(RoomRole::TownHall, x0, y0, x2 - 1, y1 + 1)
-                    .with_chamfers(4, 0, 0, 0),
-                // 1: N-East Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, x2 + 1, y0, x3, y1 + 1)
+                // 0: Central Fortress Island (TH + Spell Towers + Firespitters + Core DPS)
+                RectRoomDef::new(RoomRole::TownHall, cx0, cy0, cx1, cy1).with_chamfers(2, 2, 2, 2),
+                // 1: NW Outer Ring Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, 7, 15 + dw, north_y1)
+                    .with_chamfers(2, 0, 0, 0),
+                // 2: N-Center Outer Bastion
+                RectRoomDef::new(RoomRole::OuterWing, 17 + dw, 7, 26 + dw, north_y1),
+                // 3: NE Outer Ring Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 28 + dw, 7, 36, north_y1)
                     .with_chamfers(0, 2, 0, 0),
-                // 2: Far NE Outer Bastion
+                // 4: West-Upper Flank
+                RectRoomDef::new(RoomRole::OuterWing, 7, north_y1 + 2, west_x1, 18 + dh),
+                // 5: West-Mid Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, 20 + dh, west_x1, 24 + dh),
+                // 6: West-Lower Flank
+                RectRoomDef::new(RoomRole::OuterWing, 7, 26 + dh, west_x1, south_y0 - 2),
+                // 7: East-Upper Flank
+                RectRoomDef::new(RoomRole::OuterWing, east_x0, north_y1 + 2, 36, 18 + dh),
+                // 8: East-Mid Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, east_x0, 20 + dh, 36, 24 + dh),
+                // 9: East-Lower Flank
+                RectRoomDef::new(RoomRole::OuterWing, east_x0, 26 + dh, 36, south_y0 - 2),
+                // 10: SW Outer Ring Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, south_y0, 15 + dw, 36)
+                    .with_chamfers(0, 0, 2, 0),
+                // 11: S-Center Outer Bastion
+                RectRoomDef::new(RoomRole::OuterWing, 17 + dw, south_y0, 26 + dw, 36),
+                // 12: SE Killbox Bastion (Monolith + Scatter + AD!)
+                RectRoomDef::new(RoomRole::Killbox, 28 + dw, south_y0, 36, 36)
+                    .with_chamfers(0, 0, 0, 2),
+                // 13..=16: 4 clean 2-tile-wide deadzone moat strips around the core island
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy0 - 3, cx1 + 3, cy0 - 2),
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy1 + 2, cx1 + 3, cy1 + 3),
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy0 - 1, cx0 - 2, cy1 + 1),
+                RectRoomDef::new(RoomRole::Deadzone, cx1 + 2, cy0 - 1, cx1 + 3, cy1 + 1),
+            ];
+            if (d & 1) != 0 {
+                let split_x = 22 + dw;
+                rooms[0].x1 = split_x - 1;
+                rooms[0].chamfer_ne = 0;
+                rooms[0].chamfer_se = 0;
+                rooms.push(
+                    RectRoomDef::new(RoomRole::CentralCc, split_x + 1, cy0, cx1, cy1)
+                        .with_chamfers(0, 2, 0, 2),
+                );
+            }
+            if (m & 1) != 0 {
+                rooms[5] = rooms[5].clone().with_mouth(3, 1, 2);
+            }
+            if (m & 2) != 0 {
+                rooms[8] = rooms[8].clone().with_mouth(1, 1, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 2. ASYMMETRIC PRO DIAMOND (inspired by `r18d`):
+        //    - Compact 32x32 45-degree chamfered diamond inside `[6..=37] x [6..=37]`
+        //    - 12 interlocking diamond compartments + 2-tile deadzone moat pockets -> ~305-324 walls!
+        // =====================================================================
+        ArchStyle::AsymmetricDiamond => {
+            let x0 = 6;
+            let x1 = 12;
+            let x2 = 19 + dw;
+            let x3 = 27 + dw;
+            let x4 = 37;
+
+            let y0 = 6;
+            let y1 = 12;
+            let y2 = 19 + dh;
+            let y3 = 27 + dh;
+            let y4 = 37;
+
+            let mut rooms = vec![
+                // 0: NW Offset Town Hall Diamond Island (9x9 interior -> AQ-proof!)
+                RectRoomDef::new(RoomRole::TownHall, x0 + 3, y0, x2 - 1, y1 + 3)
+                    .with_chamfers(4, 0, 0, 0),
+                // 1: North-Center Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, x2 + 1, y0, x3, y1 + 1),
+                // 2: NE Diamond Corner Bastion
                 RectRoomDef::new(RoomRole::OuterWing, x3 + 2, y0 + 2, x4, y2 - 1)
-                    .with_chamfers(0, 3, 0, 0),
-                // 3: West Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, x0, y1 + 3, x1, y3 - 1),
+                    .with_chamfers(0, 4, 0, 0),
+                // 3: West-Upper Wing
+                RectRoomDef::new(RoomRole::OuterWing, x0, y1 + 2, x1, y2 + 1)
+                    .with_chamfers(2, 0, 0, 0),
                 // 4: Central Unlureable CC + Firespitter Hub
                 RectRoomDef::new(RoomRole::CentralCc, x1 + 2, y1 + 3, x3, y3 - 1),
-                // 5: East Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, x3 + 2, y2 + 1, x4, y3 + 1),
-                // 6: SW Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, x0 + 2, y3 + 1, x1 + 1, y4)
+                // 5: East-Mid Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, x3 + 2, y2 + 1, x4, y3 - 1),
+                // 6: West-Lower Wing
+                RectRoomDef::new(RoomRole::OuterWing, x0, y2 + 3, x1, y3 + 1),
+                // 7: Far SW Corner Pocket
+                RectRoomDef::new(RoomRole::OuterWing, x0 + 2, y3 + 3, x1 + 2, y4)
                     .with_chamfers(0, 0, 3, 0),
-                // 7: South Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, x1 + 3, y3 + 1, x2 + 2, y4),
-                // 8: SE Secondary Killbox (Monolith + Scatter + Rage/Invis, chamfered SE)
-                RectRoomDef::new(RoomRole::Killbox, x2 + 4, y3 + 1, x4, y4)
+                // 8: South-Center Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, x1 + 4, y3 + 1, x2 + 3, y4),
+                // 9: SE Secondary Killbox (Monolith + Scatter + Rage/Invis!)
+                RectRoomDef::new(RoomRole::Killbox, x2 + 5, y3 + 1, x4, y4)
                     .with_chamfers(0, 0, 0, 4),
+                // 10: East-Lower Pocket
+                RectRoomDef::new(RoomRole::OuterWing, x3 + 2, y3 + 1, x4, y3 + 4),
+                // 11: Mid-North 2-tile anti-pathing deadzone separating TH from CC!
+                RectRoomDef::new(RoomRole::Deadzone, x1 + 2, y1 + 1, x2 - 1, y1 + 2),
             ];
+            // Adjust rooms[4] top below deadzone & add clean internal partitions (~305-320 structural walls!)
+            rooms[4].y0 = y1 + 4;
+            rooms[9].y0 = y3 + 6;
+            rooms.push(RectRoomDef::new(
+                RoomRole::HeavyFlank,
+                x2 + 5,
+                y3 + 1,
+                x3,
+                y3 + 4,
+            ));
+            // Always subdivide central/flank pockets cleanly so structural walls hit ~305-320
+            rooms[4].x1 = x2 + 1;
+            rooms.push(RectRoomDef::new(
+                RoomRole::HeavyFlank,
+                x2 + 3,
+                y1 + 4,
+                x3,
+                y3 - 1,
+            ));
+            if (d & 1) != 0 {
+                // Split South-Center flank into 2 crisp pockets
+                rooms[8].y1 = y3 + 4;
+                rooms.push(RectRoomDef::new(
+                    RoomRole::OuterWing,
+                    x1 + 4,
+                    y3 + 6,
+                    x2 + 3,
+                    y4,
+                ));
+            } else {
+                // Split North-Center flank into 2 crisp pockets
+                rooms[1].x1 = x2 + 4;
+                rooms.push(RectRoomDef::new(
+                    RoomRole::OuterWing,
+                    x2 + 6,
+                    y0,
+                    x3,
+                    y1 + 1,
+                ));
+            }
             if (m & 1) != 0 {
-                rooms[3] = rooms[3].clone().with_mouth(3, 3, 3);
+                rooms[3] = rooms[3].clone().with_mouth(3, 2, 3);
             }
             if (m & 2) != 0 {
                 rooms[5] = rooms[5].clone().with_mouth(1, 2, 3);
             }
             if (m & 4) != 0 {
-                rooms[1] = rooms[1].clone().with_mouth(0, 2, 3);
+                rooms[8] = rooms[8].clone().with_mouth(2, 2, 3);
             }
-            if (d & 1) != 0 {
-                let split = x2;
-                rooms[4].x1 = split - 1;
-                rooms.push(RectRoomDef::new(
-                    RoomRole::HeavyFlank,
-                    split + 1,
-                    y1 + 3,
-                    x3,
-                    y3 - 1,
-                ));
-            }
-            // Stepped pro outer bastion wings (4-5 tiles deep -> 0 spawn holes, organic silhouette,
-            // naturally bringing structural wall budget to ~300-318 walls with zero wall dumping!)
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 14, 3, 27, 5).with_mouth(0, 4, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 3, 15, 5, 28).with_mouth(3, 4, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 38, 15, 40, 28).with_mouth(1, 4, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 15, 38, 28, 40).with_mouth(2, 4, 3));
             rooms
         }
 
-        // 2. DOUBLE-ISLAND CHANNEL (9 clean compartments inside [7..=36], ~280-305 structural walls):
-        // Two Queen-unreachable core islands (NW TH Island + SE Monolith/Scatter Island)
-        // split by an intentional 2-3 tile deadzone/pathing channel, wrapped by outer bastions!
-        ArchStyle::DoubleIslandChannel => {
-            let split_x = 21 + dw;
-            let split_y = 21 + dh;
-            let ch_lo = split_y - (cw / 2);
-            let ch_hi = ch_lo + cw - 1;
+        // =====================================================================
+        // 3. TEASER PRO MOAT-BOX (Pro CWL Anti-Dip Box with 2-Tile L-Deadzone Core):
+        //    - Crisp 30x30 orthogonal box `[7..=36] x [7..=36]`!
+        //    - Isolated 9x9 TH + Rage/Invis + Firespitter Core shielded by a 2-tile
+        //      L-shaped Deadzone Channel that splits Dragons & Smash around the core!
+        //    - Naturally lands at ~300-318 structural walls -> almost ZERO exterior spurs!
+        // =====================================================================
+        ArchStyle::TeaserBox => {
+            let x0 = 7;
+            let x1 = 12;
+            let x2 = 22 + dw;
+            let x3 = 29 + dw;
+            let x4 = 36;
+
+            let y0 = 7;
+            let y1 = 12;
+            let y2 = 22 + dh;
+            let y3 = 29 + dh;
+            let y4 = 36;
 
             let mut rooms = vec![
-                // 0: NW Queen-Unreachable TH Island
-                RectRoomDef::new(RoomRole::TownHall, 12, 8, split_x - 1, ch_lo - 2),
-                // 1: Far West Outer Wing shielding TH Island
-                RectRoomDef::new(RoomRole::OuterWing, 7, 8, 10, ch_lo - 2)
-                    .with_chamfers(2, 0, 0, 0),
-                // 2: NE Protected CC Hub
-                RectRoomDef::new(RoomRole::CentralCc, split_x + 1, 8, 30 + dw, ch_lo - 2),
-                // 3: Far NE Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, 32 + dw, 8, 36, ch_lo - 2)
-                    .with_chamfers(0, 2, 0, 0),
-                // 4: Central Horizontal Deadzone / Open Pathing Channel (width 2-3 -> 0 holes!)
-                RectRoomDef::new(RoomRole::Deadzone, 7, ch_lo, 36, ch_hi).with_mouth(3, 0, cw),
-                // 5: SW Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, 7, ch_hi + 2, 13, 35)
-                    .with_chamfers(0, 0, 2, 0),
-                // 6: South-Central Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, 15, ch_hi + 2, 22 + dw, 36),
-                // 7: SE Queen-Unreachable Killbox Island (Monolith + Scatter + Rage/Invis)
-                RectRoomDef::new(RoomRole::Killbox, 24 + dw, ch_hi + 2, 32, 35),
-                // 8: Far East Shield Bastion protecting Killbox from East AQ snipes
-                RectRoomDef::new(RoomRole::OuterWing, 34, ch_hi + 2, 36, 34),
+                // 0: Central-NW Isolated TH + Rage/Invis + Firespitter Core (9x9!)
+                RectRoomDef::new(RoomRole::TownHall, x1 + 2, y1 + 2, x2, y2),
+                // 1..=2: L-Shaped 2-Tile Deadzone Moat isolating the TH core on E & S sides!
+                RectRoomDef::new(RoomRole::Deadzone, x2 + 2, y1 + 2, x2 + 3, y2 + 3),
+                RectRoomDef::new(RoomRole::Deadzone, x1 + 2, y2 + 2, x2 + 1, y2 + 3),
+                // Row 0 (North): 3 crisp outer defense wings
+                RectRoomDef::new(RoomRole::OuterWing, x0, y0, x1 + 3, y1),
+                RectRoomDef::new(RoomRole::HeavyFlank, x1 + 5, y0, x3 - 1, y1),
+                RectRoomDef::new(RoomRole::OuterWing, x3 + 1, y0, x4, y1 + 2),
+                // West flank (2 clean rooms)
+                RectRoomDef::new(RoomRole::HeavyFlank, x0, y1 + 2, x1, y2 + 1),
+                RectRoomDef::new(RoomRole::OuterWing, x0, y2 + 3, x1, y4),
+                // East flank (CC Core + Killbox outside the 2-tile L-deadzone!)
+                RectRoomDef::new(RoomRole::CentralCc, x2 + 5, y1 + 4, x4, y2 + 3),
+                RectRoomDef::new(RoomRole::Killbox, x2 + 5, y2 + 5, x3 + 2, y4),
+                RectRoomDef::new(RoomRole::OuterWing, x3 + 4, y2 + 5, x4, y4),
+                // South flanks (below the 2-tile deadzone!)
+                RectRoomDef::new(RoomRole::HeavyFlank, x1 + 2, y2 + 5, x2 + 3, y3 + 1),
+                RectRoomDef::new(RoomRole::OuterWing, x1 + 2, y3 + 3, x2 + 3, y4),
             ];
             if (m & 1) != 0 {
-                rooms[4].open_mouth = Some((1, 0, cw));
+                rooms[3] = rooms[3].clone().with_mouth(0, 2, 3);
             }
             if (m & 2) != 0 {
-                rooms[3] = rooms[3].clone().with_mouth(1, 2, 3);
+                rooms[8] = rooms[8].clone().with_mouth(1, 2, 3);
             }
             if (m & 4) != 0 {
-                rooms[5] = rooms[5].clone().with_mouth(3, 2, 3);
-            }
-            // Stepped outer crown & flank bastions (~300-318 structural walls, zero spawn holes!)
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 12, 3, 28, 6).with_mouth(0, 5, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 14, 38, 30, 40).with_mouth(2, 5, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 3, 10, 5, 18));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 38, 24, 40, 33));
-            rooms
-        }
-
-        // 3. TEASER PRO BOX (9 clean orthogonal rooms inside [7..=36], ~275-305 structural walls):
-        // Crisp 100% orthogonal pro War box (inspired by real-l3x) with baited open-mouth TH wing,
-        // deep central CC hub, and layered outer/inner compartments shielding the Monolith backend.
-        ArchStyle::TeaserBox => {
-            let xa = 7;
-            let xb = 14 + dw;
-            let xc = 22 + dw;
-            let xd = 29 + dw;
-            let xe = 36;
-
-            let ya = 7;
-            let yb = 15 + dh;
-            let yc = 23 + dh;
-            let yd = 30 + dh;
-            let ye = 36;
-
-            let mut rooms = vec![
-                // 0: Baited NW Town Hall compartment (open teaser mouth!)
-                RectRoomDef::new(RoomRole::TownHall, xa + 1, ya, xc - 1, yb).with_mouth(0, 3, 3),
-                // 1: N-Center Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, xc + 1, ya, xd, yb),
-                // 2: NE Outer Wing
-                RectRoomDef::new(RoomRole::OuterWing, xd + 2, ya + 2, xe, yc),
-                // 3: West Outer Wing
-                RectRoomDef::new(RoomRole::OuterWing, xa, yb + 2, xb, yd - 1),
-                // 4: Central Unlureable CC + Firespitter Core
-                RectRoomDef::new(RoomRole::CentralCc, xb + 2, yb + 2, xd, yc),
-                // 5: East-South Heavy Flank (open C-mouth)
-                RectRoomDef::new(RoomRole::HeavyFlank, xd + 2, yc + 2, xe, yd + 1)
-                    .with_mouth(1, 2, 3),
-                // 6: Central-South Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, xb + 2, yc + 2, xc + 1, ye - 1),
-                // 7: SW Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, xa + 1, yd + 1, xb, ye),
-                // 8: SE Deep Secondary Killbox (Monolith + Scatter + Rage/Invis)
-                RectRoomDef::new(RoomRole::Killbox, xc + 3, yc + 2, xd, ye),
-            ];
-            if (m & 1) != 0 {
-                rooms[0].open_mouth = Some((3, 2, 3));
+                rooms[6] = rooms[6].clone().with_mouth(3, 2, 3);
             }
             if (d & 1) != 0 {
-                rooms.push(RectRoomDef::new(
-                    RoomRole::OuterWing,
-                    xd + 2,
-                    yd + 3,
-                    xe,
-                    ye,
-                ));
+                rooms[4] = rooms[4].clone().with_mouth(0, 3, 3);
             }
-            // Stepped orthogonal pro outer pockets (~300-318 structural walls, crisp silhouette!)
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 16, 3, 29, 5));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 3, 15, 5, 29).with_mouth(3, 4, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 38, 12, 40, 24));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 14, 38, 27, 40).with_mouth(2, 4, 3));
             rooms
         }
 
-        // 4. OFFSET C-LABYRINTH (9 staggered interlocking compartments inside [7..=36]):
-        // Brick-bond staggered compartments (minimizes 4-way SWB X-junctions!) with 3-4
-        // deliberate open C-mouths that force Rule-of-3 looping around high-DPS cores.
+        // =====================================================================
+        // 4. DOUBLE-ISLAND CHANNEL (v7 Deep-Island Compact `[6..=37] x [6..=37]`):
+        //    - Two Queen-unreachable, Spell-Tower-safe (`edge >= 10`) core islands split by an
+        //      open 2-tile horizontal Deadzone Channel (with Tesla ambush!)
+        //    - NW TH Island (`[11..=19] x [10..=18]`) + SE Killbox Island (`[24..=33] x [24..=33]`)
+        //    - 12 tight flanking defense compartments -> ~305-324 structural walls naturally!
+        // =====================================================================
+        ArchStyle::DoubleIslandChannel => {
+            let sx = 21 + dw;
+            let sy = 21 + dh;
+            let ch_lo = sy - 1;
+            let ch_hi = sy;
+
+            let mut rooms = vec![
+                // 0: NW Queen-Unreachable TH + ST #0 Island (9x9+ deep interior!)
+                RectRoomDef::new(RoomRole::TownHall, 11, 10, sx - 1, ch_lo - 2),
+                // 1: NW Outer Shield (shields TH island from North/West baiting!)
+                RectRoomDef::new(RoomRole::OuterWing, 6, 7, 19 + dw, 8),
+                // 2: W-Mid Shield
+                RectRoomDef::new(RoomRole::OuterWing, 6, 10, 9, ch_lo - 2),
+                // 3: NE Unlureable CC + Firespitter Core
+                RectRoomDef::new(RoomRole::CentralCc, sx + 1, 10, 31 + dw, ch_lo - 2),
+                // 4: NE Outer Shield
+                RectRoomDef::new(RoomRole::OuterWing, sx + 1, 7, 37, 8).with_chamfers(0, 1, 0, 0),
+                // 5: E-Upper Shield
+                RectRoomDef::new(RoomRole::OuterWing, 33 + dw, 10, 37, ch_lo - 2),
+                // 6: Central Horizontal 2-Tile Deadzone Pathing Channel!
+                RectRoomDef::new(RoomRole::Deadzone, 6, ch_lo, 37, ch_hi).with_mouth(3, 0, 2),
+                // 7: SW-Upper Flank
+                RectRoomDef::new(RoomRole::OuterWing, 6, ch_hi + 2, 12, 29),
+                // 8: SW-Lower Flank
+                RectRoomDef::new(RoomRole::OuterWing, 6, 31, 12, 36).with_chamfers(0, 0, 2, 0),
+                // 9: South-Center Upper Heavy Flank
+                RectRoomDef::new(RoomRole::HeavyFlank, 14, ch_hi + 2, 22 + dw, 29),
+                // 10: South-Center Lower Flank
+                RectRoomDef::new(RoomRole::OuterWing, 14, 31, 22 + dw, 36),
+                // 11: SE Queen-Unreachable Killbox Island (Monolith + Scatter + Firespitter + ST #1!)
+                RectRoomDef::new(RoomRole::Killbox, 24 + dw, ch_hi + 2, 33, 33),
+                // 12: Far East-Lower Shield
+                RectRoomDef::new(RoomRole::OuterWing, 35, ch_hi + 2, 37, 36),
+                // 13: SE South Outer Shield
+                RectRoomDef::new(RoomRole::OuterWing, 24 + dw, 35, 33, 37),
+            ];
+            if (m & 1) != 0 {
+                rooms[6].open_mouth = Some((1, 0, 2));
+            }
+            if (m & 2) != 0 {
+                rooms[5] = rooms[5].clone().with_mouth(1, 2, 2);
+            }
+            if (m & 4) != 0 {
+                rooms[7] = rooms[7].clone().with_mouth(3, 2, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 5. OFFSET C-LABYRINTH (v7 Tightened ~300-318 Structural Walls, `[7..=36] x [7..=36]`):
+        //    - 15 brick-bond staggered compartments (ZERO 4-way SWB X-junctions!)
+        //    - Eliminates excess perimeter wall teeth via clean internal dividers!
+        // =====================================================================
         ArchStyle::OffsetLabyrinth => {
             let dx = dw;
             let dy = dh;
             let mut rooms = vec![
-                // 0: NE Offset Town Hall Compartment
-                RectRoomDef::new(RoomRole::TownHall, 22 + dx, 7, 35, 16 + dy)
-                    .with_chamfers(0, 3, 0, 0)
-                    .with_mouth(0, 3, 3),
-                // 1: NW Heavy Flank (open West mouth)
-                RectRoomDef::new(RoomRole::HeavyFlank, 8, 7, 20 + dx, 15 + dy)
-                    .with_chamfers(3, 0, 0, 0)
+                // Row 0 (North staggered)
+                RectRoomDef::new(RoomRole::OuterWing, 7, 7, 13 + dx, 12 + dy)
+                    .with_chamfers(2, 0, 0, 0),
+                RectRoomDef::new(RoomRole::HeavyFlank, 15 + dx, 7, 21 + dx, 13 + dy),
+                // Sealed TH compartment (never open a mouth into TH or exterior_ground floods it!)
+                RectRoomDef::new(RoomRole::TownHall, 23 + dx, 7, 30 + dx, 15 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, 32 + dx, 7, 36, 15 + dy)
+                    .with_chamfers(0, 2, 0, 0),
+                // Row 1 (Mid staggered)
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, 14 + dy, 13 + dx, 21 + dy)
                     .with_mouth(3, 2, 3),
-                // 2: West-Mid Outer Wing
-                RectRoomDef::new(RoomRole::OuterWing, 7, 17 + dy, 14 + dx, 26 + dy),
-                // 3: Central Unlureable CC Hub (staggered!)
-                RectRoomDef::new(RoomRole::CentralCc, 16 + dx, 17 + dy, 26 + dx, 25 + dy),
-                // 4: East-Mid Heavy Flank (open East mouth)
-                RectRoomDef::new(RoomRole::HeavyFlank, 28 + dx, 18 + dy, 36, 26 + dy)
+                RectRoomDef::new(RoomRole::CentralCc, 15 + dx, 15 + dy, 25 + dx, 23 + dy),
+                RectRoomDef::new(RoomRole::HeavyFlank, 27 + dx, 17 + dy, 36, 24 + dy)
                     .with_mouth(1, 2, 3),
-                // 5: SW Killbox (Monolith + Scatter + Spell Tower — diagonally opposite TH!)
-                RectRoomDef::new(RoomRole::Killbox, 8, 28 + dy, 20 + dx, 36)
-                    .with_chamfers(0, 0, 3, 0),
-                // 6: South-Central Outer Wing
-                RectRoomDef::new(RoomRole::OuterWing, 22 + dx, 27 + dy, 28 + dx, 36),
-                // 7: SE Heavy Flank (open South mouth)
-                RectRoomDef::new(RoomRole::HeavyFlank, 30 + dx, 28 + dy, 36, 36)
-                    .with_chamfers(0, 0, 0, 3)
-                    .with_mouth(2, 2, 3),
+                // Row 2 (Lower-Mid staggered)
+                RectRoomDef::new(RoomRole::OuterWing, 7, 23 + dy, 12 + dx, 29 + dy),
+                RectRoomDef::new(RoomRole::Killbox, 14 + dx, 25 + dy, 23 + dx, 31 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, 14 + dx, 33 + dy, 23 + dx, 36),
+                RectRoomDef::new(RoomRole::HeavyFlank, 25 + dx, 26 + dy, 30 + dx, 36),
+                RectRoomDef::new(RoomRole::OuterWing, 32 + dx, 26 + dy, 36, 36)
+                    .with_chamfers(0, 0, 0, 2),
+                // Row 3 (South-West corner pocket)
+                RectRoomDef::new(RoomRole::OuterWing, 7, 31 + dy, 12 + dx, 36)
+                    .with_chamfers(0, 0, 2, 0),
             ];
+            // Clean internal staggered splits to bring natural walls to ~300-315!
+            rooms[6].x1 = 31 + dx;
+            rooms.push(RectRoomDef::new(
+                RoomRole::OuterWing,
+                33 + dx,
+                17 + dy,
+                36,
+                24 + dy,
+            ));
             if (d & 1) != 0 {
-                rooms[1].x0 = 13;
-                rooms[1].chamfer_nw = 0;
-                rooms.push(
-                    RectRoomDef::new(RoomRole::OuterWing, 7, 8, 11, 15 + dy)
-                        .with_chamfers(2, 0, 0, 0),
-                );
-            } else {
-                rooms[0].x1 = 29 + dx;
-                rooms[0].chamfer_ne = 0;
+                rooms[5].x1 = 20 + dx;
                 rooms.push(RectRoomDef::new(
-                    RoomRole::OuterWing,
-                    31 + dx,
-                    9,
-                    36,
-                    16 + dy,
+                    RoomRole::HeavyFlank,
+                    22 + dx,
+                    15 + dy,
+                    25 + dx,
+                    23 + dy,
                 ));
             }
             if (m & 1) != 0 {
-                rooms[0].open_mouth = None;
-                rooms[5].open_mouth = Some((2, 3, 3));
+                rooms[2].open_mouth = None;
+                rooms[9].open_mouth = Some((2, 2, 3));
             }
-            // Staggered outer C-bastions (~300-318 structural walls, zero wall dumping!)
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 13, 3, 26, 5).with_mouth(0, 4, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 3, 16, 5, 28));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 38, 15, 40, 27).with_mouth(1, 3, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 17, 38, 30, 40).with_mouth(2, 4, 3));
             rooms
         }
 
-        // 5. ANTI-DIP FORTRESS (9 layered compartments inside [7..=36], ~275-305 structural walls):
-        // Built for TH17 defending BOTH TH17 War AND TH18/TH19 CWL dips:
-        // - Deep isolated 9x9 central-offset TH + Invis Fortress surrounded by 4 anti-Fireball
-        //   buffer wings + separated SE Monolith/Scatter Killbox!
-        ArchStyle::AntiDipFortress => {
-            let cx0 = 16 + dw;
-            let cx1 = 24 + dw;
-            let cy0 = 15 + dh;
-            let cy1 = 23 + dh;
-
+        // =====================================================================
+        // 6. SPLIT TWIN-RAGE FORTRESS (v5 Anti-Totem Dual-Killbox Architecture):
+        //    - NW Killbox Island `[10..=18] x [10..=18]` (TH + Firespitter #0 + Multi-Inf #0 + Scatter #0 + Rage/Invis #0)
+        //    - SE Killbox Island `[25..=33] x [25..=33]` (Monolith + Firespitter #1 + Multi-Inf #1 + Scatter #1 + Rage/Poison #1)
+        //    - 21.2-tile Euclidean split: ONE Eternal Tome (8.2s) or ONE Overgrowth can NEVER cover both!
+        //    - Both Killbox Spell Towers sit at `map_edge >= 11` -> IMPOSSIBLE for opening Queen to bait!
+        //    - Central Anti-Lure CC Hub `[20..=23] x [20..=23]` + 2-tile Deadzone Moat flanks!
+        // =====================================================================
+        ArchStyle::SplitTwinRage => {
+            let dx = dw;
+            let dy = dh;
             let mut rooms = vec![
-                // 0: Central-Offset Isolated TH Fortress (9x9 interior — AQ-proof!)
-                RectRoomDef::new(RoomRole::TownHall, cx0, cy0, cx1, cy1),
-                // 1: NW Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, 7, 8, cx0 - 2, cy0 + 2)
-                    .with_chamfers(2, 0, 0, 0),
-                // 2: North Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, cx0, 7, cx1, cy0 - 2),
-                // 3: NE Protected CC Hub
-                RectRoomDef::new(RoomRole::CentralCc, cx1 + 2, 8, 36, cy1 - 2)
+                // 0: NW Killbox Island (9x9 interior -> TH + Rage/Invis #0 + Firespitter #0 + Scatter #0 + Multi-Inf #0)
+                RectRoomDef::new(RoomRole::TownHall, 10 + dx, 10 + dy, 18 + dx, 18 + dy)
+                    .with_chamfers(1, 0, 0, 0),
+                // 1: SE Killbox Island (9x9 interior -> Monolith + Rage/Poison #1 + Firespitter #1 + Scatter #1 + Multi-Inf #1)
+                RectRoomDef::new(RoomRole::Killbox, 25 + dx, 25 + dy, 33 + dx, 33 + dy)
+                    .with_chamfers(0, 0, 0, 1),
+                // 2: Central Unlureable CC + Sweeper Hub (dead center `[19..=24]`)
+                RectRoomDef::new(RoomRole::CentralCc, 19 + dx, 19 + dy, 24 + dx, 24 + dy),
+                // 3: NE Heavy Anti-Air Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 23 + dx, 7, 36, 15 + dy)
                     .with_chamfers(0, 3, 0, 0),
-                // 4: West Heavy Flank (open W mouth)
-                RectRoomDef::new(RoomRole::HeavyFlank, 7, cy0 + 4, cx0 - 2, 30 + dh)
-                    .with_mouth(3, 2, 3),
-                // 5: East Outer Wing
-                RectRoomDef::new(RoomRole::OuterWing, cx1 + 2, cy1, 36, 28 + dh)
-                    .with_mouth(1, 2, 3),
-                // 6: SW Outer Bastion
-                RectRoomDef::new(RoomRole::OuterWing, 8, 32 + dh, cx0 + 1, 36)
+                // 4: SW Heavy Anti-Air Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, 28 + dy, 20 + dx, 36)
                     .with_chamfers(0, 0, 3, 0),
-                // 7: South Heavy Flank
-                RectRoomDef::new(RoomRole::HeavyFlank, cx0 + 3, cy1 + 2, cx1, 36),
-                // 8: SE Secondary Killbox (Monolith + Scatter + Rage/Poison — max separation from TH!)
-                RectRoomDef::new(RoomRole::Killbox, cx1 + 2, 30 + dh, 36, 36)
-                    .with_chamfers(0, 0, 0, 3),
+                // 5: North-West Shield Strip (shields NW Killbox from edge sniping!)
+                RectRoomDef::new(RoomRole::OuterWing, 7, 6, 21 + dx, 8 + dy),
+                // 6: West-Upper Shield Wing
+                RectRoomDef::new(RoomRole::OuterWing, 6, 10 + dy, 8 + dx, 26 + dy),
+                // 7: East-Mid Flank (guards approach into SE Killbox)
+                RectRoomDef::new(RoomRole::HeavyFlank, 26 + dx, 17 + dy, 37, 23 + dy),
+                // 8: West-Lower Flank (guards approach into SW/NW)
+                RectRoomDef::new(RoomRole::HeavyFlank, 10 + dx, 20 + dy, 17 + dx, 26 + dy),
+                // 9: East-Lower Outer Shield
+                RectRoomDef::new(RoomRole::OuterWing, 35 + dx, 25 + dy, 37, 36),
+                // 10: South-East Outer Shield
+                RectRoomDef::new(RoomRole::OuterWing, 22 + dx, 35 + dy, 33 + dx, 37),
+                // 11: NE-Mid 2-tile Deadzone Moat separating CC from NE Bastion
+                RectRoomDef::new(RoomRole::Deadzone, 20 + dx, 16 + dy, 24 + dx, 17 + dy),
+                // 12: SW-Mid 2-tile Deadzone Moat separating CC from SW Bastion
+                RectRoomDef::new(RoomRole::Deadzone, 19 + dx, 26 + dy, 23 + dx, 27 + dy),
             ];
             if (d & 1) != 0 {
-                rooms[3].y1 = cy1 - 1;
-                rooms[5].y0 = cy1 + 1;
+                // Split NE Heavy Bastion into two crisp staggered pockets
+                rooms[3].x1 = 29 + dx;
+                rooms.push(
+                    RectRoomDef::new(RoomRole::OuterWing, 31 + dx, 7, 36, 15 + dy)
+                        .with_chamfers(0, 3, 0, 0),
+                );
             }
-            // Outer anti-dip shield bastions (~300-318 structural walls, zero AQ snipes!)
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 15, 3, 27, 5).with_mouth(0, 3, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 3, 16, 5, 28));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 38, 16, 40, 28).with_mouth(1, 3, 3));
-            rooms.push(RectRoomDef::new(RoomRole::OuterWing, 16, 38, 28, 40).with_mouth(2, 3, 3));
+            if (d & 2) != 0 {
+                // Split SW Heavy Bastion into two crisp staggered pockets
+                rooms[4].x0 = 14 + dx;
+                rooms.push(
+                    RectRoomDef::new(RoomRole::OuterWing, 7, 28 + dy, 12 + dx, 36)
+                        .with_chamfers(0, 0, 3, 0),
+                );
+            }
+            if (m & 1) != 0 {
+                rooms[7] = rooms[7].clone().with_mouth(1, 2, 2);
+            }
+            if (m & 2) != 0 {
+                rooms[8] = rooms[8].clone().with_mouth(3, 2, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 7. PRO 45° DIAMOND MOAT (Fuses r18b 2-tile Deadzone Ring + r18d 45° Diamond!):
+        //    - Massive chamfered 45° Diamond Core `[15..=28] x [15..=28]` (ALL tiles >= 15 from map edge!)
+        //    - Full 2-tile-wide surrounding Deadzone Ring Moat (zero spawn holes, anti-AQ, anti-Smash!)
+        //    - 8 chamfered outer diamond bastions -> non-collinear ADs + zero cardinal/diagonal Giant Arrow lines!
+        // =====================================================================
+        ArchStyle::DiamondMoat => {
+            let cx0 = 15 + dw;
+            let cx1 = 28 + dw;
+            let cy0 = 15 + dh;
+            let cy1 = 28 + dh;
+            let mut rooms = vec![
+                // 0: Central 45° Chamfered Diamond Fortress Core (TH + CC + BOTH Spell Towers + Firespitters + Scatters!)
+                RectRoomDef::new(RoomRole::TownHall, cx0, cy0, cx1, cy1).with_chamfers(2, 2, 2, 2),
+                // 1: North Apex Diamond Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 15 + dw, 6, 28 + dw, cy0 - 5)
+                    .with_chamfers(1, 1, 0, 0),
+                // 2: South Apex Killbox Bastion (Monolith + Scatter/AD!)
+                RectRoomDef::new(RoomRole::Killbox, 15 + dw, cy1 + 5, 28 + dw, 37)
+                    .with_chamfers(0, 0, 1, 1),
+                // 3: West Apex Heavy Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 6, 15 + dh, cx0 - 5, 28 + dh)
+                    .with_chamfers(1, 0, 1, 0),
+                // 4: East Apex Heavy Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, cx1 + 5, 15 + dh, 37, 28 + dh)
+                    .with_chamfers(0, 1, 0, 1),
+                // 5: NW Diagonal Wing (7x7+ -> fits 3x3 minor defs & ADs!)
+                RectRoomDef::new(RoomRole::OuterWing, 7, 7, 13 + dw, 13 + dh)
+                    .with_chamfers(2, 0, 0, 0),
+                // 6: NE Diagonal Wing
+                RectRoomDef::new(RoomRole::OuterWing, 30 + dw, 7, 36, 13 + dh)
+                    .with_chamfers(0, 2, 0, 0),
+                // 7: SW Diagonal Wing
+                RectRoomDef::new(RoomRole::OuterWing, 7, 30 + dh, 13 + dw, 36)
+                    .with_chamfers(0, 0, 2, 0),
+                // 8: SE Diagonal Wing
+                RectRoomDef::new(RoomRole::OuterWing, 30 + dw, 30 + dh, 36, 36)
+                    .with_chamfers(0, 0, 0, 2),
+                // 9..=12: 4 clean 2-tile-wide Deadzone Moat strips isolating the Diamond Core!
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy0 - 3, cx1 + 3, cy0 - 2),
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy1 + 2, cx1 + 3, cy1 + 3),
+                RectRoomDef::new(RoomRole::Deadzone, cx0 - 3, cy0 - 1, cx0 - 2, cy1 + 1),
+                RectRoomDef::new(RoomRole::Deadzone, cx1 + 2, cy0 - 1, cx1 + 3, cy1 + 1),
+            ];
+            if (d & 1) != 0 {
+                // Split North apex bastion into two crisp pockets
+                let mx = 21 + dw;
+                rooms[1].x1 = mx;
+                rooms[1].chamfer_ne = 0;
+                rooms.push(
+                    RectRoomDef::new(RoomRole::OuterWing, mx + 2, 6, 29 + dw, cy0 - 5)
+                        .with_chamfers(0, 2, 0, 0),
+                );
+            }
+            if (d & 2) != 0 {
+                // Split West apex bastion into two crisp pockets
+                let my = 21 + dh;
+                rooms[3].y1 = my;
+                rooms[3].chamfer_sw = 0;
+                rooms.push(
+                    RectRoomDef::new(RoomRole::OuterWing, 6, my + 2, cx0 - 5, 29 + dh)
+                        .with_chamfers(0, 0, 2, 0),
+                );
+            }
+            if (m & 1) != 0 {
+                rooms[3] = rooms[3].clone().with_mouth(3, 1, 2);
+            }
+            if (m & 2) != 0 {
+                rooms[4] = rooms[4].clone().with_mouth(1, 1, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 8. ANTI-TOTEM HOLLOW RING DONUT (v7 Champs 1 Quad-Ring Architecture):
+        //    - Tight Central Unlureable CC + Double-ST/Hero Hub (`[19..=24] x [19..=24]`)
+        //    - Full 2-tile-wide Hollow Trap/Tesla/Giga/SAM Ring Moat (`16..=17` & `26..=27`)
+        //      forcing BOTH Dragons & Meteor Golems to split 50/50 around the donut!
+        //    - 4 Heavy Offset Corner Quadrants (NW TH Bastion, SE Monolith Killbox,
+        //      NE & SW Firespitter/Scatter Bastions) -> 26-tile TH-to-Monolith split!
+        // =====================================================================
+        ArchStyle::HollowRingDonut => {
+            let dx = dw;
+            let dy = dh;
+            // Clamp hub shifts so NW TownHall and SE Killbox quadrants always keep >= 8x8 interior
+            // with deep ext_dist > 5.0 slots for TH and Monolith!
+            let hx0 = 19 + dx.max(0);
+            let hx1 = 24 + dx.min(0);
+            let hy0 = 19 + dy.max(0);
+            let hy1 = 24 + dy.min(0);
+            let mut rooms = vec![
+                // 0: Central Unlureable CC + Spell Tower Core Hub (6x6 -> 0 spawn holes!)
+                RectRoomDef::new(RoomRole::CentralCc, hx0, hy0, hx1, hy1),
+                // 1: NW Town Hall Corner Quadrant (8x8+ interior)
+                RectRoomDef::new(RoomRole::TownHall, 7, 7, hx0 - 5, hy0 - 5)
+                    .with_chamfers(2, 0, 0, 0),
+                // 2: SE Monolith Killbox Quadrant (26t opposite TH!)
+                RectRoomDef::new(RoomRole::Killbox, hx1 + 5, hy1 + 5, 36, 36)
+                    .with_chamfers(0, 0, 0, 2),
+                // 3: NE Heavy Firespitter/Scatter Quadrant
+                RectRoomDef::new(RoomRole::HeavyFlank, hx1 + 5, 7, 36, hy0 - 5)
+                    .with_chamfers(0, 2, 0, 0),
+                // 4: SW Heavy Firespitter/Scatter Quadrant
+                RectRoomDef::new(RoomRole::HeavyFlank, 7, hy1 + 5, hx0 - 5, 36)
+                    .with_chamfers(0, 0, 2, 0),
+                // 5..=6: North Cardinal Ring Wings (split into 2 crisp pockets)
+                RectRoomDef::new(RoomRole::OuterWing, hx0 - 3, 7, 21 + dx, hy0 - 5),
+                RectRoomDef::new(RoomRole::OuterWing, 23 + dx, 7, hx1 + 3, hy0 - 5),
+                // 7..=8: South Cardinal Ring Wings
+                RectRoomDef::new(RoomRole::OuterWing, hx0 - 3, hy1 + 5, 21 + dx, 36),
+                RectRoomDef::new(RoomRole::OuterWing, 23 + dx, hy1 + 5, hx1 + 3, 36),
+                // 9..=10: West Cardinal Ring Wings
+                RectRoomDef::new(RoomRole::OuterWing, 7, hy0 - 3, hx0 - 5, 21 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, 7, 23 + dy, hx0 - 5, hy1 + 3),
+                // 11..=12: East Cardinal Ring Wings
+                RectRoomDef::new(RoomRole::OuterWing, hx1 + 5, hy0 - 3, 36, 21 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, hx1 + 5, 23 + dy, 36, hy1 + 3),
+                // 13..=16: Full 2-tile-wide Hollow Trap Ring Moat around central hub!
+                RectRoomDef::new(RoomRole::Deadzone, hx0 - 3, hy0 - 3, hx1 + 3, hy0 - 2),
+                RectRoomDef::new(RoomRole::Deadzone, hx0 - 3, hy1 + 2, hx1 + 3, hy1 + 3),
+                RectRoomDef::new(RoomRole::Deadzone, hx0 - 3, hy0 - 1, hx0 - 2, hy1 + 1),
+                RectRoomDef::new(RoomRole::Deadzone, hx1 + 2, hy0 - 1, hx1 + 3, hy1 + 1),
+            ];
+            if (m & 1) != 0 {
+                rooms[5] = rooms[5].clone().with_mouth(0, 1, 2);
+            }
+            if (m & 2) != 0 {
+                rooms[8] = rooms[8].clone().with_mouth(2, 1, 2);
+            }
+            if (m & 4) != 0 {
+                rooms[9] = rooms[9].clone().with_mouth(3, 1, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 9. ASYMMETRIC ANTI-2 BOX (v7 Pro CWL Offset Anti-2 Teaser Fortress):
+        //    - Offset SE Town Hall Bastion (`[24..=33] x [24..=33]`, 10x10!) shielded on outer
+        //      rims by shield wings & isolated on NW by a 2-tile L-Deadzone Trench (`21..=22`)!
+        //    - Opposite NW Heavy Killbox (`[10..=19] x [10..=19]`, 10x10!) stacked with Monolith +
+        //      Scattershots + Firespitter + Rage/Poison + deep Unlureable CC!
+        //    - Forces an impossible CWL Anti-2 Tome dilemma (enter TH -> die to NW killbox;
+        //      enter NW -> stall on 2-tile L-trench for a 1-star CWL hold!)
+        // =====================================================================
+        ArchStyle::AsymmetricAntiTwoBox => {
+            let dx = dw;
+            let dy = dh;
+            let tx = 21 + dx; // L-trench x: [tx..=tx+1]
+            let ty = 21 + dy; // L-trench y: [ty..=ty+1]
+            let mut rooms = vec![
+                // 0: Offset SE Town Hall + Invis/Rage Bastion (10x10 interior, deep edge >= 10!)
+                RectRoomDef::new(RoomRole::TownHall, tx + 3, ty + 3, 33, 33)
+                    .with_chamfers(0, 0, 0, 2),
+                // 1: Opposite NW Monolith + Double-Scatter/Firespitter Heavy Killbox (10x10!)
+                RectRoomDef::new(RoomRole::Killbox, 10, 10, tx - 2, ty - 2)
+                    .with_chamfers(2, 0, 0, 0),
+                // 2: Central-NE Unlureable CC + Firespitter Hub (edge >= 12 -> 100% unlureable!)
+                RectRoomDef::new(RoomRole::CentralCc, tx + 3, 12, 31, ty - 2),
+                // 3: SW Heavy Flank Bastion (guards approach across the L-trench!)
+                RectRoomDef::new(RoomRole::HeavyFlank, 11, ty + 3, tx - 2, 32),
+                // 4..=5: 2-tile L-Shaped Deadzone Trench separating SE TH from NW Killbox!
+                RectRoomDef::new(RoomRole::Deadzone, tx, ty, tx + 1, 36),
+                RectRoomDef::new(RoomRole::Deadzone, tx + 2, ty, 36, ty + 1),
+                // 6: North-West Outer Wing (4t tall -> fits 3x3 defenses/storages!)
+                RectRoomDef::new(RoomRole::OuterWing, 6, 6, tx - 2, 8).with_chamfers(1, 0, 0, 0),
+                // 7: North-East Outer Wing
+                RectRoomDef::new(RoomRole::OuterWing, tx, 6, 36, 10).with_chamfers(0, 2, 0, 0),
+                // 8: West-Upper Outer Wing (3t wide -> fits 3x3 defenses!)
+                RectRoomDef::new(RoomRole::OuterWing, 6, 10, 8, ty - 2),
+                // 9: West-Lower Outer Wing
+                RectRoomDef::new(RoomRole::OuterWing, 6, ty, 9, 36).with_chamfers(0, 0, 2, 0),
+                // 10: East-Upper Outer Wing
+                RectRoomDef::new(RoomRole::OuterWing, 33, 12, 36, ty - 2),
+                // 11: South-West Outer Wing
+                RectRoomDef::new(RoomRole::OuterWing, 11, 34, tx - 2, 36),
+                // 12: Far SE Outer Rim Shield (3t wide -> protects SE TH from edge Queen/ST bait!)
+                RectRoomDef::new(RoomRole::OuterWing, 35, ty + 3, 37, 37).with_chamfers(0, 0, 0, 1),
+                RectRoomDef::new(RoomRole::OuterWing, tx + 3, 35, 33, 37),
+            ];
+            if (m & 1) != 0 {
+                rooms[10] = rooms[10].clone().with_mouth(1, 2, 2);
+            }
+            if (m & 2) != 0 {
+                rooms[9] = rooms[9].clone().with_mouth(3, 2, 2);
+            }
+            rooms
+        }
+
+        // =====================================================================
+        // 10. ANTI-TOTEM WIDE SPREAD (v8 Wide `[5..=38] x [5..=38]` Anti-Totem Grid):
+        //    - Specifically engineered to starve 5.0-tile Totem Spells & 8.2s Eternal Tomes!
+        //    - Wide 34x34 compartment grid with 13 generous staggered pockets so every key
+        //      air defense sits >= 6.2 tiles apart (1 Totem Spell distracts <= 2-3 defenses!)
+        //    - Deep Central Unlureable CC Hub (`[18..=25] x [18..=25]`) for Lava Hound / Witch+HH!
+        //    - NW TH Island & SE Monolith Killbox separated by ~25 tiles across the full diagonal!
+        // =====================================================================
+        ArchStyle::AntiTotemSpread => {
+            let dx = dw;
+            let dy = dh;
+            let mut rooms = vec![
+                // 0: Dead-center Unlureable CC + Sweeper Hub (edge >= 18!)
+                RectRoomDef::new(RoomRole::CentralCc, 18 + dx, 18 + dy, 25 + dx, 25 + dy),
+                // 1: NW Wide Town Hall Compartment (`[9..=16] x [9..=16]`)
+                RectRoomDef::new(RoomRole::TownHall, 9 + dx, 9 + dy, 16 + dx, 16 + dy)
+                    .with_chamfers(2, 0, 0, 0),
+                // 2: SE Wide Monolith Killbox (`[27..=34] x [27..=34]`, 25t from TH!)
+                RectRoomDef::new(RoomRole::Killbox, 27 + dx, 27 + dy, 34 + dx, 34 + dy)
+                    .with_chamfers(0, 0, 0, 2),
+                // 3: NE Wide Heavy Air Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 27 + dx, 9 + dy, 35, 16 + dy)
+                    .with_chamfers(0, 2, 0, 0),
+                // 4: SW Wide Heavy Air Bastion
+                RectRoomDef::new(RoomRole::HeavyFlank, 8, 27 + dy, 16 + dx, 35)
+                    .with_chamfers(0, 0, 2, 0),
+                // 5: North-Center Wide Wing
+                RectRoomDef::new(RoomRole::HeavyFlank, 18 + dx, 6, 25 + dx, 16 + dy),
+                // 6: South-Center Wide Wing
+                RectRoomDef::new(RoomRole::HeavyFlank, 18 + dx, 27 + dy, 25 + dx, 37),
+                // 7: West-Center Wide Wing
+                RectRoomDef::new(RoomRole::OuterWing, 6, 18 + dy, 16 + dx, 25 + dy),
+                // 8: East-Center Wide Wing
+                RectRoomDef::new(RoomRole::OuterWing, 27 + dx, 18 + dy, 37, 25 + dy),
+                // 9..=12: 4 Outer Diagonal Shield Wings (`[6..=37]`) -> ~300-316 natural walls!
+                RectRoomDef::new(RoomRole::OuterWing, 6, 6, 16 + dx, 7 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, 27 + dx, 6, 37, 7 + dy),
+                RectRoomDef::new(RoomRole::OuterWing, 6, 36 + dy, 16 + dx, 37),
+                RectRoomDef::new(RoomRole::OuterWing, 27 + dx, 36 + dy, 37, 37),
+            ];
+            if (d & 1) != 0 {
+                rooms[5].y1 = 11 + dy;
+                rooms.push(RectRoomDef::new(
+                    RoomRole::OuterWing,
+                    18 + dx,
+                    13 + dy,
+                    25 + dx,
+                    16 + dy,
+                ));
+            }
+            if (d & 2) != 0 {
+                rooms[6].y0 = 32 + dy;
+                rooms.push(RectRoomDef::new(
+                    RoomRole::OuterWing,
+                    18 + dx,
+                    27 + dy,
+                    25 + dx,
+                    30 + dy,
+                ));
+            }
+            if (m & 1) != 0 {
+                rooms[7] = rooms[7].clone().with_mouth(3, 2, 3);
+            }
+            if (m & 2) != 0 {
+                rooms[8] = rooms[8].clone().with_mouth(1, 2, 3);
+            }
             rooms
         }
     }
 }
 
-/// Rasterize the clean planar room graph into a 44x44 wall grid with:
-/// - Exact 4-connected walls around every interior tile (including 4-connected 45-degree staircases!)
-/// - Exact shared walls between adjacent rooms (zero double walls!)
-/// - Clean intentional open C-mouths
-/// - D4 orientation + global shift applied losslessly
 pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
     let raw_rooms = canonical_rooms(genome);
     let sx = genome.shift_x.clamp(-2, 2);
     let sy = genome.shift_y.clamp(-2, 2);
 
-    // 1. Paint room IDs on canonical 44x44 grid (strict interior of each room).
     let mut canon_room: [[Option<usize>; VILLAGE as usize]; VILLAGE as usize] =
         [[None; VILLAGE as usize]; VILLAGE as usize];
     for (rid, r) in raw_rooms.iter().enumerate() {
-        for y in r.y0.max(2)..=r.y1.min(VILLAGE - 3) {
-            for x in r.x0.max(2)..=r.x1.min(VILLAGE - 3) {
+        for y in r.y0.max(4)..=r.y1.min(VILLAGE - 5) {
+            for x in r.x0.max(4)..=r.x1.min(VILLAGE - 5) {
                 if r.contains_interior(x, y) && canon_room[y as usize][x as usize].is_none() {
                     canon_room[y as usize][x as usize] = Some(rid);
                 }
@@ -582,14 +1064,9 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
         }
     }
 
-    // 2. Place a wall on every tile that is NOT inside any room, yet is 8-adjacent
-    //    (orthogonal OR diagonal!) to at least one room interior tile.
-    //    Why 8-adjacent? Because around a chamfered corner or rectangular corner, 8-adjacency
-    //    automatically draws BOTH the orthogonal walls AND the 4-connected 45-degree staircase
-    //    corner walls — sealing every compartment with ZERO diagonal leaks and ZERO double walls!
     let mut canon_wall = [[false; VILLAGE as usize]; VILLAGE as usize];
-    for y in 1..(VILLAGE - 1) {
-        for x in 1..(VILLAGE - 1) {
+    for y in 3..(VILLAGE - 3) {
+        for x in 3..(VILLAGE - 3) {
             if canon_room[y as usize][x as usize].is_some() {
                 continue;
             }
@@ -619,7 +1096,6 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
         }
     }
 
-    // 3. Carve intentional open C-mouths on rooms that specify one.
     let mut mouth_map: Vec<Vec<(i32, i32)>> = vec![Vec::new(); raw_rooms.len()];
     for (rid, r) in raw_rooms.iter().enumerate() {
         let Some((side, offset, width)) = r.open_mouth else {
@@ -628,27 +1104,24 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
         let w = width.clamp(2, 4);
         match side {
             0 => {
-                // North wall at y = r.y0 - 1
                 let wy = r.y0 - 1;
                 let x_start = (r.x0 + offset).clamp(r.x0 + 1, (r.x1 - w).max(r.x0 + 1));
                 for x in x_start..(x_start + w).min(r.x1) {
-                    if (1..VILLAGE - 1).contains(&wy) && canon_wall[wy as usize][x as usize] {
-                        // Only carve exterior-facing walls (not dividing two closed rooms unless deadzone)
-                        if r.role == RoomRole::Deadzone
-                            || canon_room[(wy - 1) as usize][x as usize].is_none()
-                        {
-                            canon_wall[wy as usize][x as usize] = false;
-                            mouth_map[rid].push((x, wy));
-                        }
+                    if (3..VILLAGE - 3).contains(&wy)
+                        && canon_wall[wy as usize][x as usize]
+                        && (r.role == RoomRole::Deadzone
+                            || canon_room[(wy - 1) as usize][x as usize].is_none())
+                    {
+                        canon_wall[wy as usize][x as usize] = false;
+                        mouth_map[rid].push((x, wy));
                     }
                 }
             }
             2 => {
-                // South wall at y = r.y1 + 1
                 let wy = r.y1 + 1;
                 let x_start = (r.x0 + offset).clamp(r.x0 + 1, (r.x1 - w).max(r.x0 + 1));
                 for x in x_start..(x_start + w).min(r.x1) {
-                    if (1..VILLAGE - 1).contains(&wy)
+                    if (3..VILLAGE - 3).contains(&wy)
                         && canon_wall[wy as usize][x as usize]
                         && (r.role == RoomRole::Deadzone
                             || canon_room[(wy + 1) as usize][x as usize].is_none())
@@ -659,11 +1132,10 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
                 }
             }
             3 => {
-                // West wall at x = r.x0 - 1
                 let wx = r.x0 - 1;
                 let y_start = (r.y0 + offset).clamp(r.y0 + 1, (r.y1 - w).max(r.y0 + 1));
                 for y in y_start..(y_start + w).min(r.y1) {
-                    if (1..VILLAGE - 1).contains(&wx)
+                    if (3..VILLAGE - 3).contains(&wx)
                         && canon_wall[y as usize][wx as usize]
                         && (r.role == RoomRole::Deadzone
                             || canon_room[y as usize][(wx - 1) as usize].is_none())
@@ -674,11 +1146,10 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
                 }
             }
             _ => {
-                // East wall at x = r.x1 + 1
                 let wx = r.x1 + 1;
                 let y_start = (r.y0 + offset).clamp(r.y0 + 1, (r.y1 - w).max(r.y0 + 1));
                 for y in y_start..(y_start + w).min(r.y1) {
-                    if (1..VILLAGE - 1).contains(&wx)
+                    if (3..VILLAGE - 3).contains(&wx)
                         && canon_wall[y as usize][wx as usize]
                         && (r.role == RoomRole::Deadzone
                             || canon_room[y as usize][(wx + 1) as usize].is_none())
@@ -691,20 +1162,15 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
         }
     }
 
-    // 4. Prune any accidental 2x2 wall corners created at diagonal chamfer junctions!
-    //    On a 45-degree staircase, outer corner pixels can briefly touch orthogonally in a 2x2
-    //    if not pruned; removing the outer-most corner tile keeps the 4-connected staircase sealed
-    //    while guaranteeing ZERO 2x2 blobs!
     prune_2x2_corners(&mut canon_wall, &canon_room);
+    prune_1tile_alleys(&mut canon_wall);
 
-    // 5. Transform into final D4 orientation + shift into WallSkeleton.
     let mut skel = WallSkeleton {
         grid: [[false; VILLAGE as usize]; VILLAGE as usize],
         interior: [[false; VILLAGE as usize]; VILLAGE as usize],
         room_id: [[None; VILLAGE as usize]; VILLAGE as usize],
         rooms: Vec::with_capacity(raw_rooms.len()),
         wall_count: 0,
-        outer_spacer_candidates: Vec::new(),
     };
 
     let mut room_tiles: Vec<Vec<(i32, i32)>> = vec![Vec::new(); raw_rooms.len()];
@@ -776,19 +1242,10 @@ pub fn build_skeleton(genome: &BaseGenome) -> WallSkeleton {
         });
     }
 
-    // 6. If structural wall count exceeds 325 (rare), cleanly open 1-2 extra mouth tiles
-    //    or trim chamfer corners until <= 325 without breaking structural cleanliness.
     trim_excess_walls(&mut skel);
-
-    // 7. Compute authentic pro outer anti-WB spacer candidates (tiles strictly 2 tiles
-    //    outside exterior wall faces/corners, >= 2 tiles from all walls).
-    skel.outer_spacer_candidates = compute_outer_spacer_candidates(&skel);
-
     skel
 }
 
-/// Remove outer-corner tiles of any 2x2 wall block while ensuring every interior room tile
-/// remains orthogonally separated from non-room exterior tiles (preserving 4-connected sealing).
 fn prune_2x2_corners(
     walls: &mut [[bool; VILLAGE as usize]; VILLAGE as usize],
     rooms: &[[Option<usize>; VILLAGE as usize]; VILLAGE as usize],
@@ -802,7 +1259,6 @@ fn prune_2x2_corners(
                     && walls[(y + 1) as usize][x as usize]
                     && walls[(y + 1) as usize][(x + 1) as usize]
                 {
-                    // Pick the corner with fewest orthogonal room neighbors to remove.
                     let corners = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
                     let mut best = None;
                     let mut best_score = usize::MAX;
@@ -836,11 +1292,76 @@ fn prune_2x2_corners(
     }
 }
 
-/// If the raw skeleton happens to exceed 325 walls, trim degree-1 endpoints or outer
-/// non-critical mouth lips cleanly until wall_count <= 325.
+fn prune_1tile_alleys(walls: &mut [[bool; VILLAGE as usize]; VILLAGE as usize]) {
+    for _pass in 0..4 {
+        let mut changed = false;
+        for y in 1..(VILLAGE - 1) {
+            for x in 1..(VILLAGE - 1) {
+                if walls[y as usize][x as usize] {
+                    continue;
+                }
+                let h_alley = walls[(y - 1) as usize][x as usize]
+                    && walls[(y + 1) as usize][x as usize]
+                    && ((walls[(y - 1) as usize][(x - 1) as usize]
+                        && walls[(y + 1) as usize][(x - 1) as usize])
+                        || (walls[(y - 1) as usize][(x + 1) as usize]
+                            && walls[(y + 1) as usize][(x + 1) as usize]));
+                let v_alley = walls[y as usize][(x - 1) as usize]
+                    && walls[y as usize][(x + 1) as usize]
+                    && ((walls[(y - 1) as usize][(x - 1) as usize]
+                        && walls[(y - 1) as usize][(x + 1) as usize])
+                        || (walls[(y + 1) as usize][(x - 1) as usize]
+                            && walls[(y + 1) as usize][(x + 1) as usize]));
+                if h_alley {
+                    // Remove the wall tile with fewer neighbors (keeps main compartment intact)
+                    let cands = [(x, y - 1), (x, y + 1)];
+                    let &(rx, ry) = cands
+                        .iter()
+                        .min_by_key(|&&(cx, cy)| {
+                            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .iter()
+                                .filter(|&&(dx, dy)| {
+                                    let nx = cx + dx;
+                                    let ny = cy + dy;
+                                    (0..VILLAGE).contains(&nx)
+                                        && (0..VILLAGE).contains(&ny)
+                                        && walls[ny as usize][nx as usize]
+                                })
+                                .count()
+                        })
+                        .unwrap();
+                    walls[ry as usize][rx as usize] = false;
+                    changed = true;
+                } else if v_alley {
+                    let cands = [(x - 1, y), (x + 1, y)];
+                    let &(rx, ry) = cands
+                        .iter()
+                        .min_by_key(|&&(cx, cy)| {
+                            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .iter()
+                                .filter(|&&(dx, dy)| {
+                                    let nx = cx + dx;
+                                    let ny = cy + dy;
+                                    (0..VILLAGE).contains(&nx)
+                                        && (0..VILLAGE).contains(&ny)
+                                        && walls[ny as usize][nx as usize]
+                                })
+                                .count()
+                        })
+                        .unwrap();
+                    walls[ry as usize][rx as usize] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn trim_excess_walls(skel: &mut WallSkeleton) {
     while skel.wall_count > WALL_BUDGET_TH17 {
-        // Prefer trimming degree-1 tips first (cleanly widens an open mouth by 1 tile).
         let mut candidate = None;
         for y in 0..VILLAGE {
             for x in 0..VILLAGE {
@@ -857,7 +1378,6 @@ fn trim_excess_walls(skel: &mut WallSkeleton) {
             skel.set_wall(x, y, false);
             continue;
         }
-        // Otherwise open a 1-tile mouth on an outer straight wall segment (degree 2, collinear).
         let mut outer_straight = None;
         for y in 1..(VILLAGE - 1) {
             for x in 1..(VILLAGE - 1) {
@@ -875,7 +1395,6 @@ fn trim_excess_walls(skel: &mut WallSkeleton) {
                 if !(h || v) {
                     continue;
                 }
-                // Touches exterior on one side
                 let touches_ext = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
                     !skel.is_wall(x + dx, y + dy)
                         && !skel.interior[(y + dy) as usize][(x + dx) as usize]
@@ -897,54 +1416,6 @@ fn trim_excess_walls(skel: &mut WallSkeleton) {
     }
 }
 
-/// Compute authentic pro exterior anti-Wall-Breaker / anti-deploy corner spacer tiles:
-/// strictly outside the walled base, at Chebyshev distance 2..=3 from exterior walls,
-/// and never creating blobs or alleys.
-fn compute_outer_spacer_candidates(skel: &WallSkeleton) -> Vec<(i32, i32)> {
-    // BFS exterior distance from walls
-    let mut dist = [[99_i32; VILLAGE as usize]; VILLAGE as usize];
-    let mut q = VecDeque::new();
-    for y in 0..VILLAGE {
-        for x in 0..VILLAGE {
-            if skel.is_wall(x, y) {
-                dist[y as usize][x as usize] = 0;
-                q.push_back((x, y));
-            }
-        }
-    }
-    while let Some((x, y)) = q.pop_front() {
-        let d = dist[y as usize][x as usize];
-        if d >= 5 {
-            continue;
-        }
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let nx = x + dx;
-            let ny = y + dy;
-            if (0..VILLAGE).contains(&nx)
-                && (0..VILLAGE).contains(&ny)
-                && dist[ny as usize][nx as usize] > d + 1
-            {
-                dist[ny as usize][nx as usize] = d + 1;
-                q.push_back((nx, ny));
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    for y in 1..(VILLAGE - 1) {
-        for x in 1..(VILLAGE - 1) {
-            if skel.interior[y as usize][x as usize] || skel.is_wall(x, y) {
-                continue;
-            }
-            let d = dist[y as usize][x as usize];
-            if (2..=4).contains(&d) {
-                out.push((x, y));
-            }
-        }
-    }
-    out
-}
-
 fn is_enclosed_by_3_rays(skel: &WallSkeleton, x: i32, y: i32) -> bool {
     let mut rays_hit = 0;
     for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -963,110 +1434,205 @@ fn is_enclosed_by_3_rays(skel: &WallSkeleton, x: i32, y: i32) -> bool {
     rays_hit >= 3
 }
 
-/// Finish exact 325-wall count AFTER buildings are placed, using ONLY clean pro techniques:
-/// 1. Authentic pro outer anti-WB / anti-deploy spacer walls balanced across all 4 quadrants,
-///    strictly `>= 3` tiles away from BOTH walls AND walled interiors (ZERO 2x2 blobs, ZERO
-///    1-tile alleys, ZERO interior floating wall stubs, ZERO row-0 solid wall bars!).
+/// Finish exact 325-wall count AFTER buildings are placed using ONLY authentic pro techniques:
+/// 1. Connected 2-5 tile **Anti-SWB Wall Spurs / L-Hooks** extending cleanly outward from
+///    existing exterior wall corners/midpoints (NEVER 2x2 blobs, NEVER 1-tile alleys, NEVER
+///    random single wall dots on `y=0..=2` or `x=0..=2`!).
+/// 2. Clean 2-5 tile **Exterior Flanking Fences** wrapping exposed outer perimeter defenses
+///    at distance 3..=5 from outer walls (strictly inside `[4..=39] x [4..=39]`).
+/// 3. Final exact-budget anti-WB corner spacers strictly inside `[4..=39] x [4..=39]`.
 pub fn finish_exact_walls(
     skel: &mut WallSkeleton,
     occupied: &[[bool; VILLAGE as usize]; VILLAGE as usize],
     rng: &mut Rng64,
 ) {
-    let mut placed_spacers: Vec<(i32, i32)> = Vec::new();
-    let mut candidates: Vec<(i32, i32)> = Vec::new();
-
-    for y in 0..VILLAGE {
-        for x in 0..VILLAGE {
-            if occupied[y as usize][x as usize]
-                || skel.is_wall(x, y)
-                || skel.interior[y as usize][x as usize]
-            {
+    // A declared entrance must never become a convenient wall-budget filler.
+    let mut reserved = *occupied;
+    for &(x, y) in skel.rooms.iter().flat_map(|r| &r.mouth_tiles) {
+        reserved[y as usize][x as usize] = true;
+    }
+    let occupied = &reserved;
+    // Pass 1: Grow clean connected anti-SWB wall spurs/hooks (length 2..=5) outward from
+    // exterior wall tiles into unoccupied exterior space (strictly inside [4..=39])!
+    // Because spurs are 4-connected to existing walls (orth_neighbors >= 1), they look like
+    // real pro anti-Wall-Breaker hooks (`r18c`/`rb02`) instead of ugly scattered dots!
+    let mut anchors: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for y in 5..(VILLAGE - 5) {
+        for x in 5..(VILLAGE - 5) {
+            if !skel.is_wall(x, y) {
                 continue;
             }
-            // Must be strictly >= 3 tiles (Chebyshev) away from existing walls AND interior rooms
-            // so ZERO 1-tile alleys, ZERO 2x2 blobs, and ZERO interior stubs!
-            let mut safe = true;
-            for dy in -2..=2 {
-                for dx in -2..=2 {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if (0..VILLAGE).contains(&nx)
-                        && (0..VILLAGE).contains(&ny)
-                        && (skel.is_wall(nx, ny) || skel.interior[ny as usize][nx as usize])
-                    {
-                        safe = false;
-                        break;
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx;
+                let ny = y + dy;
+                if (4..VILLAGE - 4).contains(&nx)
+                    && (4..VILLAGE - 4).contains(&ny)
+                    && !occupied[ny as usize][nx as usize]
+                    && !skel.is_wall(nx, ny)
+                    && !skel.interior[ny as usize][nx as usize]
+                {
+                    // Must not run parallel adjacent to another wall (prevents 2x2 & 1-tile alleys!)
+                    let px = -dy;
+                    let py = dx;
+                    if !skel.is_wall(nx + px, ny + py) && !skel.is_wall(nx - px, ny - py) {
+                        anchors.push((nx, ny, dx, dy));
                     }
                 }
-                if !safe {
-                    break;
-                }
-            }
-            if safe && !is_enclosed_by_3_rays(skel, x, y) {
-                candidates.push((x, y));
             }
         }
     }
-    rng.shuffle(&mut candidates);
+    rng.shuffle(&mut anchors);
 
-    // Prefer perimeter-pushing outer corner/flank spacers (like real-l1x and rb02) balanced
-    // across quadrants, spaced >= 3 tiles from each other!
-    for min_gap in [3_i32, 2] {
+    let mut spur_roots: Vec<(i32, i32)> = Vec::new();
+    for &(sx, sy, dx, dy) in &anchors {
         if skel.wall_count >= WALL_BUDGET_TH17 {
             break;
         }
-        for &(x, y) in &candidates {
+        // Space spurs at least 6 tiles apart and keep them short (2 tiles max -> crisp anti-SWB corner hooks!)
+        if spur_roots
+            .iter()
+            .any(|&(rx, ry)| (rx - sx).abs() + (ry - sy).abs() < 6)
+        {
+            continue;
+        }
+        let max_len = rng
+            .range_i32(2, 2)
+            .min((WALL_BUDGET_TH17 - skel.wall_count) as i32);
+        let mut placed_any = false;
+        let mut cx = sx;
+        let mut cy = sy;
+        for step in 0..max_len {
             if skel.wall_count >= WALL_BUDGET_TH17 {
                 break;
             }
-            if skel.is_wall(x, y) || is_enclosed_by_3_rays(skel, x, y) {
-                continue;
+            if !(4..VILLAGE - 4).contains(&cx)
+                || !(4..VILLAGE - 4).contains(&cy)
+                || occupied[cy as usize][cx as usize]
+                || skel.is_wall(cx, cy)
+                || skel.interior[cy as usize][cx as usize]
+                || skel.would_make_2x2(cx, cy)
+                || skel.would_make_1tile_alley(cx, cy)
+            {
+                break;
             }
-            let far_enough = placed_spacers
-                .iter()
-                .all(|&(px, py)| (px - x).abs().max(py - y).abs() >= min_gap);
-            if far_enough && !skel.would_make_2x2(x, y) && !skel.would_make_1tile_alley(x, y) {
-                // Verify placing (x, y) does not turn an already-placed spacer into a 3-ray stub!
-                skel.set_wall(x, y, true);
-                let broke_prev = placed_spacers.iter().any(|&(px, py)| {
-                    skel.orth_neighbors(px, py) == 0 && is_enclosed_by_3_rays(skel, px, py)
-                });
-                if broke_prev {
-                    skel.set_wall(x, y, false);
-                } else {
-                    placed_spacers.push((x, y));
-                }
+            // Don't touch an unrelated wall ahead or sideways (prevents ugly accidental alleys)
+            if step > 0 && skel.orth_neighbors(cx, cy) > 1 {
+                break;
             }
+            skel.set_wall(cx, cy, true);
+            placed_any = true;
+            // After 2 tiles, optionally turn 90 degrees into a clean L-hook (anti-SWB pocket!)
+            if step == 1 && rng.chance(0.55) {
+                let turn = if rng.chance(0.5) { 1 } else { -1 };
+                let ndx = -dy * turn;
+                let ndy = dx * turn;
+                cx += ndx;
+                cy += ndy;
+            } else {
+                cx += dx;
+                cy += dy;
+            }
+        }
+        if placed_any {
+            spur_roots.push((sx, sy));
         }
     }
 
-    // Ultra-rare fallback (only if a tightly packed base still needs a couple walls):
+    // Pass 2: Clean connected 3-6 tile exterior baffle segments shielding outer flanks
+    // strictly inside [4..=39] x [4..=39] (zero single border dots, zero alleys, zero blobs!)
     if skel.wall_count < WALL_BUDGET_TH17 {
-        let mut fallback: Vec<(i32, i32)> = Vec::new();
-        for y in 0..VILLAGE {
-            for x in 0..VILLAGE {
+        let mut seg_starts: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for y in 4..(VILLAGE - 4) {
+            for x in 4..(VILLAGE - 4) {
                 if occupied[y as usize][x as usize]
                     || skel.is_wall(x, y)
                     || skel.interior[y as usize][x as usize]
                 {
                     continue;
                 }
-                let near_int = (-2..=2).any(|dy| {
-                    (-2..=2).any(|dx| {
-                        let nx = x + dx;
-                        let ny = y + dy;
-                        (0..VILLAGE).contains(&nx)
-                            && (0..VILLAGE).contains(&ny)
-                            && skel.interior[ny as usize][nx as usize]
-                    })
-                });
-                if !near_int {
-                    fallback.push((x, y));
+                let near_wall_2 =
+                    (-2..=2).any(|dy| (-2..=2).any(|dx| skel.is_wall(x + dx, y + dy)));
+                let near_wall_5 =
+                    (-5..=5).any(|dy| (-5..=5).any(|dx| skel.is_wall(x + dx, y + dy)));
+                if !near_wall_2 && near_wall_5 {
+                    seg_starts.push((x, y, 1, 0));
+                    seg_starts.push((x, y, 0, 1));
                 }
             }
         }
-        rng.shuffle(&mut fallback);
-        for &(x, y) in &fallback {
+        rng.shuffle(&mut seg_starts);
+        for &(sx, sy, dx, dy) in &seg_starts {
+            if skel.wall_count >= WALL_BUDGET_TH17 {
+                break;
+            }
+            let rem = (WALL_BUDGET_TH17 - skel.wall_count) as i32;
+            let len = rng.range_i32(3, 5).min(rem);
+            if len < 2 {
+                break;
+            }
+            let mut ok = true;
+            let mut coords = Vec::with_capacity(len as usize);
+            for k in 0..len {
+                let cx = sx + dx * k;
+                let cy = sy + dy * k;
+                if !(4..VILLAGE - 4).contains(&cx)
+                    || !(4..VILLAGE - 4).contains(&cy)
+                    || occupied[cy as usize][cx as usize]
+                    || skel.is_wall(cx, cy)
+                    || skel.interior[cy as usize][cx as usize]
+                    || (-2..=2).any(|oy| {
+                        (-2..=2).any(|ox| {
+                            let nx = cx + ox;
+                            let ny = cy + oy;
+                            (0..VILLAGE).contains(&nx)
+                                && (0..VILLAGE).contains(&ny)
+                                && (skel.is_wall(nx, ny) || skel.interior[ny as usize][nx as usize])
+                        })
+                    })
+                    || is_enclosed_by_3_rays(skel, cx, cy)
+                {
+                    ok = false;
+                    break;
+                }
+                coords.push((cx, cy));
+            }
+            if ok {
+                for &(cx, cy) in &coords {
+                    skel.set_wall(cx, cy, true);
+                }
+            }
+        }
+    }
+
+    // Pass 3: Tight residual exact-325 finish (strictly inside [3..=40] x [3..=40], NEVER on border 0..=2!)
+    if skel.wall_count < WALL_BUDGET_TH17 {
+        let mut cands: Vec<(i32, i32)> = Vec::new();
+        for y in 3..(VILLAGE - 3) {
+            for x in 3..(VILLAGE - 3) {
+                if occupied[y as usize][x as usize]
+                    || skel.is_wall(x, y)
+                    || skel.interior[y as usize][x as usize]
+                {
+                    continue;
+                }
+                if !is_enclosed_by_3_rays(skel, x, y) {
+                    cands.push((x, y));
+                }
+            }
+        }
+        rng.shuffle(&mut cands);
+        // Prefer extending existing exterior spurs/baffles (orth_neighbors == 1) before isolated tiles!
+        cands.sort_by_key(|&(x, y)| {
+            let n = skel.orth_neighbors(x, y);
+            if n == 1 {
+                0
+            } else if n == 0 {
+                1
+            } else {
+                2
+            }
+        });
+        for &(x, y) in &cands {
             if skel.wall_count >= WALL_BUDGET_TH17 {
                 break;
             }
@@ -1075,13 +1641,24 @@ pub fn finish_exact_walls(
                 && !is_enclosed_by_3_rays(skel, x, y)
             {
                 skel.set_wall(x, y, true);
-                let broke_prev = placed_spacers.iter().any(|&(px, py)| {
-                    skel.orth_neighbors(px, py) == 0 && is_enclosed_by_3_rays(skel, px, py)
-                });
-                if broke_prev {
+                // Ensure placing (x, y) did not create ANY degree-0 3-ray stub anywhere on the map!
+                let mut broke = false;
+                for sy in 1..(VILLAGE - 1) {
+                    for sx in 1..(VILLAGE - 1) {
+                        if skel.is_wall(sx, sy)
+                            && skel.orth_neighbors(sx, sy) == 0
+                            && is_enclosed_by_3_rays(skel, sx, sy)
+                        {
+                            broke = true;
+                            break;
+                        }
+                    }
+                    if broke {
+                        break;
+                    }
+                }
+                if broke {
                     skel.set_wall(x, y, false);
-                } else {
-                    placed_spacers.push((x, y));
                 }
             }
         }

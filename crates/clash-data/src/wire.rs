@@ -1,7 +1,6 @@
 use std::fmt::Write as FmtWrite;
 // Shared wire helpers and SHA-256; no dependency on Python or network services.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::json::{self, Json};
@@ -82,12 +81,6 @@ pub fn remove(value: &mut Json, key: &str) {
     if let Json::Obj(fields) = value {
         fields.retain(|(name, _)| name != key);
     }
-}
-
-pub fn count_map(values: &BTreeMap<String, usize>) -> Json {
-    obj(values
-        .iter()
-        .map(|(key, value)| (key.clone(), num(*value as f64))))
 }
 
 pub fn resolve(root: &Path, path: &str) -> PathBuf {

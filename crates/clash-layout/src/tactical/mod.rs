@@ -4,6 +4,7 @@
 //! defensive Clan Castle troops are stripped before any analysis runs, so
 //! attacker planners and base evaluators operate strictly on what a human scout
 //! sees on screen.
+pub mod air_opening;
 pub mod flow;
 pub mod overlay;
 pub mod threats;
@@ -167,6 +168,8 @@ pub struct TacticalMap {
     pub sweeper_cones: Vec<SweeperCone>,
     pub fireball_candidates: Vec<FireballCandidate>,
     pub giant_arrow_rays: Vec<GiantArrowRay>,
+    pub backpack_lanes: Vec<air_opening::BackpackLane>,
+    pub opening_damage: (f64, f64),
     pub cc_lure: Option<CcLureAnalysis>,
     pub chain_clusters: Vec<ChainCluster>,
     pub lightning_rod_indices: Vec<usize>,
@@ -352,7 +355,27 @@ impl TacticalMap {
             outer_spear_coverage: threat_out.outer_spear_coverage,
         };
 
+        // Max equipment for the layout tier is a planning proxy. Resolution uses
+        // the actual hero loadout and level from the battle.
+        let backpack = catalog
+            .stats
+            .max_level("Rocket Backpack", scene.town_hall.min(18))
+            .and_then(|level| {
+                catalog
+                    .resolved
+                    .at("equipment_abilities")
+                    .get(&format!("Rocket Backpack|{level}"))
+            })
+            .and_then(|row| row.get("ActAsPenetratingDamage"))
+            .map_or(0., |v| v.f64());
+        let backpack_lanes = if backpack > 0. {
+            air_opening::lanes(&scene.buildings, &topology.perimeter_deploy_tiles)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
+            backpack_lanes,
+            opening_damage: (scene.arrow_damage, backpack),
             town_hall: scene.town_hall,
             buildings: scene.buildings,
             walls: scene.walls,
@@ -641,7 +664,10 @@ fn weapon_profile(
         ),
         "mono" => (11.0, 0.0, 380.0, true, true, true),
         "sweeper" => (15.0, 1.0, 40.0, true, false, true),
-        "st" => (9.0, 0.0, 160.0, true, true, true),
+        "st" => match mode {
+            Some(Mode::Poison) => (9.0, 0.0, 60.0, true, true, true),
+            _ => (9.0, 0.0, 0.0, false, false, true),
+        },
         "mgt" => {
             if mode == Some(Mode::Short) {
                 (8.0, 0.0, 460.0, true, true, true)
@@ -878,7 +904,7 @@ fn extract_visible_scene(layout: &Layout, catalog: &Catalog) -> Result<VisibleSc
             None,
         )
         .filter(|&v| v > 0.0)
-        .unwrap_or(1950.0);
+        .unwrap_or(1500.0);
 
     Ok(VisibleScene {
         town_hall: th,
@@ -891,6 +917,6 @@ fn extract_visible_scene(layout: &Layout, catalog: &Catalog) -> Result<VisibleSc
         eq_pct_first,
         eq_pct_second,
         arrow_damage,
-        arrow_radius: 1.0,
+        arrow_radius: air_opening::ARROW_RADIUS,
     })
 }

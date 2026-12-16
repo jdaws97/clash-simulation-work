@@ -356,27 +356,35 @@ pub fn place_th17_teslas_and_traps(
     //      opposite-TH flank to wreck Queen/Warden funneling & RC Charges!)
     //    - 2 Funnel-Breaker / Corner-Troll Teslas on outer flanks to ruin clean funnels!
     // -------------------------------------------------------------------------
-    let farm_anchor = match genome.trap_strategy {
-        TrapStrategy::BaitedThAmbush => th_pos,
-        TrapStrategy::AntiGroundSmash => {
-            // Near open mouth if one exists, else mid-flank between TH and Monolith
-            skel.rooms
-                .iter()
-                .find(|r| !r.mouth_tiles.is_empty())
-                .and_then(|r| r.mouth_tiles.first())
-                .map(|&(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
-                .unwrap_or(((th_pos.0 + mono_pos.0) * 0.5, (th_pos.1 + mono_pos.1) * 0.5))
-        }
-        TrapStrategy::AntiAirBlimp => {
-            // Opposite TH along the likely Blimp/Dragon approach
-            (44.0 - th_pos.0, 44.0 - th_pos.1)
-        }
-        TrapStrategy::BalancedWar => {
-            // Flank opposite TH or near Monolith approach
-            (
-                22.0 + (22.0 - th_pos.0) * 0.65,
-                22.0 + (22.0 - th_pos.1) * 0.65,
-            )
+    let farm_anchor = if genome.style == crate::genome::ArchStyle::HollowRingDonut {
+        // Anchor the 3-Tesla ambush inside the 2-tile hollow trap ring moat flanking CC!
+        (
+            22.0 + (th_pos.0 - 22.0) * 0.35,
+            22.0 + (th_pos.1 - 22.0) * 0.35,
+        )
+    } else {
+        match genome.trap_strategy {
+            TrapStrategy::BaitedThAmbush => th_pos,
+            TrapStrategy::AntiGroundSmash => {
+                // Near open mouth if one exists, else mid-flank between TH and Monolith
+                skel.rooms
+                    .iter()
+                    .find(|r| !r.mouth_tiles.is_empty())
+                    .and_then(|r| r.mouth_tiles.first())
+                    .map(|&(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
+                    .unwrap_or(((th_pos.0 + mono_pos.0) * 0.5, (th_pos.1 + mono_pos.1) * 0.5))
+            }
+            TrapStrategy::AntiAirBlimp => {
+                // Opposite TH along the likely Blimp/Dragon approach
+                (44.0 - th_pos.0, 44.0 - th_pos.1)
+            }
+            TrapStrategy::BalancedWar => {
+                // Flank opposite TH or near Monolith approach
+                (
+                    22.0 + (22.0 - th_pos.0) * 0.65,
+                    22.0 + (22.0 - th_pos.1) * 0.65,
+                )
+            }
         }
     };
 
@@ -783,12 +791,54 @@ pub fn place_th17_teslas_and_traps(
 
     // -------------------------------------------------------------------------
     // 6. RED AIR BOMBS x7 (1x1):
-    //    PRO RULE: Place >= 4.5 tiles AWAY from Air Defenses (so Lava Hounds NEVER
-    //    soak them!) along Dragon/Balloon/Healer convergence lanes, split across
-    //    >= 3 zones (HARD CAP: max 2-3 within r <= 4.5t so 1 Eternal Tome can't wipe all!).
+    //    PRO ANTI-TH18/19 DRAGON ENGINE:
+    //    - Strictly >= 4.2 tiles AWAY from Air Defenses (so Lava Hounds NEVER soak them!)
+    //    - Form 2 lethal 2-3 RAB Splash Pockets (spaced 1.4..=2.8t inside a pocket, >= 7t
+    //      between pockets) along core Dragon/Balloon/Sweeper convergence lanes so bunched
+    //      TH18/19 Dragons & Dragon Riders get shredded post-Eternal-Tome!
     // -------------------------------------------------------------------------
+    // Compute Sweeper pushback target zones (3..=6 tiles directly in front of each Air Sweeper's
+    // facing vector!) — placing our 3-RAB Air Bomb Pocket here deletes bunched TH18/19 Dragons &
+    // Dragon Riders right as the Sweeper knocks them back post-Eternal-Tome!
+    let sweeper_zones: Vec<(f64, f64)> = pack
+        .buildings
+        .iter()
+        .filter(|b| b.key == "sweeper")
+        .map(|b| {
+            let (ux, uy) = match b.mode {
+                Some(Mode::N) => (0.0, -1.0),
+                Some(Mode::NE) => (0.707, -0.707),
+                Some(Mode::E) => (1.0, 0.0),
+                Some(Mode::SE) => (0.707, 0.707),
+                Some(Mode::S) => (0.0, 1.0),
+                Some(Mode::SW) => (-0.707, 0.707),
+                Some(Mode::W) => (-1.0, 0.0),
+                Some(Mode::NW) => (-0.707, -0.707),
+                _ => (0.0, -1.0),
+            };
+            (b.cx() + ux * 4.5, b.cy() + uy * 4.5)
+        })
+        .collect();
+
     let mut ab_pts: Vec<(f64, f64)> = Vec::with_capacity(7);
-    for _ in 0..7 {
+    let mut ab_pocket_anchors: Vec<(f64, f64)> = Vec::new();
+    for i in 0..7 {
+        // Pockets: #0,#1,#2 = Pocket A (3 RABs in Air Sweeper #0 pushback + Firespitter crossfire!);
+        //          #3,#4    = Pocket B (2 RABs in Air Sweeper #1 pushback / Monolith core!);
+        //          #5,#6    = 2 flanking RABs covering remaining air lanes!
+        let pocket_parent: Option<(f64, f64)> = match i {
+            1 | 2 => ab_pocket_anchors.first().copied(),
+            4 => ab_pocket_anchors.get(1).copied(),
+            _ => None,
+        };
+        let sw_target: Option<(f64, f64)> = match i {
+            0 => sweeper_zones.first().copied(),
+            3 => sweeper_zones
+                .get(1)
+                .copied()
+                .or_else(|| sweeper_zones.first().copied()),
+            _ => None,
+        };
         let placed = place_best_trap(
             &mut trap_occ,
             &mut traps,
@@ -801,56 +851,81 @@ pub fn place_th17_teslas_and_traps(
                 let cx = x as f64 + 0.5;
                 let cy = y as f64 + 0.5;
                 let is_int = skel.interior[y as usize][x as usize];
+                let edge = x.min(y).min(VILLAGE - 1 - x).min(VILLAGE - 1 - y);
+                let rim_pen = if edge < 5 { -120.0 } else { 0.0 };
                 let min_ad = min_dist_pts(&ad_positions, cx, cy);
-                let ad_safe = if min_ad >= 5.0 {
+                let ad_safe = if min_ad >= 4.5 {
                     18.0
                 } else if min_ad >= 4.0 {
-                    8.0
+                    6.0
                 } else {
-                    -30.0
+                    -40.0
                 };
-                let near_ab = count_within(&ab_pts, cx, cy, 4.6);
+                let near_ab = count_within(&ab_pts, cx, cy, 4.2);
                 let d_min_ab = min_dist_pts(&ab_pts, cx, cy);
-                // Hard cap: max 2 existing ABs within r<=4.6 (max cluster 3, ideally 2!)
-                let clump_pen = if near_ab >= 2 {
-                    -130.0
-                } else if d_min_ab < 2.2 {
+                // Hard cap: max 3 RABs in any r<=4.2 pocket!
+                let clump_pen = if near_ab >= 3 {
+                    -160.0
+                } else if d_min_ab < 1.3 {
                     -25.0
                 } else {
                     0.0
                 };
-                // Guard core air convergence (TH / Mono / Scatter / Firespitter lanes)
-                let core_air = if min_dist_pts(&core_positions, cx, cy) <= 6.5 {
-                    10.0
+                let pocket_s = if let Some((ax, ay)) = pocket_parent {
+                    let da = (cx - ax).hypot(cy - ay);
+                    if (1.4..=3.2).contains(&da) {
+                        26.0 - (da - 2.2).abs() * 5.0
+                    } else {
+                        -4.0 * da
+                    }
                 } else {
-                    0.0
+                    let core_air = if min_dist_pts(&core_positions, cx, cy) <= 6.0 {
+                        14.0
+                    } else {
+                        -2.0
+                    };
+                    let sw_pull = sw_target.map_or(0.0, |(sx, sy)| {
+                        let ds = (cx - sx).hypot(cy - sy);
+                        if ds <= 4.5 {
+                            16.0 - ds * 2.0
+                        } else {
+                            -ds * 0.7
+                        }
+                    });
+                    core_air + sw_pull + d_min_ab.min(14.0) * 1.1
                 };
-                let h = hint.map_or(0.0, |h| h.air(x, y) * 3.5);
-                (if is_int { 12.0 } else { 2.0 })
-                    + ad_safe
-                    + core_air
-                    + d_min_ab.min(12.0) * 1.1
-                    + clump_pen
-                    + h
+                let h = hint.map_or(0.0, |h| h.air(x, y) * 4.5);
+                (if is_int { 14.0 } else { -8.0 }) + ad_safe + pocket_s + clump_pen + rim_pen + h
             },
         );
         if let Some(p) = placed {
             ab_pts.push(p);
+            if i == 0 || i == 3 {
+                ab_pocket_anchors.push(p);
+            }
         }
     }
 
     // -------------------------------------------------------------------------
     // 7. SEEKING AIR MINES x9 (1x1):
-    //    NEVER placed on the outer 4-tile map rim (`edge < 4`) where a single Coco Loon
-    //    or Minion pops them for free!
-    //    - 3 guarding outer-compartment Healer walk / Blimp entry walls (inside outer rooms
-    //      or tucked 1-2t outside walls well off the map border)
-    //    - 6 guarding interior Dragon / Dragon Rider / Blimp / AD approach corridors!
-    //    HARD CAP: max 2-3 within r <= 4.5t!
+    //    PRO ANTI-TH18/19 DRAGON / DRAGON RIDER / SKY WAGON / BLIMP ENGINE:
+    //    - NEVER placed on the outer 5-tile map rim (`edge < 5`) where a single Coco Loon
+    //      pops them for free!
+    //    - 3 LETHAL DOUBLE-SAM PAIRS (6 SAMs, each pair spaced 1.4..=2.6t apart along prime
+    //      interior air/Blimp/Sky-Wagon lanes -> ONE-SHOTS 6,200 HP TH19 Dragon Riders & Blimps
+    //      and drops 6,300 HP TH19 Dragons to ~15% HP!)
+    //    - 3 Anti-Healer / Outer-Core SAMs guarding outer compartments against Warden/Queen walks!
     // -------------------------------------------------------------------------
     let mut sam_pts: Vec<(f64, f64)> = Vec::with_capacity(9);
+    let mut sam_pair_anchors: Vec<(f64, f64)> = Vec::new();
     for i in 0..9 {
-        let is_outer_healer_sam = i < 3;
+        let is_pair_partner = matches!(i, 1 | 3 | 5);
+        let is_pair_leader = matches!(i, 0 | 2 | 4);
+        let pair_leader_pos = if is_pair_partner {
+            sam_pair_anchors.last().copied()
+        } else {
+            None
+        };
         let placed = place_best_trap(
             &mut trap_occ,
             &mut traps,
@@ -865,68 +940,90 @@ pub fn place_th17_teslas_and_traps(
                 let is_int = skel.interior[y as usize][x as usize];
                 let wd = pack.wall_dist[y as usize][x as usize];
                 let edge = x.min(y).min(VILLAGE - 1 - x).min(VILLAGE - 1 - y);
-                // Hard ban on Coco-Loon border grass SAMs (`edge < 4`)!
-                let rim_pen = if edge < 4 {
-                    -160.0
-                } else if edge < 6 && !is_int {
-                    -30.0
+                let rim_pen = if edge < 5 {
+                    -180.0
+                } else if edge < 7 && !is_int {
+                    -40.0
                 } else {
                     0.0
                 };
-                let near_sam = count_within(&sam_pts, cx, cy, 4.6);
+                let near_sam = count_within(&sam_pts, cx, cy, 4.2);
                 let d_min_sam = min_dist_pts(&sam_pts, cx, cy);
+                // Hard cap: max 2-3 SAMs within r<=4.2 (allows clean Double-SAM pairs, bans blobs!)
                 let clump_pen = if near_sam >= 2 {
-                    -130.0
-                } else if d_min_sam < 2.5 {
-                    -22.0
+                    -150.0
+                } else if !is_pair_partner && d_min_sam < 4.5 {
+                    -35.0
+                } else if is_pair_partner && d_min_sam < 1.2 {
+                    -20.0
                 } else {
                     0.0
                 };
                 let core_d = min_dist_pts(&core_positions, cx, cy);
                 let ad_d = min_dist_pts(&ad_positions, cx, cy);
-                let zone_s = if is_outer_healer_sam {
-                    // Tucked inside outer compartments or 1-2t outside walls near AD/core lanes
-                    let pos_s = if is_int && wd <= 3 {
-                        18.0
-                    } else if !is_int && (1..=2).contains(&wd) && core_d <= 12.0 {
-                        15.0
+                let h = hint.map_or(0.0, |h| h.air(x, y) * 4.5);
+
+                let role_s = if let Some((lx, ly)) = pair_leader_pos {
+                    // Partner SAM: sit 1.4..=2.6t from leader to one-shot TH18/19 Dragon Rider / Blimp!
+                    let dl = (cx - lx).hypot(cy - ly);
+                    let pair_s = if (1.4..=2.8).contains(&dl) {
+                        34.0 - (dl - 2.0).abs() * 8.0
                     } else {
-                        -12.0
+                        -6.0 * dl
                     };
-                    let ad_guard = if (2.5..=5.5).contains(&ad_d) {
+                    (if is_int { 14.0 } else { -12.0 }) + pair_s
+                } else if is_pair_leader {
+                    // Leader SAM: guard high-value interior core/TH/Monolith/AD air lanes!
+                    let ad_lane = if (2.5..=6.0).contains(&ad_d) {
                         7.0
                     } else {
                         0.0
                     };
-                    pos_s + ad_guard
-                } else {
-                    // Inner Dragon / Blimp / core killer along high-value air lanes
-                    let ad_lane = if (2.5..=6.0).contains(&ad_d) {
-                        5.0
-                    } else {
-                        0.0
-                    };
-                    (if is_int { 18.0 } else { -22.0 })
-                        + if core_d <= 7.0 { 11.0 } else { -core_d * 0.7 }
+                    (if is_int { 20.0 } else { -24.0 })
+                        + if core_d <= 6.5 { 14.0 } else { -core_d * 0.8 }
                         + ad_lane
+                        + d_min_sam.min(14.0) * 1.2
+                } else {
+                    // Outer-compartment anti-Healer / anti-Dragon-entry SAMs
+                    let pos_s = if is_int && wd <= 3 {
+                        18.0
+                    } else if !is_int && (1..=2).contains(&wd) && core_d <= 11.0 {
+                        12.0
+                    } else {
+                        -14.0
+                    };
+                    pos_s + d_min_sam.min(12.0) * 1.1
                 };
-                let h = hint.map_or(0.0, |h| h.air(x, y) * 3.5);
-                zone_s + d_min_sam.min(11.0) * 1.0 + clump_pen + rim_pen + h
+                role_s + clump_pen + rim_pen + h
             },
         );
         if let Some(p) = placed {
             sam_pts.push(p);
+            if is_pair_leader {
+                sam_pair_anchors.push(p);
+            }
         }
     }
 
     // -------------------------------------------------------------------------
     // 8. SKELETON TRAPS x4 (1x1):
-    //    2 Ground (stalling RC Charge / Heroes near Monolith & Single Infernos)
-    //    2 Air (stalling Dragons / Minion Prince / Dragon Duke near Firespitters / TH)
+    //    Strategy-driven air/ground split:
+    //    - AntiAirBlimp: 3 Air + 1 Ground (stalls TH18/19 Dragons, MP, Dragon Duke inside Single/Mono!)
+    //    - AntiGroundSmash: 3 Ground + 1 Air (stalls Heroes / Throwers / RC Charge!)
+    //    - BalancedWar / BaitedThAmbush: 2 Air + 2 Ground
     // -------------------------------------------------------------------------
     let mut skel_pts: Vec<(f64, f64)> = Vec::with_capacity(4);
+    let air_skel_count = match genome.trap_strategy {
+        TrapStrategy::AntiAirBlimp => 3,
+        TrapStrategy::AntiGroundSmash => 1,
+        _ => 2,
+    };
     for i in 0..4 {
-        let mode = if i < 2 { Mode::Ground } else { Mode::Air };
+        let mode = if i < air_skel_count {
+            Mode::Air
+        } else {
+            Mode::Ground
+        };
         let anchor = match i {
             0 => mono_pos,
             1 => cc_pos,

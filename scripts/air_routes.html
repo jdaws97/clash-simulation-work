@@ -1,0 +1,133 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clash Lab · Air combat</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10191f;color:#f0f5f6;font:15px/1.48 system-ui}main{max-width:1190px;margin:auto;padding:28px}h1,h2,p{margin:0 0 9px}h1{font-size:32px;letter-spacing:-1px}h2{font-size:18px}small,p,label{color:#aabdc6}small{font-weight:700;letter-spacing:.12em}select,button{font:inherit;display:block;border:1px solid #425860;border-radius:7px;padding:9px;background:#203039;color:white;max-width:100%;width:100%}nav{display:grid;grid-template-columns:2.3fr 1fr 1.6fr 1fr;gap:12px;margin:16px 0 24px}section{display:grid;grid-template-columns:1.5fr 1fr;gap:24px}aside,article{min-width:0}aside{background:#19272e;padding:22px;border-radius:14px}canvas{width:100%;display:block;border:1px solid #344950;border-radius:12px}input{width:100%;accent-color:#faca69}#clock,b{color:#ffda8c}.row{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #31444d;padding:9px 0;gap:12px}strong{font-variant-numeric:tabular-nums}#ads,#injury{margin-bottom:23px}.bar{height:4px;background:#eb9968;border-radius:4px}#note{font-size:13px;margin:12px 0}#trail{color:#ffda8c}button{cursor:pointer;width:auto;padding:4px 12px}button:hover{border-color:#ffda8c}@media(max-width:820px){main{padding:14px}nav,section{grid-template-columns:1fr 1fr}section{display:block}aside{margin-top:16px}}
+#combat{margin-top:22px}#combat summary{cursor:pointer;padding:12px 0;color:#ffda8c}#combat .row{font-size:14px}#milestones{margin-bottom:12px}#combat details{border-top:1px solid #31444d}
+</style>
+<main><small>CLASH LAB　 /　 TH17 DEFENSE</small><h1>Air attacks against TH17</h1>
+<p>Simulated attacks on a 44 × 44 grid. Each layout was scouted separately. Changing layouts may change the entry side.</p>
+<nav><label>Layout<select id="base"></select></label><label>Scout seed<select id="run"></select></label><label>Attacker<select id="army"></select></label><label>Battle<select id="hit"></select></label></nav>
+<section><article><canvas width="1100" height="1100" id="map" aria-label="Siege flight over a static building layout with Air Defense range circles"></canvas>
+<div class="row"><button id="prev">− 0.5 s</button><strong id="clock"></strong><button id="next">+ 0.5 s</button></div>
+<input type="range" id="step" aria-label="Flight sample" min="0" value="0">
+<p id="note"><span id="trail">Gold</span> shows the flight up to the selected time. Dots show the remaining path. Only the four Air Defenses change state. Coordinates start at zero in the top left.</p>
+<div id="combat" hidden>
+<small>FULL BATTLE</small><h2>Dragons and Riders still flying</h2>
+<p>Counts include reinforcements and exclude clones. Each row shows the first time the attack reached that level of destruction.</p>
+<div id="milestones"></div>
+<details open><summary>Building HP removed in the first 20 seconds</summary><div id="opening"></div></details>
+<details><summary>Air Defense HP removed</summary><div id="adDamage"></div></details>
+<details><summary>Building HP removed over the whole attack</summary><div id="allDamage"></div></details>
+<details><summary>Damage taken by Dragons and Riders</summary><div id="incoming"></div></details>
+<p>Building totals exclude walls and excess damage. A repaired building can lose HP more than once.</p>
+</div></article><aside>
+<small>SELECTED SAMPLE</small><h2 id="status"></h2><div id="ads"></div>
+<small>WHOLE FLIGHT</small><h2 id="outcome"></h2><p id="flight"></p><p id="barrels"></p>
+<div id="injury"></div>
+<div id="cloneStudy" hidden><small>CLONE CHECK</small><p id="cloneCounts"></p>
+<details><summary>How to read these counts</summary><p>Each Blimp carries a Super Yeti. When several troops overlap a spell, the model processes earlier spawns first. Each eligible troop can use up the available housing. The order and delay after a Blimp breaks still need live verification.</p></details></div>
+<div id="sequence" hidden><small>ATTACK PLAN</small><h2 id="picked"></h2>
+<p id="hits"></p><p id="copies"></p>
+<details><summary>Troops, spells and siege timing</summary><div id="timeline"></div></details></div><small>ALL BATTLES FOR THIS ARMY AND SEED</small><p id="group"></p></aside></section></main>
+<script>
+"use strict";
+const cases=/*CASES*/[];
+const el=id=>document.getElementById(id), ctx=el('map').getContext('2d');
+function select(id,items){el(id).replaceChildren(...items.map((x,i)=>new Option(x,i)))}
+const chosen=id=>Number(el(id).value);
+const base=()=>cases[chosen('base')],run=()=>base().runs[chosen('run')],army=()=>run().probes[chosen('army')],hit=()=>army().battles[chosen('hit')];
+const text=(id,x)=>el(id).textContent=x;
+function line(id,k,v,color){let row=document.createElement('div');row.className="row";let key=document.createElement("span"),val=document.createElement("strong");key.textContent=k;val.textContent=v;if(color)val.style.color=color;row.append(key,val);el(id).append(row)}
+const labels={th:"TH",mono:"MO",inferno:"IT",scatter:"SC",firespitter:"FS",sweeper:"AS",st:"ST",xbow:"X",mat:"MA",mgt:"MG",cc:"CC"};
+function circle(x,y,r,stroke,fill,width=.08){ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);if(fill){ctx.fillStyle=fill;ctx.fill()}if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=width;ctx.stroke()}}
+function color(k){return k==="destroyed"?"#82919a":k==="disabled"?"#bf9cfc":k==="siege"?"#ff846d":k==="outside"?"#5ca99d":"#6df7dc"}
+function draw(){
+ let b=hit(), path=b.route.flight, i=chosen("step"),p=path[i];ctx.setTransform(22,0,0,22,66,66);ctx.fillStyle="#122028";ctx.fillRect(-3,-3,50,50);
+ ctx.fillStyle="#1c3034";ctx.fillRect(0,0,44,44);ctx.fillStyle="#70838a";
+ for(const [x,y] of base().walls)ctx.fillRect(x+.07,y+.07,.86,.86);
+ ctx.textAlign="center";ctx.textBaseline="middle";ctx.font="bold .88px system-ui";
+ for(const [k,x,y,w] of base().buildings){
+ ctx.fillStyle=labels[k]?"#38525c":"#293f46";ctx.fillRect(x+.08,y+.08,w-.16,w-.16);
+ if(labels[k]){ctx.fillStyle="#d4e7eb";ctx.fillText(labels[k],x+w/2,y+w/2)}}
+ el("ads").replaceChildren();
+ if(!p){text("status","No live flight sample");text("clock","—");return}
+ text("clock",p.t.toFixed(1)+" s elapsed");text("status",Math.round(p.hp).toLocaleString("en-US")+" HP at ("+p.x.toFixed(1)+", "+p.y.toFixed(1)+")");
+ b.route.defenses.forEach(({x,y,range,fell},j)=>{
+ const k=p.ad[j],c=color(k),id="AD "+(j+1);let value=k;
+ if(k==="destroyed" || (fell!==null && fell<=p.t)){value="Fell at "+fell.toFixed(1)+" s";ctx.setLineDash([.35,.4])}
+ else if(k==="outside")value="Out of range";
+ else if(k==="siege")value="Locked on siege";
+ else if(k==="lost_target")value="Target lost";
+ const ink=value.startsWith("Fell")?color("destroyed"):c;
+ circle(x,y,range,ink,ink+"0b");ctx.setLineDash([]);circle(x,y,1.5,null,ink);ctx.fillStyle="#0e1f25";ctx.fillText(id,x,y);line("ads",id+" · "+x+", "+y,value,ink);
+ });
+ ctx.lineWidth=.23;ctx.strokeStyle="#ffce72";ctx.beginPath();
+ path.forEach((q,j)=>{if(j<=i){if(!j)ctx.moveTo(q.x,q.y);else ctx.lineTo(q.x,q.y)}});ctx.stroke();
+ path.slice(i+1).forEach(q=>circle(q.x,q.y,.105,null,"#ffda8c"));
+ circle(p.x,p.y,.63,"#151d24","#fed17a",.16);
+}
+function breakdown(id,counts){
+ el(id).replaceChildren();
+ const total=Object.values(counts).reduce((a,b)=>a+b,0);
+ for(const [name,hp] of Object.entries(counts).sort((a,b)=>b[1]-a[1])){
+  if(hp>0)line(id,name,Math.round(hp).toLocaleString('en-US')+" HP · "+(hp*100/total).toFixed(1)+"%");
+ }
+ line(id,"Total",Math.round(total).toLocaleString('en-US')+" HP","#6df7dc");
+}
+function combatSummary(route){
+ const c=route.combat;
+ el('combat').hidden=!c;
+ if(!c)return;
+ el('milestones').replaceChildren();
+ for(const m of route.milestones){
+  line("milestones",m.pct+"% at "+m.t.toFixed(1)+" s",m.dragons+" Dragons · "+m.riders+" Riders · "+Math.round(m.hp).toLocaleString("en-US")+" HP");
+ }
+ if(!route.milestones.length)text('milestones','Below 25% destruction.');
+ breakdown('opening',c.opening_hp||{});
+ breakdown('adDamage',c.ad_hp||{});
+ breakdown('allDamage',c.building_hp);
+ breakdown('incoming',c.main_incoming);
+}
+function openingDetails(b){
+ const totals=base().runs.flatMap(r=>r.probes.filter(p=>p.army_id.startsWith('clone-blimp-hydra-')).flatMap(p=>p.battles));
+ const copiesOf=name=>totals.filter(x=>x.direct_copies[name]>0).length;
+ const cloneStudy=totals.length>0&&totals.every(x=>x.direct_copies&&x.units?.['Super Yeti']>0);
+ el('cloneStudy').hidden=!cloneStudy;
+ if(cloneStudy){
+  text('cloneCounts','Across '+totals.length+' simulated Hydra attacks on this layout, '+copiesOf('Super Yeti')+' copied a Super Yeti and '+copiesOf('Balloon')+' copied Balloons. A single attack can do both.');
+ }
+ const tr=b.trace, hasPlan=typeof army().paired_funnel==='boolean';
+ el('sequence').hidden=!tr.deployments?.length;
+ if(el('sequence').hidden)return;
+ text('picked',hasPlan?(army().paired_funnel?'Paired flank proposal':'Other opening'):'Deployment order');
+ text('hits','Giant Arrow removed '+b.arrow_ad_kills+' Air Defenses and '+b.arrow_sweeper_kills+' Sweepers.');
+ const timeline=tr.deployments.map(d=>[d.seconds,d.unit]);
+ for(const c of tr.casts||[])timeline.push([c.seconds,c.spell+' spell']);
+ if(tr.tome_at!=null && tr.tome_at>=0)timeline.push([tr.tome_at,'Eternal Tome']);
+ for(const t of b.wagon_launches)timeline.push([t,'Barrel launch']);
+ el('timeline').replaceChildren();
+ for(const [time,event] of timeline.sort(([a],[b])=>a-b)){
+  line('timeline',time.toFixed(1)+' s',event);
+ }
+ const cloned=Object.entries(b.direct_copies||{}).sort((a,b)=>b[1]-a[1]);
+ text('copies',cloned.length?'Direct Clone spawns include '+cloned.map(([name,n])=>n+' x '+name).join(', ')+'.':'');
+}
+function update(){
+ openingDetails(hit());
+ combatSummary(hit().route);
+ let b=hit(),s=b.air_siege,all=army().battles,f=b.route.flight;
+ el("step").max=Math.max(0,f.length-1);
+ let focus=f.findIndex(p=>p.ad.some(k=>!["outside","destroyed","disabled"].includes(k)));
+ el("step").value=focus<0?Math.floor(f.length/2):focus;
+ text("outcome",b.trace.stars+" stars · "+b.trace.damage.toFixed(0)+"% · "+b.trace.seconds.toFixed(1)+" s");
+ text("flight",s.live_s.toFixed(1)+" s flying, "+s.ad_range_s.toFixed(1)+" s in active range, "+s.ad_lock_s.toFixed(1)+" s locked by an Air Defense.");
+ text("barrels",b.wagon_launches.length?"Barrels launched at "+b.wagon_launches.map(t=>t.toFixed(1)).join(", ")+" s.":"");
+ el("injury").replaceChildren();line("injury","Damage taken",Math.round(s.damage_taken).toLocaleString("en-US"));
+ for(const [key,val] of Object.entries(s.sources||{}).sort((a,b)=>b[1]-a[1])){line("injury",key,Math.round(val));let bar=document.createElement("div");bar.className="bar";bar.style.width=(100*val/s.damage_taken)+"%";el("injury").append(bar)}
+ text("group",all.filter(h=>h.trace.stars===3).length+" triples in "+all.length+" attacks. Air Defenses locked on in "+all.filter(h=>h.air_siege.ad_lock_s>0).length+".");
+ draw();
+}
+function change(id){if(id==="base")select("run",base().runs.map(x=>(x.mode?x.mode+" / ":"")+x.seed));if(id==="base"||id==="run")select("army",run().probes.map(r=>"TH"+r.army_id.split("-").at(-2)+(r.army_id.startsWith("totem")?" · Sky Wagon":" · Clone Blimp")));if(id!=="hit")select("hit",army().battles.map((b,i)=>"#"+(i+1)+"  ·  "+b.trace.stars+"★"));update()}
+select("base",cases.map(x=>x.name));for(const id of ["base","run","army","hit"])el(id).onchange=()=>change(id);
+el("step").oninput=draw;el("prev").onclick=()=>{el("step").stepDown();draw()};el("next").onclick=()=>{el("step").stepUp();draw()};change("base");
+</script></html>

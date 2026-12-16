@@ -103,6 +103,56 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Process-cached equivalent of [`Compiler::load`] that reuses parsed
+    /// playbooks and army library JSON across repeated base evaluations.
+    pub fn load_cached(root: &Path, stats: &'a Stats) -> Result<Self, String> {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::{Mutex, OnceLock};
+
+        #[derive(Clone)]
+        struct CachedAssets {
+            library: ArmyLibrary,
+            playbooks: Vec<(String, Json)>,
+            gaps: Option<(f64, f64)>,
+            pace: f64,
+            siege_caps: Json,
+        }
+
+        type CacheKey = (PathBuf, Option<i64>, Option<String>, Option<String>);
+        static CACHE: OnceLock<Mutex<BTreeMap<CacheKey, CachedAssets>>> = OnceLock::new();
+
+        let key: CacheKey = (
+            root.to_path_buf(),
+            stats.max_level("Dragon", 19),
+            std::env::var("BASELAB_GAPS").ok(),
+            std::env::var("BASELAB_PACE").ok(),
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(assets) = cache.lock().unwrap().get(&key).cloned() {
+            return Ok(Self {
+                library: assets.library,
+                stats,
+                playbooks: assets.playbooks,
+                gaps: assets.gaps,
+                pace: assets.pace,
+                siege_caps: assets.siege_caps,
+            });
+        }
+        let loaded = Self::load(root, stats)?;
+        cache.lock().unwrap().insert(
+            key,
+            CachedAssets {
+                library: loaded.library.clone(),
+                playbooks: loaded.playbooks.clone(),
+                gaps: loaded.gaps,
+                pace: loaded.pace,
+                siege_caps: loaded.siege_caps.clone(),
+            },
+        );
+        Ok(loaded)
+    }
+
     pub fn plan_for_build(
         &self,
         build: &Json,
@@ -2456,10 +2506,10 @@ impl Compiler<'_> {
             0.0
         };
         let cc_capacity = if plan.at("clan_castle_level").is_null() {
-            if plan.at("town_hall").i64() <= 16 {
-                50
-            } else {
-                55
+            match plan.at("town_hall").i64() {
+                ..=16 => 50,
+                17 | 18 => 55,
+                _ => 60,
             }
         } else if castle > 0 {
             self.get("Clan Castle", castle, "Troop Capacity") as i64
