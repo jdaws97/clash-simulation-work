@@ -1463,12 +1463,22 @@ fn live_attack_plan_executes_closed_loop_rc_invis_tome_and_headhunter_reactions(
     .unwrap();
     let plan_json = json::parse(
         r#"{
-            "$type":"AttackPlan",
-            "main":[],
-            "funnel_heroes":[],
-            "flank":[],
-            "support":[],
-            "push_heroes":[],
+            "$type":"PlaybookPlan",
+            "steps":[
+                {"$type":"PlayStep","id":"rc_drop","action":"deploy","group":"charge","what":"Royal Champion","count":1,"at":"entry"},
+                {"$type":"PlayStep","id":"gw_drop","action":"deploy","group":"main","what":"Grand Warden","count":1,"at":"entry","primary":true},
+                {"$type":"PlayStep","id":"rc_invis","action":"spell","group":"charge","what":"Invisibility Spell","at":"unit:Royal Champion","every":3.5,"when":{"t":3.5}},
+                {"$type":"PlayStep","id":"hh_cleanup","action":"deploy","group":"cleanup","what":"Headhunter","count":2,"at":"edge:main","uncited":true,"when":{"t":90.0}}
+            ],
+            "inventory":{"Headhunter":2},
+            "flank_offset":0.45,
+            "charge_side":"left",
+            "_done":{"rc_drop":0.0,"gw_drop":0.0},
+            "_next":{},
+            "_no_target":{},
+            "_aim_t":{},
+            "_hurt":{},
+            "log_steps":[],
             "cleanup":[["Headhunter",2]],
             "breakers":[],
             "spells":{"invis":2,"rage":1,"poison":1},
@@ -1483,7 +1493,6 @@ fn live_attack_plan_executes_closed_loop_rc_invis_tome_and_headhunter_reactions(
             "pol":{},
             "freeze_first":[],
             "zap_ad":[0,0],
-            "recalled":[],
             "troop_levels":{},
             "hero_levels":{"Royal Champion":45,"Grand Warden":70},
             "pet_levels":{"Spirit Fox":10},
@@ -1500,11 +1509,7 @@ fn live_attack_plan_executes_closed_loop_rc_invis_tome_and_headhunter_reactions(
             "strength":1.0,
             "snipe_exposed":false,
             "snipe_mode":"off",
-            "charge_hero":"Royal Champion",
-            "charge_at":0.0,
-            "charge_len":25.0,
-            "charge_recall_hp":0.35,
-            "_phase":"push"
+            "charge_recall_hp":0.35
         }"#,
     )
     .unwrap();
@@ -1576,8 +1581,8 @@ fn live_attack_plan_executes_closed_loop_rc_invis_tome_and_headhunter_reactions(
     battle.traps[0].fuse_at = 3.8; // Armed Giga Bomb!
     battle.rebuild_buckets();
 
-    // Run 3 brain ticks (spaced by reaction_delay + action_time) through real Battle::step()!
-    for _ in 0..25 {
+    // Run brain ticks (spaced by reaction_delay + action_time) through real Battle::step()!
+    for _ in 0..45 {
         battle.step();
     }
 
@@ -1600,11 +1605,11 @@ fn live_attack_plan_executes_closed_loop_rc_invis_tome_and_headhunter_reactions(
         battle.attackers.iter().any(|u| u.name == "Headhunter"),
         "Live AttackPlan must reactively deploy Headhunters against engaging defending hero"
     );
-    let Plan::Attack(plan) = &battle.plan else {
-        panic!("expected AttackPlan");
+    let Plan::Playbook(plan) = &battle.plan else {
+        panic!("expected PlaybookPlan");
     };
     assert!(
-        plan.cast_log.iter().any(|(_, k)| k == "hh_react"),
+        plan.attack.cast_log.iter().any(|(_, k)| k == "hh_react"),
         "cast_log must record reactive Headhunter drop"
     );
 }
@@ -2229,14 +2234,16 @@ fn e6_fallback_invis_never_cloaks_enemy_core_defenses() {
     .unwrap();
     let plan_json = json::parse(
         r#"{
-            "$type":"AttackPlan",
-            "main":[],"funnel_heroes":[],"flank":[],"support":[],"push_heroes":[],"cleanup":[],"breakers":[],
+            "$type":"PlaybookPlan",
+            "steps":[],"inventory":{},"flank_offset":0.45,"charge_side":"left",
+            "_done":{},"_next":{},"_no_target":{},"_aim_t":{},"_hurt":{},"log_steps":[],
+            "cleanup":[],"breakers":[],
             "spells":{"invis":2},"cc_troops":[],"cc_spells":{},
             "_spell_stock":[{"$type":"SpellStock","name":"Invisibility Spell","origin":"brewed","remaining":2,"level":4}],
-            "_cast_log":[],"pol":{},"freeze_first":[],"zap_ad":[0,0],"recalled":[],
+            "_cast_log":[],"pol":{},"freeze_first":[],"zap_ad":[0,0],
             "troop_levels":{},"hero_levels":{},"pet_levels":{},"spell_levels":{"Invisibility Spell":4},
             "auto_ability_on_ko":true,"ground":true,"loadouts":{},"equipment_levels":{},
-            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off","_phase":"push"
+            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off"
         }"#,
     )
     .unwrap();
@@ -2305,16 +2312,18 @@ fn e7_rc_charge_suppresses_rocket_spear_tightens_recall_and_preserves_transient_
     .unwrap();
     let plan_json = json::parse(
         r#"{
-            "$type":"AttackPlan",
-            "main":[],"funnel_heroes":[],"flank":[],"support":[],"push_heroes":[],"cleanup":[],"breakers":[],
+            "$type":"PlaybookPlan",
+            "steps":[],"inventory":{},"flank_offset":0.45,"charge_side":"left",
+            "_done":{},"_next":{},"_no_target":{},"_aim_t":{},"_hurt":{},"log_steps":[],
+            "cleanup":[],"breakers":[],
             "spells":{"invis":3},"cc_troops":[],"cc_spells":{},
             "_spell_stock":[{"$type":"SpellStock","name":"Invisibility Spell","origin":"brewed","remaining":3,"level":4}],
-            "_cast_log":[],"pol":{"hero_hp":0.65},"freeze_first":[],"zap_ad":[0,0],"recalled":[],
+            "_cast_log":[],"pol":{"hero_hp":0.65},"freeze_first":[],"zap_ad":[0,0],
             "troop_levels":{},"hero_levels":{"Royal Champion":45},"pet_levels":{"Spirit Fox":10},"spell_levels":{"Invisibility Spell":4},
             "auto_ability_on_ko":true,"ground":true,
             "loadouts":{"Royal Champion":{"$type":"HeroLoadout","hero":"Royal Champion","equipment":["Electro Boots","Rocket Spear"],"pet":"Spirit Fox"}},
             "equipment_levels":{"Electro Boots":18,"Rocket Spear":18},
-            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off","_phase":"funnel"
+            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off"
         }"#,
     )
     .unwrap();
@@ -2429,14 +2438,16 @@ fn e8_fallback_iceblock_protects_frontline_tank_never_freezes_final_dps() {
     .unwrap();
     let plan_json = json::parse(
         r#"{
-            "$type":"AttackPlan",
-            "main":[],"funnel_heroes":[],"flank":[],"support":[],"push_heroes":[],"cleanup":[],"breakers":[],
+            "$type":"PlaybookPlan",
+            "steps":[],"inventory":{},"flank_offset":0.45,"charge_side":"left",
+            "_done":{},"_next":{},"_no_target":{},"_aim_t":{},"_hurt":{},"log_steps":[],
+            "cleanup":[],"breakers":[],
             "spells":{"iceblock":1},"cc_troops":[],"cc_spells":{},
             "_spell_stock":[{"$type":"SpellStock","name":"Ice Block Spell","origin":"brewed","remaining":1,"level":5}],
-            "_cast_log":[],"pol":{},"freeze_first":[],"zap_ad":[0,0],"recalled":[],
+            "_cast_log":[],"pol":{},"freeze_first":[],"zap_ad":[0,0],
             "troop_levels":{},"hero_levels":{"Barbarian King":95},"pet_levels":{},"spell_levels":{"Ice Block Spell":5},
             "auto_ability_on_ko":true,"ground":true,"loadouts":{},"equipment_levels":{},
-            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off","_phase":"push"
+            "angle":3.141592653589793,"town_hall":17,"strength":1.0,"snipe_exposed":false,"snipe_mode":"off"
         }"#,
     )
     .unwrap();

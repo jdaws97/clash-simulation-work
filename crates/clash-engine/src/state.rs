@@ -1395,7 +1395,6 @@ pub struct RunningPlan {
 
 #[derive(Clone, Debug)]
 pub enum Plan {
-    Attack(Box<crate::plans::AttackPlan>),
     Playbook(Box<crate::playbook::PlaybookPlan>),
     Running(RunningPlan),
     Stage {
@@ -1418,7 +1417,6 @@ pub enum Plan {
 impl Plan {
     pub fn attack(&self) -> Option<&crate::plans::AttackPlan> {
         match self {
-            Self::Attack(p) => Some(p),
             Self::Playbook(p) => Some(&p.attack),
             Self::Running(_) | Self::Stage { .. } => None,
         }
@@ -1426,11 +1424,6 @@ impl Plan {
 
     pub fn default_warden_mode(&self) -> &str {
         match self {
-            Self::Attack(p) => {
-                p.warden_mode
-                    .as_deref()
-                    .unwrap_or(if p.ground { "ground" } else { "air" })
-            }
             Self::Playbook(p) => p
                 .attack
                 .warden_mode
@@ -1447,7 +1440,6 @@ impl Plan {
 
     pub fn siege_donated(&self) -> bool {
         match self {
-            Self::Attack(p) => p.siege_donated,
             Self::Playbook(p) => p.attack.siege_donated,
             Self::Running(r) => r.config.siege_donated,
             Self::Stage { .. } => false,
@@ -1456,7 +1448,6 @@ impl Plan {
 
     pub fn spell_level(&self, name: &str) -> Option<&Level> {
         let levels: &[(String, Option<Level>)] = match self {
-            Self::Attack(p) => &p.spell_levels,
             Self::Playbook(p) => &p.attack.spell_levels,
             Self::Running(r) => &r.config.spell_levels,
             Self::Stage { .. } => return None,
@@ -1469,7 +1460,6 @@ impl Plan {
 
     pub fn snipe_claimed_contains(&self, id: BuildingId) -> bool {
         match self {
-            Self::Attack(p) => p.snipe_claimed.contains(&id),
             Self::Playbook(p) => p.attack.snipe_claimed.contains(&id),
             Self::Running(r) => r.snipe_claimed.contains(&id),
             Self::Stage { .. } => false,
@@ -1478,7 +1468,6 @@ impl Plan {
 
     pub fn loadouts_slice(&self) -> &[(String, crate::heroes::HeroLoadout)] {
         match self {
-            Self::Attack(p) => &p.loadouts,
             Self::Playbook(p) => &p.attack.loadouts,
             Self::Running(r) => &r.config.loadouts,
             Self::Stage { loadouts, .. } => loadouts,
@@ -1488,9 +1477,6 @@ impl Plan {
     // heroes.py:131-141: complete account inventories filter by key presence.
     pub fn equipment_owned(&self, name: &str) -> bool {
         match self {
-            Self::Attack(p) => {
-                !p.account_equipment || p.equipment_levels.iter().any(|(key, _)| key == name)
-            }
             Self::Playbook(p) => {
                 !p.attack.account_equipment
                     || p.attack.equipment_levels.iter().any(|(key, _)| key == name)
@@ -1516,7 +1502,6 @@ impl Plan {
 
     pub fn equipment_level(&self, name: &str) -> Option<&Level> {
         let levels: &[(String, Option<Level>)] = match self {
-            Self::Attack(p) => &p.equipment_levels,
             Self::Playbook(p) => &p.attack.equipment_levels,
             Self::Running(r) => &r.config.equipment_levels,
             Self::Stage {
@@ -1531,7 +1516,6 @@ impl Plan {
 
     pub fn pet_level(&self, name: &str) -> Option<&Level> {
         let levels: &[(String, Option<Level>)] = match self {
-            Self::Attack(p) => &p.pet_levels,
             Self::Playbook(p) => &p.attack.pet_levels,
             Self::Running(r) => &r.config.pet_levels,
             Self::Stage { pet_levels, .. } => pet_levels,
@@ -1544,7 +1528,6 @@ impl Plan {
 
     pub fn auto_ability_on_ko(&self) -> bool {
         match self {
-            Self::Attack(p) => p.auto_ability_on_ko,
             Self::Playbook(p) => p.attack.auto_ability_on_ko,
             Self::Running(r) => r.config.auto_ability_on_ko,
             Self::Stage {
@@ -1555,7 +1538,6 @@ impl Plan {
 
     pub fn observed(&self) -> bool {
         match self {
-            Self::Attack(p) => p.observed,
             Self::Playbook(p) => p.attack.observed,
             Self::Running(r) => r.config.observed,
             Self::Stage { observed, .. } => *observed,
@@ -1564,7 +1546,6 @@ impl Plan {
 
     pub fn town_hall(&self) -> i64 {
         match self {
-            Self::Attack(p) => p.town_hall,
             Self::Playbook(p) => p.attack.town_hall,
             Self::Running(r) => r.config.town_hall,
             Self::Stage { town_hall, .. } => *town_hall,
@@ -1573,7 +1554,6 @@ impl Plan {
 
     pub fn researched_level(&self, name: &str) -> Option<&Option<Level>> {
         let levels: &[(String, Option<Level>)] = match self {
-            Self::Attack(p) => &p.troop_levels,
             Self::Playbook(p) => &p.attack.troop_levels,
             Self::Running(r) => &r.config.troop_levels,
             Self::Stage { troop_levels, .. } => troop_levels,
@@ -1586,7 +1566,6 @@ impl Plan {
 
     pub fn cc_released(&self) -> bool {
         match self {
-            Self::Attack(p) => p.cc_released,
             Self::Playbook(p) => p.attack.cc_released,
             Self::Running(r) => r.cc_released,
             Self::Stage { cc_released, .. } => *cc_released,
@@ -1595,7 +1574,6 @@ impl Plan {
 
     pub fn release_cc(&mut self) {
         match self {
-            Self::Attack(p) => p.cc_released = true,
             Self::Playbook(p) => p.attack.cc_released = true,
             Self::Running(r) => r.cc_released = true,
             Self::Stage { cc_released, .. } => *cc_released = true,
@@ -1604,7 +1582,6 @@ impl Plan {
 
     pub fn strength(&self) -> f64 {
         match self {
-            Self::Attack(p) => p.strength,
             Self::Playbook(p) => p.attack.strength,
             Self::Running(r) => r.config.strength,
             Self::Stage { strength, .. } => *strength,
@@ -1614,7 +1591,6 @@ impl Plan {
     // mechanic_tests.py:43-48: Stage has no pending work and no exported callbacks.
     pub fn has_pending(&self) -> bool {
         match self {
-            Self::Attack(p) => p.has_pending(),
             Self::Playbook(p) => p.has_pending(),
             Self::Running(_) | Self::Stage { .. } => false,
         }

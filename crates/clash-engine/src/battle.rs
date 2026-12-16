@@ -878,7 +878,6 @@ impl Battle {
             .iter()
             .any(|d| d.name != "Healer")
             || match &self.plan {
-                Plan::Attack(p) => p.has_offensive_pending(self),
                 Plan::Playbook(p) => p.has_offensive_pending(self),
                 Plan::Running(_) | Plan::Stage { .. } => self.plan.has_pending(),
             }
@@ -1128,11 +1127,6 @@ impl Battle {
 
     fn plan_on_tick(&mut self) {
         let placeholder = match &mut self.plan {
-            Plan::Attack(plan) => Plan::Running(RunningPlan {
-                config: Arc::clone(&plan.config),
-                snipe_claimed: std::mem::take(&mut plan.snipe_claimed),
-                cc_released: plan.cc_released,
-            }),
             Plan::Playbook(plan) => Plan::Running(RunningPlan {
                 config: Arc::clone(&plan.attack.config),
                 snipe_claimed: std::mem::take(&mut plan.attack.snipe_claimed),
@@ -1142,13 +1136,6 @@ impl Battle {
         };
         let mut active = std::mem::replace(&mut self.plan, placeholder);
         match &mut active {
-            Plan::Attack(running) => {
-                running.on_tick(self);
-                if let Plan::Running(done) = &mut self.plan {
-                    running.snipe_claimed = std::mem::take(&mut done.snipe_claimed);
-                    running.cc_released |= done.cc_released;
-                }
-            }
             Plan::Playbook(running) => {
                 running.on_tick(self);
                 if let Plan::Running(done) = &mut self.plan {

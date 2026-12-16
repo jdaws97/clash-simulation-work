@@ -101,7 +101,7 @@ fn nonzero(level: Option<Level>) -> Option<Level> {
 /// Scripted deployments need the completed layout; other plans can load directly.
 fn deployments(plan: &Json, margin: f64) -> Vec<Deployment> {
     match plan.at("$type").str() {
-        "AttackPlan" | "PlaybookPlan" => Vec::new(),
+        "PlaybookPlan" => Vec::new(),
         "Stage" => {
             let mut result: Vec<_> = plan
                 .at("drops")
@@ -431,26 +431,16 @@ pub fn build_compiled(
         unknown_scalars: Vec::new(),
     };
     battle.onboard_cargo = attack_cargo(&battle, plan_json);
-    if matches!(battle.plan, Plan::Attack(_) | Plan::Playbook(_)) {
-        let placeholder = match &battle.plan {
-            Plan::Attack(plan) => Plan::Running(RunningPlan {
-                config: Arc::clone(&plan.config),
-                snipe_claimed: plan.snipe_claimed.clone(),
-                cc_released: plan.cc_released,
-            }),
-            Plan::Playbook(plan) => Plan::Running(RunningPlan {
-                config: Arc::clone(&plan.attack.config),
-                snipe_claimed: plan.attack.snipe_claimed.clone(),
-                cc_released: plan.attack.cc_released,
-            }),
-            _ => unreachable!(),
-        };
+    if let Plan::Playbook(plan) = &battle.plan {
+        let placeholder = Plan::Running(RunningPlan {
+            config: Arc::clone(&plan.attack.config),
+            snipe_claimed: plan.attack.snipe_claimed.clone(),
+            cc_released: plan.attack.cc_released,
+        });
         let mut active = std::mem::replace(&mut battle.plan, placeholder);
-        battle.deployments = match &mut active {
-            Plan::Attack(opening) => opening.deployments(&mut battle),
-            Plan::Playbook(opening) => opening.deployments(&mut battle),
-            _ => unreachable!(),
-        };
+        if let Plan::Playbook(opening) = &mut active {
+            battle.deployments = opening.deployments(&mut battle);
+        }
         battle.plan = active;
     }
     Ok(battle)
@@ -647,26 +637,16 @@ fn build_validated(
     battle.no_deploy = battle.live_no_deploy().clone();
     battle.populate_runtime_caches();
     battle.onboard_cargo = attack_cargo(&battle, plan_json);
-    if matches!(battle.plan, Plan::Attack(_) | Plan::Playbook(_)) {
-        let placeholder = match &battle.plan {
-            Plan::Attack(plan) => Plan::Running(RunningPlan {
-                config: Arc::clone(&plan.config),
-                snipe_claimed: plan.snipe_claimed.clone(),
-                cc_released: plan.cc_released,
-            }),
-            Plan::Playbook(plan) => Plan::Running(RunningPlan {
-                config: Arc::clone(&plan.attack.config),
-                snipe_claimed: plan.attack.snipe_claimed.clone(),
-                cc_released: plan.attack.cc_released,
-            }),
-            _ => unreachable!(),
-        };
+    if let Plan::Playbook(plan) = &battle.plan {
+        let placeholder = Plan::Running(RunningPlan {
+            config: Arc::clone(&plan.attack.config),
+            snipe_claimed: plan.attack.snipe_claimed.clone(),
+            cc_released: plan.attack.cc_released,
+        });
         let mut active = std::mem::replace(&mut battle.plan, placeholder);
-        battle.deployments = match &mut active {
-            Plan::Attack(opening) => opening.deployments(&mut battle),
-            Plan::Playbook(opening) => opening.deployments(&mut battle),
-            _ => unreachable!(),
-        };
+        if let Plan::Playbook(opening) = &mut active {
+            battle.deployments = opening.deployments(&mut battle);
+        }
         battle.plan = active;
     }
     battle

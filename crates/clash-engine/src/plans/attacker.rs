@@ -627,14 +627,10 @@ impl AttackPlan {
             {
                 continue;
             }
-            let pending = self.scouting_context.as_ref().map_or_else(
-                || {
-                    self.push_heroes.iter().any(|hero| hero == name)
-                        || self.funnel_heroes.iter().any(|(hero, _)| hero == name)
-                        || self.charge_hero.as_deref() == Some(name)
-                },
-                |context| context.pending_heroes.iter().any(|hero| hero == name),
-            );
+            let pending = self
+                .scouting_context
+                .as_ref()
+                .is_some_and(|context| context.pending_heroes.iter().any(|hero| hero == name));
             if pending {
                 return true;
             }
@@ -1149,35 +1145,18 @@ impl AttackPlan {
             if name == "Flame Flinger" {
                 return self.siege.as_deref() == Some(name) && count(&context.inventory, name) > 0;
             }
-        } else {
-            if name == "Flame Flinger" {
-                return self.siege.as_deref() == Some(name);
-            }
-            if self.charge_hero.as_deref() == Some(name) {
-                return false;
-            }
+            return context.roles.iter().any(|(hero, _)| hero == name)
+                || self.loadouts.iter().any(|(hero, _)| hero == name);
         }
-        self.push_heroes.iter().any(|hero| hero == name)
-            || self.funnel_heroes.iter().any(|(hero, _)| hero == name)
+        if name == "Flame Flinger" {
+            return self.siege.as_deref() == Some(name);
+        }
+        self.loadouts.iter().any(|(hero, _)| hero == name)
     }
 
     fn snipe_weights(&self, battle: &Battle) -> Vec<(BuildingId, f64)> {
         let troops: Vec<_> = self.scouting_context.as_ref().map_or_else(
-            || {
-                let mut troops: Vec<_> = self
-                    .main
-                    .iter()
-                    .chain(self.support.iter())
-                    .flat_map(|wave| wave.units.iter().cloned())
-                    .collect();
-                troops.extend(
-                    self.flank
-                        .iter()
-                        .map(|(name, count, _)| (name.clone(), *count)),
-                );
-                troops.extend(self.cleanup.iter().cloned());
-                troops
-            },
+            || self.cleanup.to_vec(),
             |context| context.inventory.clone(),
         );
         let mut air = 0;
@@ -1195,20 +1174,10 @@ impl AttackPlan {
             }
         }
         let air_army = air > ground;
-        let healers = self.scouting_context.as_ref().map_or_else(
-            || {
-                self.charge_n
-                    + self
-                        .main
-                        .iter()
-                        .chain(self.support.iter())
-                        .flat_map(|wave| wave.units.iter())
-                        .filter(|(name, _)| name == "Healer")
-                        .map(|(_, count)| *count)
-                        .sum::<i64>()
-            },
-            |context| count(&context.inventory, "Healer"),
-        );
+        let healers = self
+            .scouting_context
+            .as_ref()
+            .map_or(0, |context| count(&context.inventory, "Healer"));
         // local/research/usage/hidden-tesla.md: concealed Teslas are not scouted.
         // https://clashofclans.fandom.com/wiki/Hidden_Tesla/Home_Village
         let others: Vec<_> = battle
@@ -1239,7 +1208,7 @@ impl AttackPlan {
                     // https://clashofclans.fandom.com/wiki/Air_Sweeper
                     weight *= if healers != 0 { 0.5 } else { 0.0 };
                 }
-                if healers >= 4 || self.charge_hero.is_some() {
+                if healers >= 4 {
                     if b.key == "mono" {
                         weight *= 1.6;
                     } else if b.key == "inferno" && b.mode.as_deref() == Some("single") {
@@ -1275,7 +1244,7 @@ impl AttackPlan {
         if let Some((_, role)) = role {
             return role;
         }
-        if self.push_heroes.iter().any(|hero| hero == name) || self.siege.as_deref() == Some(name) {
+        if self.siege.as_deref() == Some(name) {
             "main"
         } else {
             "funnel"
@@ -2086,7 +2055,6 @@ impl AttackPlan {
             self.snipe_claimed.clear();
             // Tick callbacks also read the previous copy-on-write plan.
             match &mut battle.plan {
-                Plan::Attack(plan) => plan.snipe_claimed.clear(),
                 Plan::Playbook(plan) => plan.attack.snipe_claimed.clear(),
                 Plan::Running(running) => running.snipe_claimed.clear(),
                 Plan::Stage { .. } => {}
@@ -3268,12 +3236,17 @@ mod snipe_collateral_tests {
         );
         let plan_json = crate::test_support::json(
             r#"{
-                "$type":"AttackPlan",
-                "main":[{"$type":"Wave","group":"main","units":[["Dragon",10.0]],"spread":3.0}],
-                "funnel_heroes":[["Archer Queen",0.0]],
-                "flank":[],
-                "support":[],
-                "push_heroes":[],
+                "$type":"PlaybookPlan",
+                "steps":[],
+                "inventory":{"Dragon":10},
+                "flank_offset":0.45,
+                "charge_side":"left",
+                "_done":{},
+                "_next":{},
+                "_no_target":{},
+                "_aim_t":{},
+                "_hurt":{},
+                "log_steps":[],
                 "cleanup":[],
                 "breakers":[],
                 "spells":{},
@@ -3284,7 +3257,6 @@ mod snipe_collateral_tests {
                 "pol":{},
                 "freeze_first":[],
                 "zap_ad":[0,0],
-                "recalled":[],
                 "troop_levels":{},
                 "hero_levels":{},
                 "pet_levels":{},
@@ -3297,8 +3269,7 @@ mod snipe_collateral_tests {
                 "town_hall":16,
                 "strength":1.0,
                 "snipe_exposed":true,
-                "snipe_mode":"aggressive",
-                "_phase":"funnel"
+                "snipe_mode":"aggressive"
             }"#,
         );
         let options = crate::test_support::json(r#"{"seed":1,"town_hall":16}"#);
@@ -3312,21 +3283,21 @@ mod snipe_collateral_tests {
 
         let snipes_of = |battle: &mut Battle| {
             let placeholder = match &battle.plan {
-                Plan::Attack(plan) => Plan::Running(RunningPlan {
-                    config: Arc::clone(&plan.config),
+                Plan::Playbook(plan) => Plan::Running(RunningPlan {
+                    config: Arc::clone(&plan.attack.config),
                     snipe_claimed: Vec::new().into(),
-                    cc_released: plan.cc_released,
+                    cc_released: plan.attack.cc_released,
                 }),
-                _ => panic!("expected AttackPlan"),
+                _ => panic!("expected PlaybookPlan"),
             };
-            let Plan::Attack(mut plan) = std::mem::replace(&mut battle.plan, placeholder) else {
+            let Plan::Playbook(mut plan) = std::mem::replace(&mut battle.plan, placeholder) else {
                 unreachable!();
             };
-            plan.snipe_deployed.clear();
-            plan.snipe_claimed.clear();
-            plan.snipe_assignments.clear();
-            let out = plan.exposed_defenses(battle);
-            battle.plan = Plan::Attack(plan);
+            plan.attack.snipe_deployed.clear();
+            plan.attack.snipe_claimed.clear();
+            plan.attack.snipe_assignments.clear();
+            let out = plan.attack.exposed_defenses(battle);
+            battle.plan = Plan::Playbook(plan);
             out
         };
 
