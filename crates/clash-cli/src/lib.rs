@@ -13,11 +13,9 @@ pub use clash_engine::*;
 pub use clash_plans::{armies, compile};
 pub use clash_scoring::{scoring, scouting};
 
-pub mod base_dossier;
 pub mod jobs;
 pub mod layout_cli;
 pub mod layout_rules;
-pub mod replay_html;
 pub mod th17_cli;
 
 fn text_arguments(arguments: Vec<OsString>) -> Result<Vec<String>, String> {
@@ -58,7 +56,7 @@ pub fn run(mut arguments: Vec<OsString>) -> Result<(), String> {
             println!(concat!(
                 "Clash Lab v5 — Competitive TH17 War/CWL & Ranked Base Architect\n\n",
                 "Core Commands:\n",
-                "  clash th17 <generate|mutate|batch-eval|polish|probe|audit|eval|dossier>\n",
+                "  clash th17 <generate|mutate|batch-eval|polish|probe|audit|eval>\n",
                 "  clash layout <import-rules|check|roundtrip>  Validate and inspect base layouts\n",
                 "  clash trace-job|jobs|bench-runner            Run deterministic battle jobs\n",
                 "  clash dataimport <...>                       Import static game catalog data\n",

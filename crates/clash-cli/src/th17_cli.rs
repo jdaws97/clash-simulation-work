@@ -1,4 +1,4 @@
-//! `clash th17` CLI — TH17 War/CWL Base Architect, 24h-Scout Red-Team Evaluator,
+﻿//! `clash th17` CLI â€” TH17 War/CWL Base Architect, 24h-Scout Red-Team Evaluator,
 //! Interactive HTML5 Dossier & Replay Exporter, and High-Speed Binary Tensor Bridge
 //! for the RTX 4090 PyTorch Neural Co-Evolution Pipeline.
 
@@ -12,8 +12,7 @@ use std::time::Instant;
 use clash_basesearch::audit::{audit_layout, render_ascii, ProHygieneReport};
 use clash_basesearch::genome::{ArchStyle, BaseGenome};
 use clash_basesearch::redteam::{
-    eval_battle_seed_for_army, evaluate_th17_war_cwl, ArmyTier, NeuralAttackHint, RedTeamConfig,
-    WarCwlEval, GRID_LEN,
+    evaluate_th17_war_cwl, ArmyTier, NeuralAttackHint, RedTeamConfig, WarCwlEval, GRID_LEN,
 };
 use clash_basesearch::surgery::{polish_layout, PolishConfig};
 use clash_basesearch::tensor::{encode_layout_tensors, FULL_CHANNELS, SCALAR_DIM, SIDE};
@@ -22,16 +21,9 @@ use clash_basesearch::{build_th17_base, Rng64};
 use clash_data::catalog::Catalog;
 use clash_data::json::{self, Json};
 use clash_data::wire;
-use clash_engine::setup;
 use clash_layout::model::Layout;
 use clash_layout::rules::BaseRules;
-use clash_layout::tactical::TacticalMap;
 
-use crate::base_dossier::{
-    self, ArchetypeDefenseRow, AttackerThBreakdownRow, BaseDossier, DefenseKpis, EmbeddedReplay,
-    EvidenceTier, GradeCheck, ProGradeCard, SectorVulnerability, TacticalOverlays,
-    TrajectoryHeatmaps,
-};
 use crate::default_catalog_path;
 
 fn load_catalog_and_rules(th19_dips: bool) -> Result<(Arc<Catalog>, BaseRules), String> {
@@ -285,11 +277,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "audit" => cmd_audit(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "probe" => cmd_probe(&args[1..]),
-        "dossier" => cmd_dossier(&args[1..]),
         "polish" => cmd_polish(&args[1..]),
         _ => {
             println!(concat!(
-                "Clash Lab v5 — TH17 War & CWL Base Architect\n\n",
+                "Clash Lab v5 â€” TH17 War & CWL Base Architect\n\n",
                 "Subcommands:\n",
                 "  clash th17 generate   --count N --seed S --out DIR [--style SLUG|--templates|--routes|--legacy] [--air-defense] [--crafting] [--no-eq-tower]\n",
                 "  clash th17 mutate     --parents P.jsonl --count N --seed S --out DIR [--heatmaps H.f32] [--no-eq-tower]\n",
@@ -299,8 +290,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "                        [--hidden-blitz 24] [--ranked] [--confirm] [--th19-dips] [--no-eq-tower] [--seed S] [--threads 14]\n",
         "  clash th17 probe      <layout.json> --out P.json [--air|--air-routes] [--confirm] [--ranked] [--seed S] [--threads 14]\n",
                 "  clash th17 audit      <layout.json> [--ascii] [--opening-repairs FILE.jsonl --limit N]\n",
-                "  clash th17 eval       <layout.json> [--fast|--confirm] [--ranked] [--th19-dips] [--seed S] [--threads 14] [--out R.json] [--dossier D.html]\n",
-                "  clash th17 dossier    <layout.json> --out D.html [--th19-dips] [--seed S] [--threads 14]\n",
+                "  clash th17 eval       <layout.json> [--fast|--confirm] [--ranked] [--th19-dips] [--seed S] [--threads 14] [--out R.json]\n",
             ));
             Ok(())
         }
@@ -1173,515 +1163,6 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_v3_pro_grade(audit: &ProHygieneReport, ev: &WarCwlEval) -> ProGradeCard {
-    let wall_ok = audit.wall_count == 325
-        && audit.hole_tiles == 0
-        && audit.wall_2x2_blobs == 0
-        && audit.wall_1tile_alleys == 0
-        && audit.wall_interior_stubs == 0;
-    let wall_status = if wall_ok { "pass" } else { "fail" };
-    let c1 = GradeCheck {
-        name: "Legality & Wall Hygiene".to_owned(),
-        status: wall_status.to_owned(),
-        measured: format!(
-            "{}w / {}h / {}b / {}a",
-            audit.wall_count, audit.hole_tiles, audit.wall_2x2_blobs, audit.wall_1tile_alleys
-        ),
-        target: "325w / 0h / 0b / 0a".to_owned(),
-        detail: format!(
-            "{}/325 walls, {} spawn holes, {} 2x2 blobs, {} 1-tile alleys, {} stubs.",
-            audit.wall_count,
-            audit.hole_tiles,
-            audit.wall_2x2_blobs,
-            audit.wall_1tile_alleys,
-            audit.wall_interior_stubs
-        ),
-    };
-
-    let aq_status = if audit.queen_snipeable_core_defs == 0 {
-        "pass"
-    } else {
-        "fail"
-    };
-    let c2 = GradeCheck {
-        name: "Queen 5-Tile Standoff".to_owned(),
-        status: aq_status.to_owned(),
-        measured: format!(
-            "{}/{} core",
-            audit.queen_snipeable_core_defs, audit.total_core_defs
-        ),
-        target: "≤2 AQ-snipe core".to_owned(),
-        detail: format!(
-            "{} of {} core defenses reachable by an exterior Archer Queen.",
-            audit.queen_snipeable_core_defs, audit.total_core_defs
-        ),
-    };
-
-    let fb_status = if audit.max_fireball_0invis_value <= 9.5 {
-        "pass"
-    } else if audit.max_fireball_0invis_value <= 11.5 {
-        "warn"
-    } else {
-        "fail"
-    };
-    let c3 = GradeCheck {
-        name: "0-Invis Fireball Denial".to_owned(),
-        status: fb_status.to_owned(),
-        measured: format!("{:.1}v", audit.max_fireball_0invis_value),
-        target: "≤9.5v (max 11.5v)".to_owned(),
-        detail: format!(
-            "Worst 0-invis Warden Fireball extracts {:.1} value.",
-            audit.max_fireball_0invis_value
-        ),
-    };
-
-    let cc_ga_status =
-        if !audit.cc_lureable && audit.cc_deploy_dist >= 13.5 && audit.max_arrow_ad_hits < 3 {
-            if audit.max_arrow_air_hits <= 3 {
-                "pass"
-            } else {
-                "warn"
-            }
-        } else if !audit.cc_lureable && audit.max_arrow_ad_hits < 3 {
-            "warn"
-        } else {
-            "fail"
-        };
-    let c4 = GradeCheck {
-        name: "CC Unlureable & Giant Arrow".to_owned(),
-        status: cc_ga_status.to_owned(),
-        measured: format!(
-            "{:.1}t · {} AD / {} air",
-            audit.cc_deploy_dist, audit.max_arrow_ad_hits, audit.max_arrow_air_hits
-        ),
-        target: "≥13.5t & <3 AD".to_owned(),
-        detail: format!(
-            "CC deploy distance {:.1}t ({}); worst Giant Arrow hits {} AD ({} air/key).",
-            audit.cc_deploy_dist,
-            if audit.cc_lureable {
-                "lureable"
-            } else {
-                "safe"
-            },
-            audit.max_arrow_ad_hits,
-            audit.max_arrow_air_hits
-        ),
-    };
-
-    let traps_clean = audit.max_gb_cluster_r4 <= 2
-        && audit.max_spring_cluster_r4 <= 2
-        && audit.max_ab_cluster_r4 <= 3
-        && audit.max_sam_cluster_r4 <= 3
-        && audit.airbombs_near_ad == 0;
-    let trap_status = if traps_clean && ev.deception_stars_saved >= 0.25 {
-        "pass"
-    } else if traps_clean {
-        "warn"
-    } else {
-        "fail"
-    };
-    let c5 = GradeCheck {
-        name: "Trap Spread & Ambush".to_owned(),
-        status: trap_status.to_owned(),
-        measured: format!(
-            "{}/{}/{}/{} · {:+.2}★",
-            audit.max_gb_cluster_r4,
-            audit.max_spring_cluster_r4,
-            audit.max_ab_cluster_r4,
-            audit.max_sam_cluster_r4,
-            ev.deception_stars_saved
-        ),
-        target: "≤2/2/3/3 & ≥+0.25★".to_owned(),
-        detail: format!(
-            "Max r≤4 trap clusters GB={} Sp={} AB={} SAM={}, AB near AD={}; hidden traps save {:+.2}★ ({:+.0}% 3★ prevented).",
-            audit.max_gb_cluster_r4,
-            audit.max_spring_cluster_r4,
-            audit.max_ab_cluster_r4,
-            audit.max_sam_cluster_r4,
-            audit.airbombs_near_ad,
-            ev.deception_stars_saved,
-            ev.deception_3star_prevented * 100.0
-        ),
-    };
-
-    let tank_status = if audit.interior_storages >= 3
-        && audit.interior_builder_huts >= 5
-        && audit.max_flame_flinger_value <= 8.5
-    {
-        "pass"
-    } else if audit.interior_storages >= 2 && audit.max_flame_flinger_value <= 11.0 {
-        "warn"
-    } else {
-        "fail"
-    };
-    let c6 = GradeCheck {
-        name: "Interior Tanking & FF Denial".to_owned(),
-        status: tank_status.to_owned(),
-        measured: format!(
-            "{} stor · {} BH · {:.1} FF",
-            audit.interior_storages, audit.interior_builder_huts, audit.max_flame_flinger_value
-        ),
-        target: "≥3 stor · 5 BH · ≤8.5 FF".to_owned(),
-        detail: format!(
-            "{} interior tanking storages, {}/5 interior core-repairing Builder Huts, worst Flame Flinger value {:.1}.",
-            audit.interior_storages, audit.interior_builder_huts, audit.max_flame_flinger_value
-        ),
-    };
-
-    let war_status = if ev.th17_mean_3star <= 0.35 {
-        "pass"
-    } else if ev.th17_mean_3star <= 0.50 {
-        "warn"
-    } else {
-        "fail"
-    };
-    let c7 = GradeCheck {
-        name: "TH17 Defense".to_owned(),
-        status: war_status.to_owned(),
-        measured: format!(
-            "{:.0}% 3★ · {:.2}★",
-            ev.th17_mean_3star * 100.0,
-            ev.th17_avg_stars
-        ),
-        target: "≤35% 3★ allowed".to_owned(),
-        detail: format!(
-            "TH17 mean 3★ {:.1}% ({:.2}★, {:.1}% destr, {:.0}% timefails).",
-            ev.th17_mean_3star * 100.0,
-            ev.th17_avg_stars,
-            ev.th17_avg_destruction,
-            ev.th17_timefail_rate * 100.0
-        ),
-    };
-
-    let dip_status = if ev.dip_mean_3star <= 0.55 {
-        "pass"
-    } else if ev.dip_mean_3star <= 0.75 {
-        "warn"
-    } else {
-        "fail"
-    };
-    let c8 = GradeCheck {
-        name: "TH18/19 CWL Dip Defense".to_owned(),
-        status: dip_status.to_owned(),
-        measured: format!(
-            "{:.0}% 3★ · {:.2}★",
-            ev.dip_mean_3star * 100.0,
-            ev.dip_avg_stars
-        ),
-        target: "≤55% dip 3★".to_owned(),
-        detail: format!(
-            "TH18/19 CWL Dip mean 3★ {:.1}% ({:.2}★, {:.1}% destr, {:.0}% TH survival).",
-            ev.dip_mean_3star * 100.0,
-            ev.dip_avg_stars,
-            ev.dip_avg_destruction,
-            ev.dip_th_surv * 100.0
-        ),
-    };
-
-    let checks = vec![c1, c2, c3, c4, c5, c6, c7, c8];
-    let overall_grade = ProGradeCard::letter_grade(&checks);
-    ProGradeCard {
-        overall_grade,
-        checks,
-    }
-}
-
-fn export_interactive_dossier(
-    layout: &Layout,
-    catalog: Arc<Catalog>,
-    ev: &WarCwlEval,
-    seed: u64,
-    out_html: &Path,
-) -> Result<(), String> {
-    let layout_json = layout.to_json();
-    let tmap = TacticalMap::analyze(layout, &catalog)?;
-    let overlay_json = tmap.to_overlay_json();
-    let mut overlays = TacticalOverlays::from_overlay_json(&overlay_json);
-    let audit = audit_layout(layout, &catalog);
-    overlays.pro_grade = Some(build_v3_pro_grade(&audit, ev));
-
-    // Wire REAL simulation Building Survival, Traffic Heatmap, and 5-channel Trajectory Heatmaps!
-    overlays.building_survival = ev.building_survival.clone();
-    let ground_f64: Vec<f64> = ev.ground_heat.iter().map(|&v| f64::from(v)).collect();
-    let air_f64: Vec<f64> = ev.air_heat.iter().map(|&v| f64::from(v)).collect();
-    let rc_f64: Vec<f64> = ev.rc_charge_heat.iter().map(|&v| f64::from(v)).collect();
-    let healer_f64: Vec<f64> = ev.healer_heat.iter().map(|&v| f64::from(v)).collect();
-    let tome_f64: Vec<f64> = ev.tome_expiry_heat.iter().map(|&v| f64::from(v)).collect();
-    overlays.traffic = TrajectoryHeatmaps::from_combined_dense_grids(&ground_f64, &air_f64, 420);
-    overlays.trajectories = TrajectoryHeatmaps {
-        rc_charge: TrajectoryHeatmaps::from_dense_grid(&rc_f64, 260),
-        ground_core: TrajectoryHeatmaps::from_dense_grid(&ground_f64, 300),
-        blimp_air: TrajectoryHeatmaps::from_dense_grid(&air_f64, 300),
-        healer: TrajectoryHeatmaps::from_dense_grid(&healer_f64, 240),
-        post_tome: TrajectoryHeatmaps::from_dense_grid(&tome_f64, 240),
-        wb_target_walls: ev.wb_target_walls.clone(),
-    };
-
-    // Embed 1 exact-seed representative HTML5 replay for EVERY army in the scorecard!
-    // Uses the exact `eval_battle_seed(seed, idx, row.rep_seed_idx)` evaluated in `evaluate_th17_war_cwl`
-    // so every replay matches the scorecard row's actual battle result.
-    let mut replays = Vec::with_capacity(ev.per_army.len());
-    let mut army_replay_idx: Vec<Vec<usize>> = vec![Vec::new(); ev.per_army.len()];
-    for (idx, row) in ev.per_army.iter().enumerate() {
-        let _atk_th = match row.tier {
-            ArmyTier::Th17War => 17,
-            ArmyTier::Th18Dip => 18,
-            ArmyTier::Th19Dip => 19,
-        };
-        let cat = match row.tier {
-            ArmyTier::Th17War => {
-                if row.three_star_rate >= 0.5 {
-                    "TH17 Counter"
-                } else {
-                    "TH17 Hold"
-                }
-            }
-            ArmyTier::Th18Dip => {
-                if row.three_star_rate >= 0.5 {
-                    "TH18 Dip"
-                } else {
-                    "TH18 Hold"
-                }
-            }
-            ArmyTier::Th19Dip => {
-                if row.three_star_rate >= 0.5 {
-                    "TH19 Dip"
-                } else {
-                    "TH19 Hold"
-                }
-            }
-        };
-        let eseed = eval_battle_seed_for_army(seed, &row.army_id, row.rep_seed_idx);
-        // Defender TH is always 17; attacker TH (17/18/19) comes from `row.chosen_plan.town_hall`!
-        let opts = Json::Obj(vec![
-            ("seed".into(), Json::Num(eseed as f64)),
-            ("town_hall".into(), Json::Num(17.0)),
-            (
-                "battle_mode".into(),
-                Json::Str(if ev.ranked { "ranked" } else { "war" }.into()),
-            ),
-        ]);
-        {
-            let mut battle =
-                setup::build(&layout_json, &row.chosen_plan, &opts, Arc::clone(&catalog))
-                    .map_err(|e| format!("replay {}: {e:?}", row.army_id))?;
-            let (res, trace) = battle.run_with_replay(&row.army_id, &layout.name);
-            let trace_json = json::parse(&trace.to_json())
-                .map_err(|e| format!("parse replay trace json: {e}"))?;
-            let label = EmbeddedReplay::format_summary_label(
-                cat,
-                &row.army_id,
-                res.stars,
-                res.destruction as f64,
-                Some(res.time),
-            );
-            let rep_i = replays.len();
-            replays.push(EmbeddedReplay {
-                label,
-                category: cat.to_owned(),
-                base_label: layout.name.clone(),
-                trace: trace_json,
-            });
-            army_replay_idx[idx].push(rep_i);
-        }
-    }
-
-    let matchups: Vec<ArchetypeDefenseRow> = ev
-        .per_army
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| ArchetypeDefenseRow {
-            archetype: format!(
-                "{} [{}]",
-                r.army_id,
-                match r.tier {
-                    ArmyTier::Th17War => "TH17",
-                    ArmyTier::Th18Dip => "TH18 Dip",
-                    ArmyTier::Th19Dip => "TH19 Dip",
-                }
-            ),
-            battles: ev.eval_seeds,
-            three_star_rate: r.three_star_rate,
-            avg_stars: r.avg_stars,
-            avg_destruction: r.avg_destruction,
-            timefail_rate: r.timefail_rate,
-            defender_trophies: r.defender_trophies,
-            ci95_low: None,
-            ci95_high: None,
-            replay_indices: army_replay_idx[idx].clone(),
-        })
-        .collect();
-
-    let sector_vulnerabilities: Vec<SectorVulnerability> = ev
-        .sector_vuln
-        .iter()
-        .map(|(label, p3, dest, battles)| SectorVulnerability {
-            label: label.clone(),
-            three_star_rate: *p3,
-            avg_destruction: *dest,
-            battles: *battles,
-        })
-        .collect();
-
-    let th17_armies = ev
-        .per_army
-        .iter()
-        .filter(|r| r.tier == ArmyTier::Th17War)
-        .count();
-    let th18_rows: Vec<_> = ev
-        .per_army
-        .iter()
-        .filter(|r| r.tier == ArmyTier::Th18Dip)
-        .collect();
-    let th19_rows: Vec<_> = ev
-        .per_army
-        .iter()
-        .filter(|r| r.tier == ArmyTier::Th19Dip)
-        .collect();
-    let mut th_breakdown = vec![AttackerThBreakdownRow {
-        attacker_th: 17,
-        label: "TH17 Same-TH".to_owned(),
-        battles: th17_armies * ev.eval_seeds,
-        three_star_rate: ev.th17_mean_3star,
-        avg_stars: ev.th17_avg_stars,
-        avg_destruction: ev.th17_avg_destruction,
-        th_survival_rate: ev.th17_th_surv,
-        one_star_or_less_rate: ev.th17_one_star_or_less,
-    }];
-    if !th18_rows.is_empty() {
-        let n = th18_rows.len() as f64;
-        th_breakdown.push(AttackerThBreakdownRow {
-            attacker_th: 18,
-            label: "TH18 CWL Dip".to_owned(),
-            battles: th18_rows.len() * ev.eval_seeds,
-            three_star_rate: th18_rows.iter().map(|r| r.three_star_rate).sum::<f64>() / n,
-            avg_stars: th18_rows.iter().map(|r| r.avg_stars).sum::<f64>() / n,
-            avg_destruction: th18_rows.iter().map(|r| r.avg_destruction).sum::<f64>() / n,
-            th_survival_rate: 1.0 - th18_rows.iter().map(|r| r.th_kill_rate).sum::<f64>() / n,
-            one_star_or_less_rate: th18_rows
-                .iter()
-                .map(|r| r.one_star_or_less_rate)
-                .sum::<f64>()
-                / n,
-        });
-    }
-    if !th19_rows.is_empty() {
-        let n = th19_rows.len() as f64;
-        th_breakdown.push(AttackerThBreakdownRow {
-            attacker_th: 19,
-            label: "TH19 CWL Dip".to_owned(),
-            battles: th19_rows.len() * ev.eval_seeds,
-            three_star_rate: th19_rows.iter().map(|r| r.three_star_rate).sum::<f64>() / n,
-            avg_stars: th19_rows.iter().map(|r| r.avg_stars).sum::<f64>() / n,
-            avg_destruction: th19_rows.iter().map(|r| r.avg_destruction).sum::<f64>() / n,
-            th_survival_rate: 1.0 - th19_rows.iter().map(|r| r.th_kill_rate).sum::<f64>() / n,
-            one_star_or_less_rate: th19_rows
-                .iter()
-                .map(|r| r.one_star_or_less_rate)
-                .sum::<f64>()
-                / n,
-        });
-    }
-
-    let mut weaknesses: Vec<String> = Vec::new();
-    for r in &ev.per_army {
-        if r.tier == ArmyTier::Th17War && r.three_star_rate >= 0.50 {
-            weaknesses.push(format!(
-                "TH17 vulnerable vs {}: {:.0}% 3★ ({:.2}★, {:.1}% destr)",
-                r.army_id,
-                r.three_star_rate * 100.0,
-                r.avg_stars,
-                r.avg_destruction
-            ));
-        } else if r.tier.is_dip() && r.three_star_rate >= 0.75 {
-            weaknesses.push(format!(
-                "{} Dip threat — {}: {:.0}% 3★ ({:.2}★, {:.1}% destr)",
-                if r.tier == ArmyTier::Th19Dip {
-                    "TH19"
-                } else {
-                    "TH18"
-                },
-                r.army_id,
-                r.three_star_rate * 100.0,
-                r.avg_stars,
-                r.avg_destruction
-            ));
-        }
-    }
-    if weaknesses.is_empty() {
-        weaknesses
-            .push("No TH17 army exceeded 50% 3★; watch top TH18/19 air dips in CWL.".to_owned());
-    }
-
-    let dossier = BaseDossier {
-        name: layout.name.clone(),
-        subtitle: format!("TH17 {} | TH17 triples {:.1}% | Higher TH triples {:.1}%", if ev.ranked {"Ranked"} else {"War / CWL"}, ev.th17_mean_3star*100.0,ev.dip_mean_3star*100.0),
-        archetype: "v3 TH17 War/CWL Architect".to_owned(),
-        town_hall: 17,
-        mode: if ev.ranked {"ranked"} else {"cwl"}.to_owned(),
-        modifier: None,
-        evidence: EvidenceTier::SyntheticModel {
-            note: format!(
-                "Traditional armies, simulated ({} battles = {} seeds/army, visible-only scouting, Thrower/Dragon/Super-Bowler meta).",
-                ev.per_army.len() * ev.eval_seeds,
-                ev.eval_seeds
-            ),
-        },
-        layout: layout_json,
-        kpis: DefenseKpis {
-            defender_trophies: ev.defender_trophies,
-            three_star_allowed: ev.th17_mean_3star,
-            avg_stars: ev.th17_avg_stars,
-            avg_destruction: ev.th17_avg_destruction,
-            th_survival_rate: ev.th17_th_surv,
-            one_star_or_less_rate: ev.th17_one_star_or_less,
-            timefail_force_rate: ev.th17_timefail_rate,
-            worst_archetype: ev.th17_worst_army.clone(),
-            worst_archetype_three_star: ev.th17_worst_3star,
-            worst_archetype_th_kill: Some(
-                ev.per_army
-                    .iter()
-                    .filter(|r| r.tier == ArmyTier::Th17War)
-                    .map(|r| r.th_kill_rate)
-                    .fold(0.0_f64, f64::max),
-            ),
-            total_battles: ev.per_army.len() * ev.eval_seeds,
-        },
-        overlays,
-        sector_vulnerabilities,
-        archetype_matchups: matchups,
-        strengths: vec![
-            format!(
-                "TH17 counters: worst 3★ = {:.0}% ({}), top-3 3★ = {:.0}%, mean 3★ = {:.1}%",
-                ev.th17_worst_3star * 100.0,
-                ev.th17_worst_army,
-                ev.th17_top3_3star * 100.0,
-                ev.th17_mean_3star * 100.0,
-            ),
-            format!(
-                "TH18/19 CWL Dip Defense: dip 3★ = {:.1}%, dip avg stars = {:.2}, TH survival = {:.0}%",
-                ev.dip_mean_3star * 100.0,
-                ev.dip_avg_stars,
-                ev.dip_th_surv * 100.0
-            ),
-            format!(
-                "Hidden-Trap Deception Ambush: {:+.2} stars saved ({:+.0}% 3★ prevented vs trap-stripped twin)",
-                ev.deception_stars_saved,
-                ev.deception_3star_prevented * 100.0
-            ),
-        ],
-        weaknesses,
-        setup_notes: vec![("Notes".to_owned(), layout.notes.clone())],
-        replays,
-        comparison: None,
-        mechanism_audit: None,
-        attacker_th_breakdown: th_breakdown,
-        th19_preview_note: None,
-    };
-    base_dossier::write_base_dossier_html(&dossier, out_html)?;
-    Ok(())
-}
-
 fn cmd_probe(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("probe requires layout.json")?;
     let out = flag_str(args, "--out").ok_or("probe requires --out P.json")?;
@@ -1820,26 +1301,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         let j = eval_to_json(&layout.name, "custom", &ev);
         fs::write(out_json, wire::encode(&j)).map_err(|e| format!("write {out_json}: {e}"))?;
     }
-    if let Some(dossier_path) = flag_str(args, "--dossier") {
-        export_interactive_dossier(
-            &layout,
-            Arc::clone(&catalog),
-            &ev,
-            seed,
-            Path::new(dossier_path),
-        )?;
-        println!("Wrote interactive HTML5 dossier + replays -> {dossier_path}");
-    }
     Ok(())
-}
-
-fn cmd_dossier(args: &[String]) -> Result<(), String> {
-    let mut forwarded = args.to_vec();
-    if let Some(pos) = forwarded.iter().position(|a| a == "--out") {
-        forwarded[pos] = "--dossier".to_owned();
-    }
-    forwarded.push("--confirm".to_owned());
-    cmd_eval(&forwarded)
 }
 
 fn cmd_polish(args: &[String]) -> Result<(), String> {
@@ -1946,18 +1408,10 @@ fn cmd_polish(args: &[String]) -> Result<(), String> {
         let j = eval_to_json(&res.layout.name, "polished", &ev);
         fs::write(&rep_path, wire::encode(&j))
             .map_err(|e| format!("write {}: {e}", rep_path.display()))?;
-        let dossier_path = out_dir.join("confirmed_dossier.html");
-        export_interactive_dossier(
-            &res.layout,
-            Arc::clone(&catalog),
-            &ev,
-            confirm_seed,
-            &dossier_path,
-        )?;
         println!(
-            "Saved polished layout -> {} | dossier -> {}",
+            "Saved polished layout -> {} | report -> {}",
             layout_path.display(),
-            dossier_path.display()
+            rep_path.display()
         );
     } else {
         println!("Saved polished layout -> {}", layout_path.display());

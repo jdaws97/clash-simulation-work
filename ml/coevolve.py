@@ -772,7 +772,6 @@ def main() -> None:
     for ci, (cid, cand) in enumerate(confirm_pool):
         lay_out = out_dir / f"candidate_{ci}_{cid}.json"
         rep_out = out_dir / f"report_{ci}_{cid}.json"
-        dos_out = out_dir / f"dossier_{ci}_{cid}.html"
         lay_out.write_text(json.dumps(cand["layout"], indent=2), encoding="utf-8")
         eval_cmd = [
             str(clash_bin),
@@ -786,8 +785,6 @@ def main() -> None:
             str(args.threads),
             "--out",
             str(rep_out),
-            "--dossier",
-            str(dos_out),
         ]
         if ranked_mode:
             eval_cmd.append("--ranked")
@@ -802,7 +799,6 @@ def main() -> None:
                 "id": cid,
                 "layout_file": str(lay_out),
                 "report_file": str(rep_out),
-                "dossier_file": str(dos_out),
                 "audit": cand["audit"],
                 "confirmed": rep,
             }
@@ -816,9 +812,6 @@ def main() -> None:
         )
         (out_dir / f"champion_{args.mode}_report.json").write_text(
             Path(champ["report_file"]).read_text(encoding="utf-8"), encoding="utf-8"
-        )
-        (out_dir / f"champion_{args.mode}_dossier.html").write_text(
-            Path(champ["dossier_file"]).read_text(encoding="utf-8"), encoding="utf-8"
         )
         print(
             f"\n=> CROWNED {args.mode.upper()} CHAMPION: {champ['id']} ({champ['style']}) | "
