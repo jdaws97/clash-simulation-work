@@ -1,6 +1,3 @@
-use std::fmt::Write as FmtWrite;
-// Shared wire helpers and SHA-256; no dependency on Python or network services.
-
 use std::path::{Path, PathBuf};
 
 use crate::json::{self, Json};
@@ -275,59 +272,9 @@ pub fn canonical(source: &str) -> Result<String, String> {
     value(source.as_bytes(), &mut 0)
 }
 
-/// Shared JSON serialization preserves the original wire representation.
-/// Python's float repr provides round trips including signed zero.
+/// Shared JSON serialization backed by `serde_json`.
 pub fn to_json(value: &Json) -> String {
-    fn write_string(out: &mut String, value: &str) {
-        out.push('"');
-        for character in value.chars() {
-            match character {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                character if character < '\u{20}' => {
-                    write!(out, "\\u{:04x}", character as u32).expect("string write");
-                }
-                character => out.push(character),
-            }
-        }
-        out.push('"');
-    }
-    fn write_value(out: &mut String, value: &Json) {
-        match value {
-            Json::Null => out.push_str("null"),
-            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Json::Num(value) => out.push_str(&crate::float::py_float_repr(*value)),
-            Json::Str(value) => write_string(out, value),
-            Json::Arr(values) => {
-                out.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_value(out, value);
-                }
-                out.push(']');
-            }
-            Json::Obj(values) => {
-                out.push('{');
-                for (index, (key, value)) in values.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_string(out, key);
-                    out.push(':');
-                    write_value(out, value);
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut out = String::new();
-    write_value(&mut out, value);
-    out
+    serde_json::to_string(value).expect("Json serialization")
 }
 
 #[cfg(test)]

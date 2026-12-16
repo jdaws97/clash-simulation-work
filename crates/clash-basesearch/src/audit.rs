@@ -19,7 +19,7 @@ use clash_layout::tactical::TacticalMap;
 
 use crate::genome::VILLAGE;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ProHygieneReport {
     pub wall_count: usize,
     pub hole_tiles: usize,

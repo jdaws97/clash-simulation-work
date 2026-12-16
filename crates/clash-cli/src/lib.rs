@@ -1,4 +1,4 @@
-//! Command dispatch for the Clash-Lab v3 TH17 War/CWL Base Architect CLI.
+//! Command dispatch for Clash Lab (`clash` CLI) powered by `clap`.
 
 #![forbid(unsafe_code)]
 
@@ -6,6 +6,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
 
 pub use clash_basesearch as basesearch;
 pub use clash_data::catalog::Catalog;
@@ -18,15 +20,50 @@ pub mod layout_cli;
 pub mod layout_rules;
 pub mod th17_cli;
 
-fn text_arguments(arguments: Vec<OsString>) -> Result<Vec<String>, String> {
-    arguments
-        .into_iter()
-        .map(|argument| {
-            argument
-                .into_string()
-                .map_err(|_| "tool arguments must be valid UTF-8".to_owned())
-        })
-        .collect()
+#[derive(Parser, Debug)]
+#[command(
+    name = "clash",
+    about = "Clash Lab — Deterministic Clash of Clans Simulator & Base/Army Architect"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// TH17 base generation, mutation, evaluation, probing, auditing, and polishing
+    Th17 {
+        #[command(subcommand)]
+        cmd: th17_cli::Th17Cmd,
+    },
+    /// Validate and inspect base layouts (import-rules|check|roundtrip)
+    Layout {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<PathBuf>,
+    },
+    /// Import static game catalog data
+    Dataimport {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run deterministic battle jobs from JSONL
+    Jobs {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<PathBuf>,
+    },
+    /// Benchmark battle runner throughput
+    #[command(name = "bench-runner")]
+    BenchRunner {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<PathBuf>,
+    },
+    /// Emit a single deterministic battle trace
+    #[command(name = "trace-job")]
+    TraceJob {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<PathBuf>,
+    },
 }
 
 pub fn default_catalog_path() -> PathBuf {
@@ -49,44 +86,37 @@ pub fn load_default_catalog() -> Result<(Arc<Catalog>, PathBuf), String> {
     Ok((catalog, path))
 }
 
-pub fn run(mut arguments: Vec<OsString>) -> Result<(), String> {
-    let command = arguments.first().and_then(|value| value.to_str());
-    match command {
-        Some("--help" | "-h" | "help") | None => {
-            println!(concat!(
-                "Clash Lab v5 — Competitive TH17 War/CWL & Ranked Base Architect\n\n",
-                "Core Commands:\n",
-                "  clash th17 <generate|mutate|batch-eval|polish|probe|audit|eval>\n",
-                "  clash layout <import-rules|check|roundtrip>  Validate and inspect base layouts\n",
-                "  clash trace-job|jobs|bench-runner            Run deterministic battle jobs\n",
-                "  clash dataimport <...>                       Import static game catalog data\n",
-            ));
-            Ok(())
+pub fn run(arguments: Vec<OsString>) -> Result<(), String> {
+    let argv = std::iter::once(OsString::from("clash")).chain(arguments);
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.use_stderr() {
+                return Err(err.to_string());
+            }
+            print!("{err}");
+            return Ok(());
         }
-        Some("th17") => {
-            arguments.remove(0);
-            th17_cli::run(&text_arguments(arguments)?)
-        }
-        Some("layout") => {
-            arguments.remove(0);
-            let paths: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+    };
+    match cli.command {
+        Command::Th17 { cmd } => th17_cli::run_cmd(cmd),
+        Command::Layout { args } => {
             let (catalog, catalog_path) = load_default_catalog()?;
-            layout_cli::command(&paths, catalog, &catalog_path)
+            layout_cli::command(&args, catalog, &catalog_path)
         }
-        Some("dataimport") => {
-            arguments.remove(0);
-            clash_dataimport::cli(&text_arguments(arguments)?)
-        }
-        Some("jobs" | "bench-runner" | "trace-job") => {
-            let cmd = command.unwrap().to_owned();
-            arguments.remove(0);
-            let paths: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+        Command::Dataimport { args } => clash_dataimport::cli(&args),
+        Command::Jobs { args } => {
             let (catalog, _) = load_default_catalog()?;
-            jobs::command(&cmd, &paths, catalog)
+            jobs::command("jobs", &args, catalog)
         }
-        Some(other) => Err(format!(
-            "unknown command '{other}'; run `clash --help` for available commands"
-        )),
+        Command::BenchRunner { args } => {
+            let (catalog, _) = load_default_catalog()?;
+            jobs::command("bench-runner", &args, catalog)
+        }
+        Command::TraceJob { args } => {
+            let (catalog, _) = load_default_catalog()?;
+            jobs::command("trace-job", &args, catalog)
+        }
     }
 }
 

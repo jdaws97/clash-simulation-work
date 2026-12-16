@@ -299,22 +299,12 @@ fn evaluate_air(
     )
     .map_err(|e| format!("air probe layout: {e:?}"))?;
     let eval_seeds = result.eval_seeds;
-    let chunk = result.per_army.len().div_ceil(cfg.threads.max(1));
-    std::thread::scope(|scope| -> Result<(), String> {
-        let mut handles = Vec::new();
-        let compiled = &compiled;
-        for rows in result.per_army.chunks_mut(chunk) {
-            handles.push(scope.spawn(move || -> Result<(), String> {
-                for row in rows {
-                    air_trials(row, compiled, cfg, eval_seeds, routes)?;
-                }
-                Ok(())
-            }));
-        }
-        for handle in handles {
-            handle.join().map_err(|_| "air trial worker panicked")??;
-        }
-        Ok(())
+    super::run_in_pool(cfg.threads, || {
+        use rayon::prelude::*;
+        result
+            .per_army
+            .par_iter_mut()
+            .try_for_each(|row| air_trials(row, &compiled, cfg, eval_seeds, routes))
     })?;
     Ok(result)
 }

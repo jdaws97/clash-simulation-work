@@ -17,6 +17,21 @@ use clash_plans::meta_v2;
 use clash_plans::tactical::{synthesize_tactical_plans, TacticalSkillTier};
 use clash_scoring::scoring::defender_trophies;
 use clash_scoring::scouting::hidden_sample;
+use rayon::prelude::*;
+
+pub(crate) fn run_in_pool<T: Send>(
+    threads: usize,
+    f: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
+    if threads <= 1 {
+        return f();
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| format!("rayon pool: {e}"))?
+        .install(f)
+}
 
 use crate::genome::VILLAGE;
 mod air_route;
@@ -765,45 +780,17 @@ fn evaluate_roster(
                 Ok((ai, plans, housing))
             };
 
-        let mut army_candidates: Vec<(usize, Vec<Json>, Json)> =
-            if cfg.threads > 1 && roster.len() > 1 {
-                let next_ai = std::sync::atomic::AtomicUsize::new(0);
-                let out_mutex = std::sync::Mutex::new(Vec::with_capacity(roster.len()));
-                let n_workers = cfg.threads.clamp(1, roster.len());
-                std::thread::scope(|scope| -> Result<(), String> {
-                    let mut handles = Vec::with_capacity(n_workers);
-                    for _ in 0..n_workers {
-                        handles.push(scope.spawn(|| -> Result<(), String> {
-                            loop {
-                                let ai = next_ai.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if ai >= roster.len() {
-                                    break;
-                                }
-                                let item = synth_one(ai, &roster[ai])?;
-                                out_mutex.lock().unwrap().push(item);
-                            }
-                            Ok(())
-                        }));
-                    }
-                    for h in handles {
-                        h.join().map_err(|_| "plan synthesis worker panicked")??;
-                    }
-                    Ok(())
-                })?;
-                let mut items = out_mutex.into_inner().unwrap();
-                items.sort_by_key(|(ai, _, _)| *ai);
-                items
-            } else {
-                let mut items = Vec::with_capacity(roster.len());
-                for (ai, army) in roster.iter().enumerate() {
-                    items.push(synth_one(ai, army)?);
-                }
-                items
-            };
+        let mut army_candidates: Vec<(usize, Vec<Json>, Json)> = run_in_pool(cfg.threads, || {
+            roster
+                .par_iter()
+                .enumerate()
+                .map(|(ai, army)| synth_one(ai, army))
+                .collect()
+        })?;
 
-        // Stage 1: Fine-grained battle-level work-stealing across ALL (army, plan, scout_sample)
-        // battles! Schedule heavier ground armies before faster air armies (LPT) to minimize
-        // tail stragglers while aggregating deterministically in exact (ai, pi, si) order.
+        // Stage 1: Fine-grained battle-level work-stealing via rayon across ALL
+        // (army, plan, scout_sample) battles! Schedule heavier ground armies first
+        // while aggregating deterministically in exact (ai, pi, si) order.
         #[derive(Clone, Copy)]
         struct ScoutTask {
             slot: usize,
@@ -841,53 +828,27 @@ fn evaluate_roster(
         scout_tasks_heavy.extend(scout_tasks_light);
         let scout_tasks = scout_tasks_heavy;
 
-        let scout_raw_mutex: std::sync::Mutex<Vec<(usize, usize, f64, f64)>> =
-            std::sync::Mutex::new(Vec::with_capacity(total_scout_slots));
-        {
-            let worker_count = cfg.threads.clamp(1, scout_tasks.len().max(1));
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let tasks_ref = &scout_tasks;
-            let roster_ref = roster;
-            let cands_ref = &army_candidates;
-            let sc_ref = &scout_compiled;
-            std::thread::scope(|scope| -> Result<(), String> {
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    handles.push(scope.spawn(|| -> Result<(), String> {
-                        let mut local = Vec::new();
-                        loop {
-                            let ti = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if ti >= tasks_ref.len() {
-                                break;
-                            }
-                            let task = tasks_ref[ti];
-                            let army = &roster_ref[task.ai];
-                            let plan = &cands_ref[task.ai].1[task.pi];
-                            let sseed = cfg
-                                .seed
-                                .wrapping_add(task.arch_slot * 131 + task.si as u64 * 7);
-                            let opts = make_battle_options(sseed, cfg.ranked);
-                            let mut b = setup::build_compiled(&sc_ref[task.si], plan, &opts)
-                                .map_err(|e| {
-                                    format!("{} scout {} plan {}: {e:?}", army.id, task.si, task.pi)
-                                })?;
-                            let res = b.run();
-                            local.push((task.slot, res.stars, res.destruction as f64, res.time));
-                        }
-                        if !local.is_empty() {
-                            scout_raw_mutex.lock().unwrap().extend(local);
-                        }
-                        Ok(())
-                    }));
-                }
-                for h in handles {
-                    h.join().map_err(|_| "scout worker panicked")??;
-                }
-                Ok(())
-            })?;
-        }
+        let scout_raw: Vec<(usize, usize, f64, f64)> = run_in_pool(cfg.threads, || {
+            scout_tasks
+                .par_iter()
+                .map(|&task| {
+                    let army = &roster[task.ai];
+                    let plan = &army_candidates[task.ai].1[task.pi];
+                    let sseed = cfg
+                        .seed
+                        .wrapping_add(task.arch_slot * 131 + task.si as u64 * 7);
+                    let opts = make_battle_options(sseed, cfg.ranked);
+                    let mut b = setup::build_compiled(&scout_compiled[task.si], plan, &opts)
+                        .map_err(|e| {
+                            format!("{} scout {} plan {}: {e:?}", army.id, task.si, task.pi)
+                        })?;
+                    let res = b.run();
+                    Ok((task.slot, res.stars, res.destruction as f64, res.time))
+                })
+                .collect()
+        })?;
         let mut scout_outcomes_flat = vec![(0usize, 0.0_f64, 0.0_f64); total_scout_slots];
-        for (slot, stars, dest, time) in scout_raw_mutex.into_inner().unwrap() {
+        for (slot, stars, dest, time) in scout_raw {
             scout_outcomes_flat[slot] = (stars, dest, time);
         }
 
@@ -968,110 +929,88 @@ fn evaluate_roster(
     eval_tasks_heavy.extend(eval_tasks_light);
     let eval_tasks = eval_tasks_heavy;
 
-    let real_out_mutex: std::sync::Mutex<Vec<RealBattleOut>> =
-        std::sync::Mutex::new(Vec::with_capacity(roster.len() * n_eval));
-    let notrap_out_mutex: std::sync::Mutex<Vec<(usize, usize, usize)>> =
-        std::sync::Mutex::new(Vec::with_capacity(if run_deception {
-            roster.len() * n_dec
-        } else {
-            0
-        }));
-
-    {
-        let worker_count = cfg.threads.clamp(1, eval_tasks.len().max(1));
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let tasks_ref = &eval_tasks;
-        let roster_ref = roster;
-        let plans_ref = &chosen_plans;
-        let real_ref = &compiled_real;
-        let nt_ref = compiled_notrap.as_ref();
-        std::thread::scope(|scope| -> Result<(), String> {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                handles.push(scope.spawn(|| -> Result<(), String> {
-                    loop {
-                        let ti = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if ti >= tasks_ref.len() {
-                            break;
-                        }
-                        match tasks_ref[ti] {
-                            EvalTask::Real { ai, ei } => {
-                                let army = &roster_ref[ai];
-                                let eseed = eval_battle_seed_for_army(cfg.seed, &army.id, ei);
-                                let opts = make_battle_options(eseed, cfg.ranked);
-                                let mut battle =
-                                    setup::build_compiled(real_ref, &plans_ref[ai], &opts)
-                                        .map_err(|e| {
-                                            format!("{} evaluation {ei}: {e:?}", army.id)
-                                        })?;
-                                let (res, tel) = battle.run_with_telemetry();
-                                let trophies =
-                                    defender_trophies(res.stars as i64, res.destruction as f64)
-                                        as f64;
-                                let (unused_spells, undeployed_units, battle_trace) =
-                                    if let clash_engine::state::Plan::Playbook(p) = &battle.plan {
-                                        let tr = if trace {
-                                            Some(probes::battle_trace(
-                                                &battle,
-                                                &tel,
-                                                p,
-                                                ei,
-                                                res.time,
-                                                res.stars,
-                                                res.destruction as f64,
-                                            ))
-                                        } else {
-                                            None
-                                        };
-                                        let us =
-                                            p.attack.stock.iter().map(|s| s.remaining).sum::<i64>()
-                                                as f64;
-                                        let uu =
-                                            p.inventory.iter().map(|(_, n)| *n).sum::<i64>() as f64;
-                                        (us, uu, tr)
-                                    } else {
-                                        return Err(format!("{} expected Playbook", army.id));
-                                    };
-                                real_out_mutex.lock().unwrap().push(RealBattleOut {
-                                    ai,
-                                    ei,
-                                    stars: res.stars,
-                                    destruction: res.destruction as f64,
-                                    th_destroyed: res.th_destroyed,
-                                    time: res.time,
-                                    units_left: res.units_left,
-                                    trophies,
-                                    unused_spells,
-                                    undeployed_units,
-                                    trace: battle_trace,
-                                    tel,
-                                });
-                            }
-                            EvalTask::NoTrap { ai, ei } => {
-                                let army = &roster_ref[ai];
-                                let nt = nt_ref.expect("compiled_notrap");
-                                let eseed = eval_battle_seed_for_army(cfg.seed, &army.id, ei);
-                                let opts = make_battle_options(eseed, cfg.ranked);
-                                let mut b = setup::build_compiled(nt, &plans_ref[ai], &opts)
-                                    .map_err(|e| format!("{} ablation {ei}: {e:?}", army.id))?;
-                                let r = b.run();
-                                notrap_out_mutex.lock().unwrap().push((ai, ei, r.stars));
-                            }
-                        }
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join().map_err(|_| "simulation worker panicked")??;
-            }
-            Ok(())
-        })?;
+    enum EvalOut {
+        Real(Box<RealBattleOut>),
+        NoTrap(usize, usize, usize),
     }
 
-    let mut real_outs = real_out_mutex.into_inner().unwrap();
+    let eval_raw: Vec<EvalOut> = run_in_pool(cfg.threads, || {
+        eval_tasks
+            .par_iter()
+            .map(|&task| match task {
+                EvalTask::Real { ai, ei } => {
+                    let army = &roster[ai];
+                    let eseed = eval_battle_seed_for_army(cfg.seed, &army.id, ei);
+                    let opts = make_battle_options(eseed, cfg.ranked);
+                    let mut battle =
+                        setup::build_compiled(&compiled_real, &chosen_plans[ai], &opts)
+                            .map_err(|e| format!("{} evaluation {ei}: {e:?}", army.id))?;
+                    let (res, tel) = battle.run_with_telemetry();
+                    let trophies =
+                        defender_trophies(res.stars as i64, res.destruction as f64) as f64;
+                    let (unused_spells, undeployed_units, battle_trace) =
+                        if let clash_engine::state::Plan::Playbook(p) = &battle.plan {
+                            let tr = if trace {
+                                Some(probes::battle_trace(
+                                    &battle,
+                                    &tel,
+                                    p,
+                                    ei,
+                                    res.time,
+                                    res.stars,
+                                    res.destruction as f64,
+                                ))
+                            } else {
+                                None
+                            };
+                            let us = p.attack.stock.iter().map(|s| s.remaining).sum::<i64>() as f64;
+                            let uu = p.inventory.iter().map(|(_, n)| *n).sum::<i64>() as f64;
+                            (us, uu, tr)
+                        } else {
+                            return Err(format!("{} expected Playbook", army.id));
+                        };
+                    Ok(EvalOut::Real(Box::new(RealBattleOut {
+                        ai,
+                        ei,
+                        stars: res.stars,
+                        destruction: res.destruction as f64,
+                        th_destroyed: res.th_destroyed,
+                        time: res.time,
+                        units_left: res.units_left,
+                        trophies,
+                        unused_spells,
+                        undeployed_units,
+                        trace: battle_trace,
+                        tel,
+                    })))
+                }
+                EvalTask::NoTrap { ai, ei } => {
+                    let army = &roster[ai];
+                    let nt = compiled_notrap.as_ref().expect("compiled_notrap");
+                    let eseed = eval_battle_seed_for_army(cfg.seed, &army.id, ei);
+                    let opts = make_battle_options(eseed, cfg.ranked);
+                    let mut b = setup::build_compiled(nt, &chosen_plans[ai], &opts)
+                        .map_err(|e| format!("{} ablation {ei}: {e:?}", army.id))?;
+                    let r = b.run();
+                    Ok(EvalOut::NoTrap(ai, ei, r.stars))
+                }
+            })
+            .collect()
+    })?;
+
+    let mut real_outs = Vec::with_capacity(roster.len() * n_eval);
+    let mut notrap_outs = Vec::with_capacity(if run_deception {
+        roster.len() * n_dec
+    } else {
+        0
+    });
+    for item in eval_raw {
+        match item {
+            EvalOut::Real(r) => real_outs.push(*r),
+            EvalOut::NoTrap(ai, ei, stars) => notrap_outs.push((ai, ei, stars)),
+        }
+    }
     real_outs.sort_by_key(|o| (o.ai, o.ei));
-    let mut notrap_outs = notrap_out_mutex.into_inner().unwrap();
     notrap_outs.sort_by_key(|&(ai, ei, _)| (ai, ei));
 
     let mut real_iter = real_outs.into_iter().peekable();

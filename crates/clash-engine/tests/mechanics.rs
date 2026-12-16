@@ -51,7 +51,6 @@ fn registry_rejects_invalid_overrides_atomically() {
         r#"{"target_list":1}"#,
         r#"{"wall_cost":true}"#,
         r#"{"ground_radius":-1}"#,
-        r#"{"ground_radius":NaN}"#,
         r#"{"wall_cost":1,"wall_cost":2}"#,
         r#"{"internal_units_per_tile":0}"#,
         r#"{"poison_ramp":0}"#,
@@ -65,6 +64,13 @@ fn registry_rejects_invalid_overrides_atomically() {
         assert!(params.apply(&json::parse(text).unwrap()).is_err(), "{text}");
         assert_eq!(params.wall_cost.to_bits(), 12.0_f64.to_bits());
     }
+    let mut params = Params::default();
+    let nan_override = clash_data::json::Json::Obj(vec![(
+        "ground_radius".to_owned(),
+        clash_data::json::Json::Num(f64::NAN),
+    )]);
+    assert!(params.apply(&nan_override).is_err());
+    assert!(json::parse(r#"{"ground_radius":NaN}"#).is_err());
 }
 
 #[test]

@@ -15,6 +15,10 @@ clash-plans.workspace = true
 clash-scoring.workspace = true
 clash-basesearch.workspace = true
 clash-dataimport.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [[bin]]
 name = "clash"

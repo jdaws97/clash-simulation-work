@@ -13,3 +13,6 @@ clash-layout.workspace = true
 clash-engine.workspace = true
 clash-plans.workspace = true
 clash-scoring.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

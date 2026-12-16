@@ -37,6 +37,10 @@ clash-scoring = { path = "crates/clash-scoring" }
 clash-basesearch = { path = "crates/clash-basesearch" }
 clash-dataimport = { path = "crates/clash-dataimport" }
 clash-cli = { path = "crates/clash-cli" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+rayon = "1"
 
 [profile.release]
 opt-level = 3

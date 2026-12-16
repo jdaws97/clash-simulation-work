@@ -1,6 +1,5 @@
-﻿//! `clash th17` CLI â€” TH17 War/CWL Base Architect, 24h-Scout Red-Team Evaluator,
-//! Interactive HTML5 Dossier & Replay Exporter, and High-Speed Binary Tensor Bridge
-//! for the RTX 4090 PyTorch Neural Co-Evolution Pipeline.
+//! `clash th17` CLI — TH17 War/CWL & Ranked Base Architect, Red-Team Evaluator,
+//! and Binary Tensor Bridge, powered by `clap`, `rayon`, and `serde`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -9,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use clap::{Args, Subcommand};
 use clash_basesearch::audit::{audit_layout, render_ascii, ProHygieneReport};
 use clash_basesearch::genome::{ArchStyle, BaseGenome};
 use clash_basesearch::redteam::{
@@ -23,8 +23,215 @@ use clash_data::json::{self, Json};
 use clash_data::wire;
 use clash_layout::model::Layout;
 use clash_layout::rules::BaseRules;
+use rayon::prelude::*;
 
 use crate::default_catalog_path;
+
+#[derive(Subcommand, Debug)]
+pub enum Th17Cmd {
+    /// Generate hygiene-passing TH17 base layouts and tensor packs
+    Generate(GenerateArgs),
+    /// Mutate parent genomes with optional failure-heatmap trap guidance
+    Mutate(MutateArgs),
+    /// Evaluate a JSONL batch of layouts under visible-only scouting
+    #[command(name = "batch-eval")]
+    BatchEval(BatchEvalArgs),
+    /// Audit a single layout for TH17 legality and structural hygiene
+    Audit(AuditArgs),
+    /// Evaluate a single layout and optionally write JSON metrics
+    Eval(EvalArgs),
+    /// Run diagnostic probe armies (or --air / --air-routes) on a layout
+    Probe(ProbeArgs),
+    /// Surgically polish an existing TH17 layout with beam search
+    Polish(PolishArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EvalModeArgs {
+    #[arg(long)]
+    pub fast: bool,
+    #[arg(long)]
+    pub confirm: bool,
+    #[arg(long)]
+    pub ranked: bool,
+    #[arg(long = "th19-dips")]
+    pub th19_dips: bool,
+    #[arg(long, default_value_t = 2026_1205)]
+    pub seed: u64,
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct GenerateArgs {
+    #[arg(long, default_value_t = 40)]
+    pub count: usize,
+    #[arg(long, default_value_t = 2026_1205)]
+    pub seed: u64,
+    #[arg(long, default_value = "local/v3-gen")]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub style: Option<String>,
+    #[arg(long)]
+    pub templates: bool,
+    #[arg(long)]
+    pub routes: bool,
+    #[arg(long)]
+    pub legacy: bool,
+    #[arg(long = "air-defense")]
+    pub air_defense: bool,
+    #[arg(long)]
+    pub crafting: bool,
+    #[arg(long = "no-crafting")]
+    pub no_crafting: bool,
+    #[arg(long = "no-eq-tower")]
+    pub no_eq_tower: bool,
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct MutateArgs {
+    #[arg(long)]
+    pub parents: PathBuf,
+    #[arg(long, default_value_t = 160)]
+    pub count: usize,
+    #[arg(long, default_value_t = 2026_1206)]
+    pub seed: u64,
+    #[arg(long, default_value = "local/v3-mut")]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub heatmaps: Option<PathBuf>,
+    #[arg(long = "no-eq-tower")]
+    pub no_eq_tower: bool,
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct BatchEvalArgs {
+    #[arg(long)]
+    pub layouts: PathBuf,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long = "heatmaps-out")]
+    pub heatmaps_out: Option<PathBuf>,
+    #[arg(long = "neighbors-out")]
+    pub neighbors_out: Option<PathBuf>,
+    #[arg(long)]
+    pub hints: Option<PathBuf>,
+    #[arg(long)]
+    pub probes: bool,
+    #[arg(long)]
+    pub focus: bool,
+    #[arg(long)]
+    pub baseline: bool,
+    #[arg(long)]
+    pub pilot: bool,
+    #[arg(long)]
+    pub strict: bool,
+    #[command(flatten)]
+    pub mode: EvalModeArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    pub layout: PathBuf,
+    #[arg(long)]
+    pub ascii: bool,
+    #[arg(long = "opening-repairs")]
+    pub opening_repairs: Option<PathBuf>,
+    #[arg(long, default_value_t = 4)]
+    pub limit: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct EvalArgs {
+    pub layout: PathBuf,
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub mode: EvalModeArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ProbeArgs {
+    pub layout: PathBuf,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub air: bool,
+    #[arg(long = "air-routes")]
+    pub air_routes: bool,
+    #[arg(long)]
+    pub fast: bool,
+    #[arg(long)]
+    pub confirm: bool,
+    #[arg(long)]
+    pub ranked: bool,
+    #[arg(long = "th19-dips")]
+    pub th19_dips: bool,
+    #[arg(long, default_value_t = 2026_1211)]
+    pub seed: u64,
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct PolishArgs {
+    pub layout: PathBuf,
+    #[arg(long, default_value = "local/v6-polish")]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 50)]
+    pub iters: usize,
+    #[arg(long, default_value_t = 6)]
+    pub batch: usize,
+    #[arg(long, default_value_t = 3)]
+    pub beam: usize,
+    #[arg(long = "fast-seeds", default_value_t = 1)]
+    pub fast_seeds: usize,
+    #[arg(long = "verify-seeds", default_value_t = 5)]
+    pub verify_seeds: usize,
+    #[arg(long = "hidden-blitz", default_value_t = 24)]
+    pub hidden_blitz: usize,
+    #[arg(long, default_value_t = 2026_1206)]
+    pub seed: u64,
+    #[arg(long, default_value_t = 14)]
+    pub threads: usize,
+    #[arg(long)]
+    pub ranked: bool,
+    #[arg(long = "th19-dips")]
+    pub th19_dips: bool,
+    #[arg(long = "no-eq-tower")]
+    pub no_eq_tower: bool,
+    #[arg(long)]
+    pub confirm: bool,
+    #[arg(long)]
+    pub fast: bool,
+}
+
+pub fn run_cmd(cmd: Th17Cmd) -> Result<(), String> {
+    match cmd {
+        Th17Cmd::Generate(args) => cmd_generate(args),
+        Th17Cmd::Mutate(args) => cmd_mutate(args),
+        Th17Cmd::BatchEval(args) => cmd_batch_eval(args),
+        Th17Cmd::Audit(args) => cmd_audit(args),
+        Th17Cmd::Eval(args) => cmd_eval(args),
+        Th17Cmd::Probe(args) => cmd_probe(args),
+        Th17Cmd::Polish(args) => cmd_polish(args),
+    }
+}
+
+fn with_pool<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> Result<T, String> {
+    if threads <= 1 {
+        return Ok(f());
+    }
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| format!("rayon pool: {e}"))?
+        .install(f))
+}
 
 fn load_catalog_and_rules(th19_dips: bool) -> Result<(Arc<Catalog>, BaseRules), String> {
     let path = default_catalog_path();
@@ -51,28 +258,6 @@ fn load_catalog_and_rules(th19_dips: bool) -> Result<(Arc<Catalog>, BaseRules), 
     Ok((Arc::new(catalog), rules))
 }
 
-fn flag_str<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
-}
-
-fn flag_usize(args: &[String], flag: &str, def: usize) -> usize {
-    flag_str(args, flag)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(def)
-}
-
-fn flag_u64(args: &[String], flag: &str, def: u64) -> u64 {
-    flag_str(args, flag)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(def)
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
-}
-
 fn write_f32_bin(path: &Path, data: &[f32]) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
@@ -93,73 +278,12 @@ fn read_f32_bin(path: &Path) -> Result<Vec<f32>, String> {
     if !rem.is_empty() {
         return Err(format!("{} byte length not multiple of 4", path.display()));
     }
-    let mut out = Vec::with_capacity(chunks.len());
-    for &chunk in chunks {
-        out.push(f32::from_le_bytes(chunk));
-    }
-    Ok(out)
+    Ok(chunks.iter().map(|&c| f32::from_le_bytes(c)).collect())
 }
 
 fn audit_to_json(a: &ProHygieneReport) -> Json {
-    wire::obj([
-        ("passed", Json::Bool(a.passed)),
-        ("hygiene_score", wire::num(a.hygiene_score)),
-        ("wall_count", wire::num(a.wall_count as f64)),
-        ("hole_tiles", wire::num(a.hole_tiles as f64)),
-        ("wall_2x2_blobs", wire::num(a.wall_2x2_blobs as f64)),
-        ("wall_1tile_alleys", wire::num(a.wall_1tile_alleys as f64)),
-        (
-            "wall_interior_stubs",
-            wire::num(a.wall_interior_stubs as f64),
-        ),
-        (
-            "closed_compartments",
-            wire::num(a.closed_compartments as f64),
-        ),
-        ("interior_storages", wire::num(a.interior_storages as f64)),
-        (
-            "interior_builder_huts",
-            wire::num(a.interior_builder_huts as f64),
-        ),
-        (
-            "interior_minor_defs",
-            wire::num(a.interior_minor_defs as f64),
-        ),
-        (
-            "queen_snipeable_core_defs",
-            wire::num(a.queen_snipeable_core_defs as f64),
-        ),
-        ("total_core_defs", wire::num(a.total_core_defs as f64)),
-        ("max_gb_cluster_r4", wire::num(a.max_gb_cluster_r4 as f64)),
-        (
-            "max_spring_cluster_r4",
-            wire::num(a.max_spring_cluster_r4 as f64),
-        ),
-        ("max_ab_cluster_r4", wire::num(a.max_ab_cluster_r4 as f64)),
-        ("max_sam_cluster_r4", wire::num(a.max_sam_cluster_r4 as f64)),
-        ("airbombs_near_ad", wire::num(a.airbombs_near_ad as f64)),
-        ("decoy_2x2_gaps", wire::num(a.decoy_2x2_gaps as f64)),
-        (
-            "max_fireball_0invis_value",
-            wire::num(a.max_fireball_0invis_value),
-        ),
-        ("max_arrow_ad_hits", wire::num(a.max_arrow_ad_hits as f64)),
-        (
-            "max_backpack_ad_hits",
-            wire::num(a.max_backpack_ad_hits as f64),
-        ),
-        ("max_arrow_air_hits", wire::num(a.max_arrow_air_hits as f64)),
-        ("cc_deploy_dist", wire::num(a.cc_deploy_dist)),
-        (
-            "max_flame_flinger_value",
-            wire::num(a.max_flame_flinger_value),
-        ),
-        ("ability_dilemma_ratio", wire::num(a.ability_dilemma_ratio)),
-        (
-            "failures",
-            Json::Arr(a.failures.iter().map(wire::string).collect()),
-        ),
-    ])
+    let text = serde_json::to_string(a).expect("serialize ProHygieneReport");
+    json::parse(&text).expect("parse serialized ProHygieneReport")
 }
 
 fn eval_to_json(id: &str, style: &str, ev: &WarCwlEval) -> Json {
@@ -268,77 +392,76 @@ fn eval_to_json(id: &str, style: &str, ev: &WarCwlEval) -> Json {
     ])
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
-    let sub = args.first().map(String::as_str).unwrap_or("--help");
-    match sub {
-        "generate" => cmd_generate(&args[1..]),
-        "mutate" => cmd_mutate(&args[1..]),
-        "batch-eval" => cmd_batch_eval(&args[1..]),
-        "audit" => cmd_audit(&args[1..]),
-        "eval" => cmd_eval(&args[1..]),
-        "probe" => cmd_probe(&args[1..]),
-        "polish" => cmd_polish(&args[1..]),
-        _ => {
-            println!(concat!(
-                "Clash Lab v5 â€” TH17 War & CWL Base Architect\n\n",
-                "Subcommands:\n",
-                "  clash th17 generate   --count N --seed S --out DIR [--style SLUG|--templates|--routes|--legacy] [--air-defense] [--crafting] [--no-eq-tower]\n",
-                "  clash th17 mutate     --parents P.jsonl --count N --seed S --out DIR [--heatmaps H.f32] [--no-eq-tower]\n",
-                "  clash th17 batch-eval --layouts L.jsonl --out S.jsonl [--heatmaps-out H.f32] [--neighbors-out edits.jsonl] [--hints N.jsonl | --probes | --focus --th19-dips [--baseline]]\n",
-                "                        [--pilot|--fast|--confirm] [--strict] [--ranked] [--th19-dips] [--seed S] [--threads 14]\n",
-                "  clash th17 polish     <layout.json> --out DIR [--iters 50] [--batch 6] [--beam 3] [--fast-seeds 1] [--verify-seeds 5]\n",
-                "                        [--hidden-blitz 24] [--ranked] [--confirm] [--th19-dips] [--no-eq-tower] [--seed S] [--threads 14]\n",
-        "  clash th17 probe      <layout.json> --out P.json [--air|--air-routes] [--confirm] [--ranked] [--seed S] [--threads 14]\n",
-                "  clash th17 audit      <layout.json> [--ascii] [--opening-repairs FILE.jsonl --limit N]\n",
-                "  clash th17 eval       <layout.json> [--fast|--confirm] [--ranked] [--th19-dips] [--seed S] [--threads 14] [--out R.json]\n",
-            ));
-            Ok(())
+fn evaluation_config(
+    fast: bool,
+    confirm: bool,
+    ranked: bool,
+    th19_dips: bool,
+    seed: u64,
+    threads: usize,
+) -> RedTeamConfig {
+    let mut cfg = if confirm {
+        RedTeamConfig::war_confirm(seed, threads)
+    } else if fast {
+        RedTeamConfig::fast(seed, threads)
+    } else {
+        RedTeamConfig {
+            seed,
+            threads,
+            ..RedTeamConfig::default()
         }
+    };
+    if confirm {
+        cfg.max_th17_armies = 13;
+        cfg.max_dip_armies = if th19_dips { 16 } else { 8 };
     }
+    if ranked {
+        cfg.ranked = true;
+        cfg.tactical_k = if confirm { 3 } else { 2 };
+        cfg.surgical_variants = 0;
+        cfg.scout_samples = if confirm { 2 } else { 1 };
+        cfg.measure_deception = false;
+    }
+    cfg
 }
 
-fn cmd_generate(args: &[String]) -> Result<(), String> {
-    let count = flag_usize(args, "--count", 40);
-    let seed = flag_u64(args, "--seed", 2026_1205);
-    let out_dir = PathBuf::from(flag_str(args, "--out").unwrap_or("local/v3-gen"));
-    let include_crafting = has_flag(args, "--crafting") && !has_flag(args, "--no-crafting");
-    let allow_eq_tower = !has_flag(args, "--no-eq-tower");
-    let air_defense = has_flag(args, "--air-defense");
-    let use_templates = has_flag(args, "--templates");
-    let routes = has_flag(args, "--routes");
-    let legacy = has_flag(args, "--legacy");
-    if routes && (legacy || use_templates || has_flag(args, "--style")) {
+fn cmd_generate(args: GenerateArgs) -> Result<(), String> {
+    let include_crafting = args.crafting && !args.no_crafting;
+    let allow_eq_tower = !args.no_eq_tower;
+    if args.routes && (args.legacy || args.templates || args.style.is_some()) {
         return Err(
             "--routes requires procedural generation without --style, --templates or --legacy"
                 .into(),
         );
     }
-    let threads = flag_usize(args, "--threads", 14).max(1);
-    let style_filter = flag_str(args, "--style")
+    let threads = args.threads.max(1);
+    let style_filter = args
+        .style
+        .as_deref()
         .map(|s| ArchStyle::parse(s).ok_or_else(|| format!("unknown style {s}")))
         .transpose()?;
-    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    fs::create_dir_all(&args.out).map_err(|e| format!("mkdir {}: {e}", args.out.display()))?;
 
     let (catalog, rules) = load_catalog_and_rules(false)?;
     let t0 = Instant::now();
 
-    let mut rng = Rng64::new(seed);
-    let mut rows_json = Vec::with_capacity(count);
-    let mut all_tensors = Vec::with_capacity(count * FULL_CHANNELS * SIDE * SIDE);
-    let mut all_scalars = Vec::with_capacity(count * SCALAR_DIM);
+    let mut rng = Rng64::new(args.seed);
+    let mut rows_json = Vec::with_capacity(args.count);
+    let mut all_tensors = Vec::with_capacity(args.count * FULL_CHANNELS * SIDE * SIDE);
+    let mut all_scalars = Vec::with_capacity(args.count * SCALAR_DIM);
     let mut seen_hashes = std::collections::BTreeSet::<u64>::new();
 
     let mut attempts = 0usize;
-    let max_attempts = count * (if routes { 120 } else { 60 }) + 128;
-    while rows_json.len() < count && attempts < max_attempts {
-        let remaining = count - rows_json.len();
+    let max_attempts = args.count * (if args.routes { 120 } else { 60 }) + 128;
+    while rows_json.len() < args.count && attempts < max_attempts {
+        let remaining = args.count - rows_json.len();
         let batch_n = (remaining * 2)
             .max(threads * 2)
             .min(max_attempts - attempts);
         let mut batch: Vec<(ArchStyle, BaseGenome)> = Vec::with_capacity(batch_n);
         for _ in 0..batch_n {
             let style = style_filter.unwrap_or_else(|| {
-                if use_templates {
+                if args.templates {
                     ArchStyle::ALL[1 + attempts % (ArchStyle::ALL.len() - 1)]
                 } else {
                     ArchStyle::Procedural
@@ -346,12 +469,12 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             });
             let mut genome =
                 BaseGenome::random_with_opts(style, include_crafting, allow_eq_tower, &mut rng);
-            if legacy {
+            if args.legacy {
                 if let Some(salt) = genome.partition_salt.take() {
                     genome.open_mouth_mask = salt;
                 }
             }
-            if routes {
+            if args.routes {
                 genome.routes = true;
                 genome.open_mouth_mask = 1 << (genome.divider_mask % 2);
                 if genome.open_mouth_mask == 2
@@ -363,7 +486,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                     genome.open_mouth_mask = 1;
                 }
             }
-            if air_defense {
+            if args.air_defense {
                 use clash_basesearch::genome::{
                     CcPreset, HeroQuartet, SpellTowerPair, TrapStrategy,
                 };
@@ -388,64 +511,36 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             batch.push((style, genome));
         }
 
-        let n_workers = threads.min(batch.len()).max(1);
-        let chunk_sz = batch.len().div_ceil(n_workers);
-        let mut results: Vec<
-            Option<(
-                ArchStyle,
-                BaseGenome,
-                u64,
-                usize,
-                ProHygieneReport,
-                Layout,
-                Vec<f32>,
-                Vec<f32>,
-            )>,
-        > = Vec::with_capacity(batch.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for chunk in batch.chunks(chunk_sz) {
-                let cat = Arc::clone(&catalog);
-                let rules_ref = &rules;
-                handles.push(s.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (style, genome) in chunk {
-                        if let Ok(built) =
-                            build_th17_base(genome, rules_ref, Arc::clone(&cat), None)
-                        {
-                            if built.audit.passed {
-                                let fp =
-                                    clash_basesearch::layout_fingerprint(built.admitted.layout());
-                                let (t, sc) = encode_layout_tensors(
-                                    built.admitted.layout(),
-                                    &cat,
-                                    Some(&built.audit),
-                                );
-                                out.push(Some((
-                                    *style,
-                                    genome.clone(),
-                                    fp,
-                                    built.structural_walls,
-                                    built.audit,
-                                    built.admitted.layout().clone(),
-                                    t,
-                                    sc,
-                                )));
-                                continue;
-                            }
-                        }
-                        out.push(None);
+        let results: Vec<_> = with_pool(threads, || {
+            batch
+                .par_iter()
+                .map(|(style, genome)| {
+                    let built = build_th17_base(genome, &rules, Arc::clone(&catalog), None).ok()?;
+                    if !built.audit.passed {
+                        return None;
                     }
-                    out
-                }));
-            }
-            for h in handles {
-                results.extend(h.join().expect("generate worker"));
-            }
-        });
+                    let fp = clash_basesearch::layout_fingerprint(built.admitted.layout());
+                    let (t, sc) = encode_layout_tensors(
+                        built.admitted.layout(),
+                        &catalog,
+                        Some(&built.audit),
+                    );
+                    Some((
+                        *style,
+                        genome.clone(),
+                        fp,
+                        built.structural_walls,
+                        built.audit,
+                        built.admitted.layout().clone(),
+                        t,
+                        sc,
+                    ))
+                })
+                .collect()
+        })?;
 
         for item in results.into_iter().flatten() {
-            if rows_json.len() >= count {
+            if rows_json.len() >= args.count {
                 break;
             }
             let (style, genome, fp, structural_walls, audit, layout, t, sc) = item;
@@ -469,13 +564,14 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if rows_json.len() < count {
+    if rows_json.len() < args.count {
         return Err(format!(
-            "generated only {} of {count} clean layouts in {attempts} attempts",
-            rows_json.len()
+            "generated only {} of {} clean layouts in {attempts} attempts",
+            rows_json.len(),
+            args.count
         ));
     }
-    let cand_path = out_dir.join("candidates.jsonl");
+    let cand_path = args.out.join("candidates.jsonl");
     {
         let mut f = BufWriter::new(
             File::create(&cand_path).map_err(|e| format!("create {}: {e}", cand_path.display()))?,
@@ -485,37 +581,28 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("write {}: {e}", cand_path.display()))?;
         }
     }
-    write_f32_bin(&out_dir.join("tensors.f32"), &all_tensors)?;
-    write_f32_bin(&out_dir.join("scalars.f32"), &all_scalars)?;
+    write_f32_bin(&args.out.join("tensors.f32"), &all_tensors)?;
+    write_f32_bin(&args.out.join("scalars.f32"), &all_scalars)?;
 
     println!(
         "Generated {} hygiene-passing TH17 bases ({} attempts, {:.2}s) -> {}",
         rows_json.len(),
         attempts,
         t0.elapsed().as_secs_f64(),
-        out_dir.display()
+        args.out.display()
     );
     Ok(())
 }
 
-fn cmd_mutate(args: &[String]) -> Result<(), String> {
-    let parents_path = PathBuf::from(
-        flag_str(args, "--parents").ok_or_else(|| "missing --parents <file.jsonl>".to_owned())?,
-    );
-    let count = flag_usize(args, "--count", 160);
-    let seed = flag_u64(args, "--seed", 2026_1206);
-    let out_dir = PathBuf::from(flag_str(args, "--out").unwrap_or("local/v3-mut"));
-    let heatmaps_path = flag_str(args, "--heatmaps").map(PathBuf::from);
-    let force_no_eq = has_flag(args, "--no-eq-tower");
-    let threads = flag_usize(args, "--threads", 14).max(1);
-    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+fn cmd_mutate(args: MutateArgs) -> Result<(), String> {
+    let threads = args.threads.max(1);
+    fs::create_dir_all(&args.out).map_err(|e| format!("mkdir {}: {e}", args.out.display()))?;
 
     let (catalog, rules) = load_catalog_and_rules(false)?;
     let t0 = Instant::now();
 
-    // Load parent genomes + optional worst-counter archetype strings + parent hashes (for dedup!)
     let file =
-        File::open(&parents_path).map_err(|e| format!("open {}: {e}", parents_path.display()))?;
+        File::open(&args.parents).map_err(|e| format!("open {}: {e}", args.parents.display()))?;
     let mut parents: Vec<(BaseGenome, Vec<String>)> = Vec::new();
     let mut seen_hashes = std::collections::BTreeSet::<u64>::new();
     for line in BufReader::new(file).lines() {
@@ -525,7 +612,7 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         }
         let doc = json::parse(&line).map_err(|e| format!("parse parent json: {e}"))?;
         let mut g = BaseGenome::from_json(doc.at("genome"))?;
-        if force_no_eq {
+        if args.no_eq_tower {
             g.allow_eq_tower = false;
         }
         if let Some(h_str) = doc.get("layout_hash").and_then(Json::opt_str) {
@@ -540,12 +627,9 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
             .map(ToOwned::to_owned);
         let tied: Vec<_> = doc
             .get("worst_armies")
-            .and_then(|v| {
-                if let Json::Arr(ids) = v {
-                    Some(ids)
-                } else {
-                    None
-                }
+            .and_then(|v| match v {
+                Json::Arr(ids) => Some(ids),
+                _ => None,
             })
             .into_iter()
             .flatten()
@@ -565,10 +649,8 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         return Err("no parent genomes loaded".to_owned());
     }
 
-    // Optional per-parent 4x44x44 heatmaps (`[ground, air, failure, tome]`)
-    // Blend `failure_heat` (ch 2) and `tome_expiry_heat` (ch 3) directly into trap traffic guidance!
-    let parent_hints: Vec<Option<TrapTrafficHint>> = if let Some(hp) = heatmaps_path {
-        let raw = read_f32_bin(&hp)?;
+    let parent_hints: Vec<Option<TrapTrafficHint>> = if let Some(hp) = &args.heatmaps {
+        let raw = read_f32_bin(hp)?;
         let stride = 4 * GRID_LEN;
         (0..parents.len())
             .map(|i| {
@@ -578,10 +660,10 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
                     let a_slice = &raw[base + GRID_LEN..base + 2 * GRID_LEN];
                     let f_slice = &raw[base + 2 * GRID_LEN..base + 3 * GRID_LEN];
                     let t_slice = &raw[base + 3 * GRID_LEN..base + 4 * GRID_LEN];
-                    let ground_heat: Vec<f32> = (0..GRID_LEN)
+                    let ground_heat = (0..GRID_LEN)
                         .map(|j| g_slice[j] + 0.85 * f_slice[j] + 0.40 * t_slice[j])
                         .collect();
-                    let air_heat: Vec<f32> = (0..GRID_LEN)
+                    let air_heat = (0..GRID_LEN)
                         .map(|j| a_slice[j] + 0.85 * f_slice[j] + 0.90 * t_slice[j])
                         .collect();
                     Some(TrapTrafficHint {
@@ -597,15 +679,15 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         vec![None; parents.len()]
     };
 
-    let mut rng = Rng64::new(seed);
-    let mut rows_json = Vec::with_capacity(count);
-    let mut all_tensors = Vec::with_capacity(count * FULL_CHANNELS * SIDE * SIDE);
-    let mut all_scalars = Vec::with_capacity(count * SCALAR_DIM);
+    let mut rng = Rng64::new(args.seed);
+    let mut rows_json = Vec::with_capacity(args.count);
+    let mut all_tensors = Vec::with_capacity(args.count * FULL_CHANNELS * SIDE * SIDE);
+    let mut all_scalars = Vec::with_capacity(args.count * SCALAR_DIM);
 
     let mut attempts = 0usize;
-    let max_attempts = count * 22 + 96;
-    while rows_json.len() < count && attempts < max_attempts {
-        let remaining = count - rows_json.len();
+    let max_attempts = args.count * 22 + 96;
+    while rows_json.len() < args.count && attempts < max_attempts {
+        let remaining = args.count - rows_json.len();
         let batch_n = (remaining * 2)
             .max(threads * 2)
             .min(max_attempts - attempts);
@@ -643,64 +725,37 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
             batch.push((child_g, if same_frame { Some(pi) } else { None }));
         }
 
-        let n_workers = threads.min(batch.len()).max(1);
-        let chunk_sz = batch.len().div_ceil(n_workers);
-        let mut results: Vec<
-            Option<(
-                BaseGenome,
-                u64,
-                usize,
-                ProHygieneReport,
-                Layout,
-                Vec<f32>,
-                Vec<f32>,
-            )>,
-        > = Vec::with_capacity(batch.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for chunk in batch.chunks(chunk_sz) {
-                let cat = Arc::clone(&catalog);
-                let rules_ref = &rules;
-                let hints_ref = &parent_hints;
-                handles.push(s.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (child_g, hint_idx) in chunk {
-                        let hint = hint_idx.and_then(|idx| hints_ref[idx].as_ref());
-                        if let Ok(built) =
-                            build_th17_base(child_g, rules_ref, Arc::clone(&cat), hint)
-                        {
-                            if built.audit.passed {
-                                let fp =
-                                    clash_basesearch::layout_fingerprint(built.admitted.layout());
-                                let (t, sc) = encode_layout_tensors(
-                                    built.admitted.layout(),
-                                    &cat,
-                                    Some(&built.audit),
-                                );
-                                out.push(Some((
-                                    child_g.clone(),
-                                    fp,
-                                    built.structural_walls,
-                                    built.audit,
-                                    built.admitted.layout().clone(),
-                                    t,
-                                    sc,
-                                )));
-                                continue;
-                            }
-                        }
-                        out.push(None);
+        let results: Vec<_> = with_pool(threads, || {
+            batch
+                .par_iter()
+                .map(|(child_g, hint_idx)| {
+                    let hint = hint_idx.and_then(|idx| parent_hints[idx].as_ref());
+                    let built =
+                        build_th17_base(child_g, &rules, Arc::clone(&catalog), hint).ok()?;
+                    if !built.audit.passed {
+                        return None;
                     }
-                    out
-                }));
-            }
-            for h in handles {
-                results.extend(h.join().expect("mutate worker"));
-            }
-        });
+                    let fp = clash_basesearch::layout_fingerprint(built.admitted.layout());
+                    let (t, sc) = encode_layout_tensors(
+                        built.admitted.layout(),
+                        &catalog,
+                        Some(&built.audit),
+                    );
+                    Some((
+                        child_g.clone(),
+                        fp,
+                        built.structural_walls,
+                        built.audit,
+                        built.admitted.layout().clone(),
+                        t,
+                        sc,
+                    ))
+                })
+                .collect()
+        })?;
 
         for item in results.into_iter().flatten() {
-            if rows_json.len() >= count {
+            if rows_json.len() >= args.count {
                 break;
             }
             let (child_g, fp, structural_walls, audit, layout, t, sc) = item;
@@ -724,7 +779,7 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let cand_path = out_dir.join("candidates.jsonl");
+    let cand_path = args.out.join("candidates.jsonl");
     {
         let mut f = BufWriter::new(
             File::create(&cand_path).map_err(|e| format!("create {}: {e}", cand_path.display()))?,
@@ -734,8 +789,8 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("write {}: {e}", cand_path.display()))?;
         }
     }
-    write_f32_bin(&out_dir.join("tensors.f32"), &all_tensors)?;
-    write_f32_bin(&out_dir.join("scalars.f32"), &all_scalars)?;
+    write_f32_bin(&args.out.join("tensors.f32"), &all_tensors)?;
+    write_f32_bin(&args.out.join("scalars.f32"), &all_scalars)?;
 
     println!(
         "Mutated {} hygiene-passing TH17 bases from {} parents ({} attempts, {:.2}s) -> {}",
@@ -743,97 +798,60 @@ fn cmd_mutate(args: &[String]) -> Result<(), String> {
         parents.len(),
         attempts,
         t0.elapsed().as_secs_f64(),
-        out_dir.display()
+        args.out.display()
     );
     Ok(())
 }
 
-fn evaluation_config(args: &[String], seed: u64, threads: usize) -> RedTeamConfig {
-    let confirm = has_flag(args, "--confirm");
-    let fast = has_flag(args, "--fast");
-    let mut cfg = if confirm {
-        RedTeamConfig::war_confirm(seed, threads)
-    } else if fast {
-        RedTeamConfig::fast(seed, threads)
-    } else {
-        RedTeamConfig {
-            seed,
-            threads,
-            ..RedTeamConfig::default()
-        }
-    };
-    if confirm {
-        cfg.max_th17_armies = 13;
-        cfg.max_dip_armies = if has_flag(args, "--th19-dips") { 16 } else { 8 };
-    }
-    if has_flag(args, "--ranked") {
-        cfg.ranked = true;
-        cfg.tactical_k = if confirm { 3 } else { 2 };
-        cfg.surgical_variants = 0;
-        cfg.scout_samples = if confirm { 2 } else { 1 };
-        cfg.measure_deception = false;
-    }
-    cfg
-}
-
-fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
-    let layouts_path = PathBuf::from(
-        flag_str(args, "--layouts").ok_or_else(|| "missing --layouts <file.jsonl>".to_owned())?,
-    );
-    let out_path = PathBuf::from(
-        flag_str(args, "--out").ok_or_else(|| "missing --out <scores.jsonl>".to_owned())?,
-    );
-    let heatmaps_out = flag_str(args, "--heatmaps-out").map(PathBuf::from);
-    let hints_path = flag_str(args, "--hints").map(PathBuf::from);
-    let seed = flag_u64(args, "--seed", 2026_1205);
-    let threads = flag_usize(args, "--threads", 14);
-    let th19_dips = has_flag(args, "--th19-dips");
-    let focus = has_flag(args, "--focus");
-    let probes = has_flag(args, "--probes");
-    let baseline = has_flag(args, "--baseline");
-    if baseline && !focus {
+fn cmd_batch_eval(args: BatchEvalArgs) -> Result<(), String> {
+    if args.baseline && !args.focus {
         return Err("--baseline requires --focus".into());
     }
-    if focus && (!th19_dips || hints_path.is_some() || probes) {
+    if args.focus && (!args.mode.th19_dips || args.hints.is_some() || args.probes) {
         return Err(
             "--focus requires --th19-dips and is incompatible with --probes and --hints".into(),
         );
     }
-    if probes && (th19_dips || hints_path.is_some() || has_flag(args, "--ranked")) {
+    if args.probes && (args.mode.th19_dips || args.hints.is_some() || args.mode.ranked) {
         return Err("--probes uses the TH17 war diagnostic roster without hints or dips".into());
     }
-    let mut cfg = evaluation_config(args, seed, threads);
-    let pilot = has_flag(args, "--pilot");
-    if pilot {
-        if focus
-            || probes
-            || !th19_dips
+    let mut cfg = evaluation_config(
+        args.mode.fast,
+        args.mode.confirm,
+        args.mode.ranked,
+        args.mode.th19_dips,
+        args.mode.seed,
+        args.mode.threads,
+    );
+    if args.pilot {
+        if args.focus
+            || args.probes
+            || !args.mode.th19_dips
             || cfg.ranked
-            || has_flag(args, "--confirm")
-            || hints_path.is_some()
+            || args.mode.confirm
+            || args.hints.is_some()
         {
             return Err(
                 "--pilot requires ordinary War --th19-dips without hints or confirmation".into(),
             );
         }
-        cfg = RedTeamConfig::fast(seed, threads);
+        cfg = RedTeamConfig::fast(args.mode.seed, args.mode.threads);
         cfg.scout_samples = 1;
         cfg.tactical_k = 2;
         cfg.surgical_variants = 0;
     }
-    if focus && !has_flag(args, "--confirm") {
+    if args.focus && !args.mode.confirm {
         cfg.tactical_k = if cfg.ranked { 2 } else { 3 };
         cfg.scout_samples = 1;
         cfg.surgical_variants = 0;
     }
-    let (catalog, rules) = load_catalog_and_rules(th19_dips)?;
+    let (catalog, rules) = load_catalog_and_rules(args.mode.th19_dips)?;
     let t0 = Instant::now();
 
-    // Load optional neural attacker hints keyed by candidate `id`
     let mut hints_by_id: BTreeMap<String, Vec<NeuralAttackHint>> = BTreeMap::new();
-    if let Some(hp) = hints_path {
+    if let Some(hp) = &args.hints {
         if hp.is_file() {
-            let f = File::open(&hp).map_err(|e| format!("open {}: {e}", hp.display()))?;
+            let f = File::open(hp).map_err(|e| format!("open {}: {e}", hp.display()))?;
             for line in BufReader::new(f).lines() {
                 let line = line.map_err(|e| e.to_string())?;
                 if line.trim().is_empty() {
@@ -867,7 +885,7 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
     }
 
     let f =
-        File::open(&layouts_path).map_err(|e| format!("open {}: {e}", layouts_path.display()))?;
+        File::open(&args.layouts).map_err(|e| format!("open {}: {e}", args.layouts.display()))?;
     let mut rows: Vec<(String, String, Layout)> = Vec::new();
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -890,22 +908,22 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
         rows.push((id, style, layout));
     }
 
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = args.out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
         }
     }
     let mut out_f = BufWriter::new(
-        File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?,
+        File::create(&args.out).map_err(|e| format!("create {}: {e}", args.out.display()))?,
     );
-    let mut neighbors = if let Some(path) = flag_str(args, "--neighbors-out") {
-        if cfg.ranked || probes || focus || !th19_dips || !has_flag(args, "--strict") {
+    let mut neighbors = if let Some(path) = &args.neighbors_out {
+        if cfg.ranked || args.probes || args.focus || !args.mode.th19_dips || !args.strict {
             return Err(
                 "--neighbors-out requires --strict --th19-dips in ordinary War mode".into(),
             );
         }
         Some(BufWriter::new(
-            File::create_new(path).map_err(|e| format!("{path}: {e}"))?,
+            File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?,
         ))
     } else {
         None
@@ -915,7 +933,7 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
     for (i, (id, style, layout)) in rows.iter().enumerate() {
         let hints = hints_by_id.get(id).map(Vec::as_slice).unwrap_or(&[]);
         let mut baseline_audit = None;
-        if focus || pilot || has_flag(args, "--strict") {
+        if args.focus || args.pilot || args.strict {
             clash_layout::admit::admit(
                 layout.clone(),
                 &rules,
@@ -925,18 +943,18 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
             .map_err(|report| format!("{id}: {:?}", report.issues))?;
             let report = audit_layout(layout, &catalog);
             if !report.passed {
-                if !baseline {
+                if !args.baseline {
                     return Err(format!("{id}: {:?}", report.failures));
                 }
                 eprintln!("Control {id} failed design checks: {:?}", report.failures);
             }
-            if baseline {
+            if args.baseline {
                 baseline_audit = Some(audit_to_json(&report));
             }
         }
-        let ev = if focus {
+        let ev = if args.focus {
             clash_basesearch::redteam::evaluate_focus(layout, Arc::clone(&catalog), &cfg)?
-        } else if probes {
+        } else if args.probes {
             clash_basesearch::redteam::evaluate_th17_probes(layout, Arc::clone(&catalog), &cfg)?
         } else {
             evaluate_th17_war_cwl(layout, Arc::clone(&catalog), &cfg, hints)?
@@ -947,10 +965,15 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
         }
         writeln!(out_f, "{}", wire::encode(&j)).map_err(|e| format!("write: {e}"))?;
         if let Some(writer) = neighbors.as_mut() {
-            for (n, (child, report, edit)) in
-                clash_basesearch::surgery::route_neighbors(layout, &ev, &rules, &catalog, seed)?
-                    .into_iter()
-                    .enumerate()
+            for (n, (child, report, edit)) in clash_basesearch::surgery::route_neighbors(
+                layout,
+                &ev,
+                &rules,
+                &catalog,
+                args.mode.seed,
+            )?
+            .into_iter()
+            .enumerate()
             {
                 let row = wire::obj([
                     ("id", wire::string(format!("{id}-edit{n}"))),
@@ -970,7 +993,7 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
                 writeln!(writer, "{}", wire::encode(&row)).map_err(|e| e.to_string())?;
             }
         }
-        if heatmaps_out.is_some() {
+        if args.heatmaps_out.is_some() {
             all_heatmaps.extend_from_slice(&ev.ground_heat);
             all_heatmaps.extend_from_slice(&ev.air_heat);
             all_heatmaps.extend_from_slice(&ev.failure_heat);
@@ -997,15 +1020,15 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
     }
     out_f.flush().map_err(|e| e.to_string())?;
-    if let Some(hp) = heatmaps_out {
-        write_f32_bin(&hp, &all_heatmaps)?;
+    if let Some(hp) = &args.heatmaps_out {
+        write_f32_bin(hp, &all_heatmaps)?;
     }
 
     println!(
         "Batch-evaluated {} bases in {:.1}s -> {}",
         rows.len(),
         t0.elapsed().as_secs_f64(),
-        out_path.display()
+        args.out.display()
     );
     Ok(())
 }
@@ -1040,14 +1063,9 @@ fn opening_forecast(scout: &clash_layout::tactical::TacticalMap) -> Json {
     ])
 }
 
-fn cmd_audit(args: &[String]) -> Result<(), String> {
-    let path = PathBuf::from(
-        args.first()
-            .ok_or_else(|| "usage: clash th17 audit <layout.json> [--ascii]".to_owned())?,
-    );
-    let show_ascii = has_flag(args, "--ascii");
+fn cmd_audit(args: AuditArgs) -> Result<(), String> {
     let (catalog, rules) = load_catalog_and_rules(false)?;
-    let layout = load_single_layout(&path)?;
+    let layout = load_single_layout(&args.layout)?;
     clash_layout::admit::admit(
         layout.clone(),
         &rules,
@@ -1056,7 +1074,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     )
     .map_err(|report| format!("TH17 legality check failed: {:?}", report.issues))?;
     let a = audit_layout(&layout, &catalog);
-    println!("=== TH17 Pro Hygiene Audit: {} ===", path.display());
+    println!("=== TH17 Pro Hygiene Audit: {} ===", args.layout.display());
     println!(
         "PASS={} | hygiene_score={:.1} | walls={} holes={} blobs={} alleys={} stubs={} rooms={}",
         a.passed,
@@ -1114,19 +1132,15 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
             sites.join(", ")
         );
     }
-    if show_ascii {
+    if args.ascii {
         println!("\n{}", render_ascii(&layout, true));
     }
-    if !a.passed && flag_str(args, "--opening-repairs").is_none() {
+    if !a.passed && args.opening_repairs.is_none() {
         return Err("TH17 hygiene check failed".to_owned());
     }
-    if let Some(dest) = flag_str(args, "--opening-repairs") {
-        let repairs = clash_basesearch::surgery::opening_repairs(
-            &layout,
-            &rules,
-            &catalog,
-            flag_usize(args, "--limit", 4),
-        )?;
+    if let Some(dest) = &args.opening_repairs {
+        let repairs =
+            clash_basesearch::surgery::opening_repairs(&layout, &rules, &catalog, args.limit)?;
         let source_opening = opening_forecast(&scout);
         let mut rows = Vec::new();
         for (i, (mut edited, report, tag)) in repairs.into_iter().enumerate() {
@@ -1155,7 +1169,8 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
                 "No opening repairs passed re-scouting and the structural audit".to_owned(),
             );
         }
-        let mut file = File::create_new(dest).map_err(|e| format!("create {dest}: {e}"))?;
+        let mut file =
+            File::create_new(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
         for row in rows {
             writeln!(file, "{row}").map_err(|e| e.to_string())?;
         }
@@ -1163,24 +1178,27 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_probe(args: &[String]) -> Result<(), String> {
-    let path = args.first().ok_or("probe requires layout.json")?;
-    let out = flag_str(args, "--out").ok_or("probe requires --out P.json")?;
-    if has_flag(args, "--th19-dips") {
+fn cmd_probe(args: ProbeArgs) -> Result<(), String> {
+    if args.th19_dips {
         return Err("probe only compares TH17 attackers".into());
     }
-    let seed = flag_u64(args, "--seed", 2026_1211);
-    let cfg = evaluation_config(args, seed, flag_usize(args, "--threads", 14));
-    let routes = has_flag(args, "--air-routes");
-    if routes && has_flag(args, "--air") {
+    if args.air_routes && args.air {
         return Err("choose either --air or --air-routes".into());
     }
-    let air = routes || has_flag(args, "--air");
+    let cfg = evaluation_config(
+        args.fast,
+        args.confirm,
+        args.ranked,
+        false,
+        args.seed,
+        args.threads,
+    );
+    let air = args.air_routes || args.air;
     let (catalog, _) = load_catalog_and_rules(air)?;
-    let layout = load_single_layout(Path::new(path))?;
-    let ev = if routes {
+    let layout = load_single_layout(&args.layout)?;
+    let ev = if args.air_routes {
         clash_basesearch::redteam::evaluate_air_routes(&layout, catalog, &cfg)?
-    } else if air {
+    } else if args.air {
         clash_basesearch::redteam::evaluate_air_probes(&layout, catalog, &cfg)?
     } else {
         clash_basesearch::redteam::evaluate_th17_probes(&layout, catalog, &cfg)?
@@ -1206,10 +1224,10 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         ])
     });
     wire::write(
-        Path::new(out),
+        &args.out,
         &wire::obj([
             ("layout", wire::string(layout.name)),
-            ("seed", wire::string(seed.to_string())),
+            ("seed", wire::string(args.seed.to_string())),
             (
                 "mode",
                 wire::string(if cfg.ranked { "ranked" } else { "war_cwl" }),
@@ -1219,24 +1237,24 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
     )
 }
 
-fn cmd_eval(args: &[String]) -> Result<(), String> {
-    let path = PathBuf::from(
-        args.first()
-            .ok_or_else(|| "usage: clash th17 eval <layout.json> [--fast|--confirm] [--ranked] [--th19-dips] [--dossier out.html]".to_owned())?,
+fn cmd_eval(args: EvalArgs) -> Result<(), String> {
+    let cfg = evaluation_config(
+        args.mode.fast,
+        args.mode.confirm,
+        args.mode.ranked,
+        args.mode.th19_dips,
+        args.mode.seed,
+        args.mode.threads,
     );
-    let seed = flag_u64(args, "--seed", 2026_1205);
-    let threads = flag_usize(args, "--threads", 14);
-    let th19_dips = has_flag(args, "--th19-dips");
-    let cfg = evaluation_config(args, seed, threads);
-    let (catalog, _) = load_catalog_and_rules(th19_dips)?;
-    let layout = load_single_layout(&path)?;
+    let (catalog, _) = load_catalog_and_rules(args.mode.th19_dips)?;
+    let layout = load_single_layout(&args.layout)?;
     let t0 = Instant::now();
     let audit = audit_layout(&layout, &catalog);
     let ev = evaluate_th17_war_cwl(&layout, Arc::clone(&catalog), &cfg, &[])?;
 
     println!(
         "=== TH17 Evaluation: {} ({:.1}s) ===",
-        path.display(),
+        args.layout.display(),
         t0.elapsed().as_secs_f64()
     );
     println!(
@@ -1297,61 +1315,45 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             ev.defender_trophies
         );
     }
-    if let Some(out_json) = flag_str(args, "--out") {
+    if let Some(out_json) = &args.out {
         let j = eval_to_json(&layout.name, "custom", &ev);
-        fs::write(out_json, wire::encode(&j)).map_err(|e| format!("write {out_json}: {e}"))?;
+        fs::write(out_json, wire::encode(&j))
+            .map_err(|e| format!("write {}: {e}", out_json.display()))?;
     }
     Ok(())
 }
 
-fn cmd_polish(args: &[String]) -> Result<(), String> {
-    let path = args
-        .first()
-        .map(PathBuf::from)
-        .ok_or_else(|| "usage: clash th17 polish <layout.json> --out DIR [flags]".to_owned())?;
-    let out_dir = PathBuf::from(flag_str(args, "--out").unwrap_or("local/v6-polish"));
-    let iters = flag_usize(args, "--iters", 50);
-    let batch = flag_usize(args, "--batch", 6);
-    let beam_width = flag_usize(args, "--beam", 3);
-    let fast_seeds = flag_usize(args, "--fast-seeds", 1);
-    let verify_seeds = flag_usize(args, "--verify-seeds", 5);
-    let hidden_blitz = flag_usize(args, "--hidden-blitz", 24);
-    let seed = flag_u64(args, "--seed", 2026_1206);
-    let threads = flag_usize(args, "--threads", 14);
-    let ranked = has_flag(args, "--ranked");
-    let th19_dips = has_flag(args, "--th19-dips");
-    let allow_eq_tower = !has_flag(args, "--no-eq-tower");
-    let do_confirm = has_flag(args, "--confirm");
-
-    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-    let (catalog, rules) = load_catalog_and_rules(th19_dips)?;
-    let initial = load_single_layout(&path)?;
+fn cmd_polish(args: PolishArgs) -> Result<(), String> {
+    let allow_eq_tower = !args.no_eq_tower;
+    fs::create_dir_all(&args.out).map_err(|e| format!("mkdir {}: {e}", args.out.display()))?;
+    let (catalog, rules) = load_catalog_and_rules(args.th19_dips)?;
+    let initial = load_single_layout(&args.layout)?;
 
     let t0 = Instant::now();
     println!(
         "=== TH17 v6 Extreme Beam Surgical Evolution: {} (mode={} beam={} iters={} batch={} blitz={} fast={} verify={} th19={}) ===",
-        path.display(),
-        if ranked { "ranked" } else { "war" },
-        beam_width,
-        iters,
-        batch,
-        hidden_blitz,
-        fast_seeds,
-        verify_seeds,
-        th19_dips
+        args.layout.display(),
+        if args.ranked { "ranked" } else { "war" },
+        args.beam,
+        args.iters,
+        args.batch,
+        args.hidden_blitz,
+        args.fast_seeds,
+        args.verify_seeds,
+        args.th19_dips
     );
     let pcfg = PolishConfig {
-        iters,
-        batch,
-        beam_width,
-        fast_seeds,
-        verify_seeds,
+        iters: args.iters,
+        batch: args.batch,
+        beam_width: args.beam,
+        fast_seeds: args.fast_seeds,
+        verify_seeds: args.verify_seeds,
         allow_eq_tower,
-        ranked,
-        th19_dips,
-        hidden_blitz,
-        seed,
-        threads,
+        ranked: args.ranked,
+        th19_dips: args.th19_dips,
+        hidden_blitz: args.hidden_blitz,
+        seed: args.seed,
+        threads: args.threads,
     };
     let res = polish_layout(&initial, &rules, Arc::clone(&catalog), &pcfg)?;
     println!(
@@ -1364,22 +1366,29 @@ fn cmd_polish(args: &[String]) -> Result<(), String> {
         res.candidates_evaluated
     );
 
-    let layout_path = out_dir.join("polished_layout.json");
+    let layout_path = args.out.join("polished_layout.json");
     fs::write(&layout_path, wire::encode(&res.layout.to_json()))
         .map_err(|e| format!("write {}: {e}", layout_path.display()))?;
 
-    let log_path = out_dir.join("polish_log.txt");
+    let log_path = args.out.join("polish_log.txt");
     fs::write(&log_path, res.mutation_log.join("\n"))
         .map_err(|e| format!("write {}: {e}", log_path.display()))?;
 
-    if do_confirm {
-        let confirm_seed = seed.wrapping_add(999_001);
-        let confirm_cfg = evaluation_config(args, confirm_seed, threads);
+    if args.confirm {
+        let confirm_seed = args.seed.wrapping_add(999_001);
+        let confirm_cfg = evaluation_config(
+            args.fast,
+            args.confirm,
+            args.ranked,
+            args.th19_dips,
+            confirm_seed,
+            args.threads,
+        );
         let ev = evaluate_th17_war_cwl(&res.layout, Arc::clone(&catalog), &confirm_cfg, &[])?;
         println!(
             "\n=== HELD-OUT 9-SEED CONFIRMATION ({} battles, mode={}) ===\n  Composite: {:.2} | Tr={:.2} | TH17 War 3*={:.1}% (stars={:.2}, THsurv={:.1}%) | Dip 3*={:.1}% (stars={:.2}) | Decep={:+.2}*",
             ev.per_army.len() * ev.eval_seeds,
-            if ranked { "ranked" } else { "war" },
+            if args.ranked { "ranked" } else { "war" },
             ev.composite_score,
             ev.defender_trophies,
             ev.th17_mean_3star * 100.0,
@@ -1404,7 +1413,7 @@ fn cmd_polish(args: &[String]) -> Result<(), String> {
                 r.timefail_rate * 100.0,
             );
         }
-        let rep_path = out_dir.join("confirmed_report.json");
+        let rep_path = args.out.join("confirmed_report.json");
         let j = eval_to_json(&res.layout.name, "polished", &ev);
         fs::write(&rep_path, wire::encode(&j))
             .map_err(|e| format!("write {}: {e}", rep_path.display()))?;
